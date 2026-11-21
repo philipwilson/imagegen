@@ -1,0 +1,163 @@
+"""Tests for gemini-imagegen and gemini-imageinfo CLIs."""
+
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from PIL import Image
+from PIL.PngImagePlugin import PngInfo
+
+from gemini_imagegen import cli, info
+
+
+def _run_cli(monkeypatch, argv):
+    monkeypatch.setattr("sys.argv", ["gemini-imagegen", *argv])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    return exc.value.code
+
+
+def test_cli_positional_prompt_forwards_arguments(monkeypatch, tmp_path):
+    out_file = tmp_path / "gemini_1.png"
+    with patch.object(cli, "generate_image", return_value=[out_file]) as mock_gen:
+        code = _run_cli(
+            monkeypatch,
+            [
+                "A mountain at dawn",
+                "--model", "nb21",
+                "--aspect", "16:9",
+                "--image-size", "2K",
+                "-n", "2",
+                "-t", "1.1",
+                "--format", "webp",
+                "--thinking", "high",
+                "--search",
+                "-o", str(tmp_path),
+            ],
+        )
+
+    assert code == 0
+    mock_gen.assert_called_once_with(
+        prompt="A mountain at dawn",
+        model="nb21",
+        aspect_ratio="16:9",
+        output_dir=str(tmp_path),
+        images=None,
+        number=2,
+        temperature=1.1,
+        output_format="webp",
+        image_size="2K",
+        thinking_level="high",
+        google_search=True,
+    )
+
+
+def test_cli_reads_prompt_from_file(monkeypatch, tmp_path):
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("  A serene garden  \n")
+
+    with patch.object(cli, "generate_image", return_value=[tmp_path / "out.png"]) as mock_gen:
+        code = _run_cli(monkeypatch, ["-f", str(prompt_file)])
+
+    assert code == 0
+    assert mock_gen.call_args.kwargs["prompt"] == "A serene garden"
+
+
+def test_cli_rejects_both_prompt_and_file(monkeypatch, tmp_path, capsys):
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("From file")
+
+    code = _run_cli(monkeypatch, ["-f", str(prompt_file), "Inline prompt"])
+
+    assert code == 2
+    assert "Cannot specify both" in capsys.readouterr().err
+
+
+def test_cli_rejects_missing_prompt(monkeypatch, capsys):
+    code = _run_cli(monkeypatch, [])
+    assert code == 2
+    assert "Either provide a prompt" in capsys.readouterr().err
+
+
+def test_cli_rejects_whitespace_only_prompt(monkeypatch, capsys):
+    code = _run_cli(monkeypatch, ["   "])
+    assert code == 2
+    assert "Either provide a prompt" in capsys.readouterr().err
+
+
+def test_cli_missing_prompt_file_exits_nonzero(monkeypatch, tmp_path, capsys):
+    code = _run_cli(monkeypatch, ["-f", str(tmp_path / "missing.txt")])
+    assert code == 1
+    assert "File not found" in capsys.readouterr().err
+
+
+def test_cli_empty_prompt_file_exits_nonzero(monkeypatch, tmp_path, capsys):
+    empty = tmp_path / "empty.txt"
+    empty.write_text("   \n")
+    code = _run_cli(monkeypatch, ["-f", str(empty)])
+    assert code == 1
+    assert "File is empty" in capsys.readouterr().err
+
+
+def test_cli_exits_1_when_no_images_saved(monkeypatch):
+    with patch.object(cli, "generate_image", return_value=[]):
+        code = _run_cli(monkeypatch, ["A cat"])
+    assert code == 1
+
+
+def test_cli_exits_1_on_value_error(monkeypatch, capsys):
+    with patch.object(cli, "generate_image", side_effect=ValueError("bad arg")):
+        code = _run_cli(monkeypatch, ["A cat"])
+    assert code == 1
+    assert "Error: bad arg" in capsys.readouterr().err
+
+
+# --- gemini-imageinfo CLI tests ---
+
+
+def test_info_prints_png_metadata(monkeypatch, tmp_path, capsys):
+    img_path = tmp_path / "meta.png"
+    meta = PngInfo()
+    meta.add_text("prompt", "a teapot")
+    meta.add_text("image_size", "4K")
+    Image.new("RGB", (4, 4), "white").save(img_path, pnginfo=meta)
+
+    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(img_path)])
+    info.main()
+
+    out = capsys.readouterr().out
+    assert "prompt: a teapot" in out
+    assert "image_size: 4K" in out
+
+
+def test_info_handles_image_without_metadata(monkeypatch, tmp_path, capsys):
+    img_path = tmp_path / "plain.png"
+    Image.new("RGB", (4, 4), "white").save(img_path)
+
+    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(img_path)])
+    with pytest.raises(SystemExit) as exc:
+        info.main()
+
+    assert exc.value.code == 0
+    assert "No metadata found." in capsys.readouterr().out
+
+
+def test_info_missing_file_exits_1(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(Path(tmp_path) / "nope.png")])
+    with pytest.raises(SystemExit) as exc:
+        info.main()
+
+    assert exc.value.code == 1
+    assert "File not found" in capsys.readouterr().err
+
+
+def test_info_invalid_image_exits_1(monkeypatch, tmp_path, capsys):
+    bad = tmp_path / "not_an_image.png"
+    bad.write_text("garbage")
+
+    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(bad)])
+    with pytest.raises(SystemExit) as exc:
+        info.main()
+
+    assert exc.value.code == 1
+    assert "Error opening image" in capsys.readouterr().err

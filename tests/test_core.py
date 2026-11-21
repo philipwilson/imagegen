@@ -1,0 +1,360 @@
+"""Tests for core validation, authentication, generation, and image saving."""
+
+import io
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import google.auth.exceptions
+import pytest
+from PIL import Image
+
+from gemini_imagegen import core
+
+
+def _png_bytes(color="red"):
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _image_part(color="red"):
+    data = _png_bytes(color)
+    return SimpleNamespace(
+        text=None,
+        inline_data=SimpleNamespace(data=data, mime_type="image/png"),
+        as_image=lambda: SimpleNamespace(image_bytes=data),
+    )
+
+
+def _fake_client(responses=None):
+    """Build a fake genai client recording generate_content calls."""
+    calls = []
+    response_iter = iter(responses) if responses is not None else None
+
+    def generate_content(**kwargs):
+        calls.append(kwargs)
+        if response_iter is not None:
+            result = next(response_iter)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return SimpleNamespace(parts=[_image_part()])
+
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    return client, calls
+
+
+# --- Validation tests ---
+
+
+def test_unknown_model_raises():
+    with pytest.raises(ValueError, match="Unknown model 'nope'"):
+        core.generate_image("a cat", model="nope")
+
+
+def test_invalid_output_format_raises():
+    with pytest.raises(ValueError, match="Invalid output format"):
+        core.generate_image("a cat", output_format="jpeg")
+
+
+def test_non_positive_number_raises():
+    with pytest.raises(ValueError, match="at least 1"):
+        core.generate_image("a cat", number=0)
+
+
+@pytest.mark.parametrize("model", ["flash", "pro"])
+def test_panoramic_aspect_ratio_rejected_for_unsupported_models(model):
+    with pytest.raises(ValueError, match="Aspect ratio '8:1' is not supported"):
+        core.generate_image("a skyline", model=model, aspect_ratio="8:1")
+
+
+def test_image_size_rejected_for_flash():
+    with pytest.raises(ValueError, match="--image-size is not supported"):
+        core.generate_image("a cat", model="flash", image_size="2K")
+
+
+def test_invalid_image_size_rejected():
+    with pytest.raises(ValueError, match="Image size '8K' is not supported"):
+        core.generate_image("a cat", model="nb21", image_size="8K")
+
+
+def test_too_many_reference_images_rejected(tmp_path):
+    refs = [tmp_path / f"img_{i}.png" for i in range(core.MAX_REFERENCE_IMAGES + 1)]
+    with pytest.raises(ValueError, match="at most 14 reference images"):
+        core.generate_image("a cat", images=refs)
+
+
+def test_missing_reference_image_rejected_before_client_creation(tmp_path):
+    missing = tmp_path / "does_not_exist.png"
+    out_dir = tmp_path / "should_not_be_created"
+    with (
+        patch.object(core, "_create_client") as mock_client,
+        pytest.raises(ValueError, match="Image not found"),
+    ):
+        core.generate_image("a cat", images=[missing], output_dir=str(out_dir))
+    mock_client.assert_not_called()
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize("temp", [-0.1, 2.1])
+def test_temperature_out_of_range_rejected(temp):
+    with pytest.raises(ValueError, match="Temperature must be between"):
+        core.generate_image("a cat", temperature=temp)
+
+
+def test_thinking_rejected_for_flash():
+    with pytest.raises(ValueError, match="--thinking is not supported"):
+        core.generate_image("a cat", model="flash", thinking_level="high")
+
+
+@pytest.mark.parametrize(
+    ("model", "level"),
+    [
+        ("nb21", "low"),
+        ("pro", "minimal"),
+        ("pro", "medium"),
+        ("flash2", "medium"),
+        ("flash-lite", "low"),
+    ],
+)
+def test_unsupported_thinking_level_rejected(model, level):
+    with pytest.raises(ValueError, match=f"Thinking level '{level}' is not supported"):
+        core.generate_image("a cat", model=model, thinking_level=level)
+
+
+@pytest.mark.parametrize("model", ["flash", "flash-lite"])
+def test_google_search_rejected_for_unsupported_models(model):
+    with pytest.raises(ValueError, match="--search is not supported"):
+        core.generate_image("today's weather", model=model, google_search=True)
+
+
+# --- Authentication precedence tests ---
+
+
+def test_create_client_prefers_api_key(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENERATIVE_AI_API_KEY", "test-key")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+
+    with patch.object(core.genai, "Client") as mock_client:
+        core._create_client()
+
+    mock_client.assert_called_once_with(api_key="test-key")
+
+
+def test_create_client_forces_vertex_when_env_set(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENERATIVE_AI_API_KEY", "test-key")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-proj")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+    fake_creds = object()
+
+    with (
+        patch("google.auth.default", return_value=(fake_creds, "adc-proj")),
+        patch.object(core.genai, "Client") as mock_client,
+    ):
+        core._create_client()
+
+    mock_client.assert_called_once_with(
+        vertexai=True,
+        project="my-proj",
+        location="us-central1",
+        credentials=fake_creds,
+    )
+
+
+def test_create_client_falls_back_to_adc_project_and_global_location(monkeypatch):
+    monkeypatch.delenv("GOOGLE_GENERATIVE_AI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+    fake_creds = object()
+
+    with (
+        patch("google.auth.default", return_value=(fake_creds, "adc-proj")),
+        patch.object(core.genai, "Client") as mock_client,
+    ):
+        core._create_client()
+
+    mock_client.assert_called_once_with(
+        vertexai=True,
+        project="adc-proj",
+        location="global",
+        credentials=fake_creds,
+    )
+
+
+def test_create_client_raises_when_no_credentials(monkeypatch):
+    monkeypatch.delenv("GOOGLE_GENERATIVE_AI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+
+    with (
+        patch(
+            "google.auth.default",
+            side_effect=google.auth.exceptions.DefaultCredentialsError("missing"),
+        ),
+        pytest.raises(ValueError, match="No credentials found"),
+    ):
+        core._create_client()
+
+
+def test_create_client_raises_when_adc_missing_project(monkeypatch):
+    monkeypatch.delenv("GOOGLE_GENERATIVE_AI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+
+    with (
+        patch("google.auth.default", return_value=(object(), None)),
+        pytest.raises(ValueError, match="no project is set"),
+    ):
+        core._create_client()
+
+
+# --- Generation & saving tests ---
+
+
+def test_none_response_parts_handled_gracefully(tmp_path, capsys):
+    client, _ = _fake_client(responses=[SimpleNamespace(parts=None)])
+
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image("blocked prompt", output_dir=str(tmp_path))
+
+    assert saved == []
+    assert "No images were generated" in capsys.readouterr().out
+
+
+def test_png_metadata_includes_all_fields(tmp_path):
+    client, calls = _fake_client()
+
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            prompt="a golden mountain",
+            model="nb21",
+            aspect_ratio="16:9",
+            output_dir=str(tmp_path),
+            temperature=0.7,
+            image_size="4K",
+            thinking_level="HIGH",
+            google_search=True,
+        )
+
+    assert len(saved) == 1
+    assert saved[0].suffix == ".png"
+    cfg = calls[0]["config"]
+    assert cfg.image_config.image_size == "4K"
+    assert cfg.temperature == 0.7
+    assert cfg.thinking_config.thinking_level.value == "HIGH"
+    assert len(cfg.tools) == 1
+    assert cfg.tools[0].google_search is not None
+
+    with Image.open(saved[0]) as img:
+        assert img.info["prompt"] == "a golden mountain"
+        assert img.info["model"] == core.MODELS["nb21"]
+        assert img.info["aspect_ratio"] == "16:9"
+        assert img.info["temperature"] == "0.7"
+        assert img.info["image_size"] == "4K"
+        assert img.info["thinking_level"] == "high"
+        assert img.info["google_search"] == "true"
+
+
+@pytest.mark.parametrize("level", ["minimal", "medium"])
+def test_thinking_level_emits_no_sdk_warning(tmp_path, recwarn, level):
+    client, calls = _fake_client()
+
+    with patch.object(core, "_create_client", return_value=client):
+        core.generate_image(
+            prompt="a lighthouse",
+            model="nb21",
+            output_dir=str(tmp_path),
+            thinking_level=level,
+        )
+
+    assert not recwarn
+    assert calls[0]["config"].thinking_config.thinking_level.value == level.upper()
+
+
+def test_thought_parts_are_skipped(tmp_path, capsys):
+    thought_text = SimpleNamespace(thought=True, text="planning layout...", inline_data=None)
+    thought_image = SimpleNamespace(
+        thought=True,
+        text=None,
+        inline_data=SimpleNamespace(data=_png_bytes("yellow"), mime_type="image/png"),
+        as_image=lambda: SimpleNamespace(image_bytes=_png_bytes("yellow")),
+    )
+    final_image = _image_part("blue")
+    client, _ = _fake_client(
+        responses=[SimpleNamespace(parts=[thought_text, thought_image, final_image])]
+    )
+
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image("a blue square", output_dir=str(tmp_path))
+
+    assert len(saved) == 1
+    assert "planning layout" not in capsys.readouterr().out
+
+
+def test_webp_output_format(tmp_path):
+    client, _ = _fake_client()
+
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            prompt="a crystal ball",
+            output_dir=str(tmp_path),
+            output_format="webp",
+        )
+
+    assert len(saved) == 1
+    assert saved[0].suffix == ".webp"
+    with Image.open(saved[0]) as img:
+        assert img.format == "WEBP"
+
+
+def test_multiple_images_and_deprecation_warning(tmp_path, capsys):
+    client, calls = _fake_client(
+        responses=[
+            SimpleNamespace(parts=[_image_part("red")]),
+            SimpleNamespace(parts=[_image_part("blue")]),
+        ]
+    )
+
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            prompt="two suns",
+            model="flash2",
+            number=2,
+            output_dir=str(tmp_path),
+        )
+
+    assert len(calls) == 2
+    assert len(saved) == 2
+    assert saved[0].name.endswith("_1.png")
+    assert saved[1].name.endswith("_2.png")
+    captured = capsys.readouterr()
+    assert "deprecated by Google" in captured.err
+
+
+def test_reference_images_are_closed_after_generation(tmp_path):
+    ref_path = tmp_path / "ref.png"
+    Image.new("RGB", (4, 4), "green").save(ref_path)
+
+    opened_fps = []
+    real_open = Image.open
+
+    def tracking_open(fp, *args, **kwargs):
+        img = real_open(fp, *args, **kwargs)
+        if fp == ref_path:
+            assert img.fp is not None
+            assert not img.fp.closed
+            opened_fps.append(img.fp)
+        return img
+
+    client, _ = _fake_client(responses=[RuntimeError("API failure")])
+
+    with (
+        patch.object(core, "_create_client", return_value=client),
+        patch.object(core.Image, "open", side_effect=tracking_open),
+        pytest.raises(RuntimeError, match="API failure"),
+    ):
+        core.generate_image("edit this", images=[ref_path], output_dir=str(tmp_path))
+
+    assert len(opened_fps) == 1
+    assert opened_fps[0].closed

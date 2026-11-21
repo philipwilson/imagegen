@@ -12,6 +12,7 @@ from .core import (
     IMAGE_SIZES,
     MODEL_SPECS,
     OUTPUT_FORMATS,
+    THINKING_LEVELS,
     generate_image,
     models_supporting,
 )
@@ -42,6 +43,8 @@ Examples:
   %(prog)s --format webp "Save as WebP"
   %(prog)s --model nb21 --image-size 4K "Ultra high-res poster"
   %(prog)s --model nb21 --aspect 8:1 --image-size 2K "Panoramic skyline banner"
+  %(prog)s --thinking high "Detailed infographic explaining solar eclipses"
+  %(prog)s --search "5-day weather forecast poster for Tokyo"
         """
     )
     parser.add_argument(
@@ -113,10 +116,29 @@ Examples:
             f"not supported by: {', '.join(models_supporting(lambda s: not s.image_sizes))}"
         )
     )
+    parser.add_argument(
+        '--thinking',
+        choices=THINKING_LEVELS,
+        help=(
+            'Reasoning depth (allowed levels depend on model). Supported by: '
+            f"{', '.join(models_supporting(lambda s: bool(s.thinking_levels)))}; "
+            f"not supported by: {', '.join(models_supporting(lambda s: not s.thinking_levels))}"
+        )
+    )
+    parser.add_argument(
+        '--search',
+        action='store_true',
+        help=(
+            'Enable Google Search grounding for real-world/current facts. Supported by: '
+            f"{', '.join(models_supporting(lambda s: s.supports_search))}"
+        )
+    )
 
     args = parser.parse_args()
 
     # Determine the prompt source
+    if args.file and args.prompt is not None:
+        parser.error("Cannot specify both a prompt and --file/-f")
     if args.file:
         if not args.file.exists():
             print(f"Error: File not found: {args.file}", file=sys.stderr)
@@ -125,7 +147,7 @@ Examples:
         if not prompt:
             print(f"Error: File is empty: {args.file}", file=sys.stderr)
             sys.exit(1)
-    elif args.prompt:
+    elif args.prompt and args.prompt.strip():
         prompt = args.prompt
     else:
         parser.error("Either provide a prompt or use --file/-f to read from a file")
@@ -141,6 +163,8 @@ Examples:
             temperature=args.temperature,
             output_format=args.format,
             image_size=args.image_size,
+            thinking_level=args.thinking,
+            google_search=args.search,
         )
 
         if saved_files:

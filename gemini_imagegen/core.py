@@ -3,6 +3,8 @@
 import io
 import os
 import sys
+import warnings
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -12,7 +14,6 @@ from google import genai
 from google.genai import types
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
-
 
 # Load .env file if present
 load_dotenv()
@@ -44,6 +45,8 @@ class ModelSpec:
     # Modalities requested per generate_content call. TEXT lets a model explain
     # a refusal, but some models misbehave when it is requested.
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE')
+    thinking_levels: tuple[str, ...] = ()  # empty: --thinking not accepted
+    supports_search: bool = False          # True: --search (Google Search grounding) accepted
 
 
 def _gemini3(
@@ -52,6 +55,8 @@ def _gemini3(
     aspect_ratios: tuple[str, ...] = GEMINI3_ASPECT_RATIOS,
     deprecated: str | None = None,
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE'),
+    thinking_levels: tuple[str, ...] = ('minimal', 'high'),
+    supports_search: bool = True,
 ) -> ModelSpec:
     """Shared capabilities of the Gemini 3 image family."""
     return ModelSpec(
@@ -61,11 +66,13 @@ def _gemini3(
         image_sizes=('1K', '2K', '4K'),
         deprecated=deprecated,
         response_modalities=response_modalities,
+        thinking_levels=thinking_levels,
+        supports_search=supports_search,
     )
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
-    # The original Nano Banana: no --image-size and no panoramic ratios.
+    # The original Nano Banana: no --image-size, panoramic ratios, thinking or search.
     'flash': ModelSpec(
         model_id='gemini-2.5-flash-image',
         description='Nano Banana - original model',
@@ -74,15 +81,18 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     ),
     'flash2': _gemini3('gemini-3.1-flash-image', 'Nano Banana 2',
                        deprecated='since 2026-10-06, no shutdown date yet, use nb21'),
-    'flash-lite': _gemini3('gemini-3.1-flash-lite-image', 'Nano Banana 2 Lite'),
-    # Pro accepts --image-size but not the panoramic ratios (verified against the API).
+    'flash-lite': _gemini3('gemini-3.1-flash-lite-image', 'Nano Banana 2 Lite',
+                           supports_search=False),
+    # Pro accepts --image-size and Google Search, but not panoramic ratios (verified against the API).
     'pro': _gemini3('gemini-3-pro-image', 'Nano Banana Pro - higher quality',
-                    aspect_ratios=GEMINI_ASPECT_RATIOS),
+                    aspect_ratios=GEMINI_ASPECT_RATIOS,
+                    thinking_levels=('low', 'high')),
     # nb21 returns every image twice (same pixels, re-encoded) when TEXT is
     # also requested, so -n 1 would save two files. Requesting IMAGE alone
     # yields exactly one part (verified October 2026).
     'nb21': _gemini3('gemini-nano-banana-2.1', 'Nano Banana 2.1 - latest',
-                     response_modalities=('IMAGE',)),
+                     response_modalities=('IMAGE',),
+                     thinking_levels=('minimal', 'medium', 'high')),
 }
 
 DEFAULT_MODEL = 'nb21'
@@ -102,6 +112,12 @@ def _union(attr: str) -> list[str]:
 
 ASPECT_RATIOS = _union('aspect_ratios')   # every ratio some model accepts
 IMAGE_SIZES = _union('image_sizes')       # every size some model accepts
+_THINKING_ORDER = ('minimal', 'low', 'medium', 'high')
+_thinking_union = _union('thinking_levels')
+THINKING_LEVELS = [
+    *(lvl for lvl in _THINKING_ORDER if lvl in _thinking_union),
+    *(lvl for lvl in _thinking_union if lvl not in _THINKING_ORDER),
+]
 
 
 def models_supporting(predicate) -> list[str]:
@@ -117,6 +133,9 @@ def _save_image(
     model_id: str,
     aspect_ratio: str,
     temperature: float | None = None,
+    image_size: str | None = None,
+    thinking_level: str | None = None,
+    google_search: bool = False,
 ) -> None:
     """Save a PIL image with optional PNG metadata."""
     if output_format == 'png':
@@ -126,6 +145,12 @@ def _save_image(
         metadata.add_text("aspect_ratio", aspect_ratio)
         if temperature is not None:
             metadata.add_text("temperature", str(temperature))
+        if image_size is not None:
+            metadata.add_text("image_size", image_size)
+        if thinking_level is not None:
+            metadata.add_text("thinking_level", thinking_level)
+        if google_search:
+            metadata.add_text("google_search", "true")
         pil_image.save(filename, pnginfo=metadata)
     else:
         pil_image.save(filename, format='WEBP')
@@ -185,6 +210,8 @@ def generate_image(
     temperature: float | None = None,
     output_format: str = 'png',
     image_size: str | None = None,
+    thinking_level: str | None = None,
+    google_search: bool = False,
 ) -> list[Path]:
     """
     Generate images from a text prompt using a Gemini image model.
@@ -201,6 +228,10 @@ def generate_image(
         output_format: Output format 'png' or 'webp' (default: 'png')
         image_size: Output image size '1K', '2K' or '4K'; allowed values depend
             on the model, see MODEL_SPECS[model].image_sizes
+        thinking_level: Reasoning depth (e.g., 'minimal', 'low', 'medium', 'high');
+            allowed values depend on the model, see MODEL_SPECS[model].thinking_levels
+        google_search: Enable Google Search grounding for real-world/current facts;
+            supported models have MODEL_SPECS[model].supports_search == True
 
     Returns:
         List of paths to saved images
@@ -232,11 +263,27 @@ def generate_image(
                 f"Choose from: {list(spec.image_sizes)}"
             )
 
+    if thinking_level is not None:
+        thinking_level = thinking_level.lower()
+        if not spec.thinking_levels:
+            raise ValueError(f"--thinking is not supported by {label}")
+        if thinking_level not in spec.thinking_levels:
+            raise ValueError(
+                f"Thinking level '{thinking_level}' is not supported by {label}. "
+                f"Choose from: {list(spec.thinking_levels)}"
+            )
+
+    if google_search and not spec.supports_search:
+        raise ValueError(f"--search is not supported by {label}")
+
     if images:
         if not spec.max_reference_images:
             raise ValueError(f"Reference images are not supported by {label}")
         if len(images) > spec.max_reference_images:
             raise ValueError(f"{label} accepts at most {spec.max_reference_images} reference images")
+        for img_path in images:
+            if not Path(img_path).exists():
+                raise ValueError(f"Image not found: {img_path}")
 
     if temperature is not None:
         if not spec.supports_temperature:
@@ -262,12 +309,17 @@ def generate_image(
         print(f"  Temperature: {temperature}")
     if image_size:
         print(f"  Image size: {image_size}")
+    if thinking_level:
+        print(f"  Thinking level: {thinking_level}")
+    if google_search:
+        print("  Google Search grounding: enabled")
 
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')
     saved_files = _generate_gemini(
         client, model_id, prompt, number, aspect_ratio,
         temperature, output_format, images, image_size,
         output_path, timestamp, spec.response_modalities,
+        thinking_level, google_search,
     )
 
     if not saved_files:
@@ -289,17 +341,10 @@ def _generate_gemini(
     output_path: Path,
     timestamp: str,
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE'),
+    thinking_level: str | None = None,
+    google_search: bool = False,
 ) -> list[Path]:
     """Generate images using Gemini models."""
-    # Build contents list with prompt and optional reference images
-    contents: list = [prompt]
-    if images:
-        print(f"  Reference images: {len(images)}")
-        for img_path in images:
-            if not img_path.exists():
-                raise ValueError(f"Image not found: {img_path}")
-            contents.append(Image.open(img_path))
-
     # Build generation config
     image_config = types.ImageConfig(aspect_ratio=aspect_ratio)
     if image_size:
@@ -310,35 +355,63 @@ def _generate_gemini(
     )
     if temperature is not None:
         gen_config.temperature = temperature
+    if thinking_level is not None:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*is not a valid ThinkingLevel",
+                category=UserWarning,
+            )
+            gen_config.thinking_config = types.ThinkingConfig(
+                thinking_level=thinking_level.upper(),
+            )
+    if google_search:
+        gen_config.tools = [types.Tool(google_search=types.GoogleSearch())]
 
     saved_files = []
     image_count = 0
 
-    for i in range(number):
-        if number > 1:
-            print(f"\n  Generating image {i + 1}/{number}...")
+    with ExitStack() as stack:
+        # Build contents list with prompt and optional reference images
+        contents: list = [prompt]
+        if images:
+            print(f"  Reference images: {len(images)}")
+            for img_path in images:
+                path = Path(img_path)
+                if not path.exists():
+                    raise ValueError(f"Image not found: {img_path}")
+                contents.append(stack.enter_context(Image.open(path)))
 
-        response = client.models.generate_content(
-            model=model_id,
-            contents=contents,
-            config=gen_config,
-        )
+        for i in range(number):
+            if number > 1:
+                print(f"\n  Generating image {i + 1}/{number}...")
 
-        for part in response.parts:
-            if part.text is not None:
-                print(f"\nModel response: {part.text}")
-            elif part.inline_data is not None:
-                gemini_image = part.as_image()
-                image_count += 1
+            response = client.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=gen_config,
+            )
 
-                pil_image = Image.open(io.BytesIO(gemini_image.image_bytes))
-                ext = output_format
-                filename = output_path / f"gemini_{timestamp}_{image_count}.{ext}"
+            for part in response.parts or ():
+                if getattr(part, 'thought', False):
+                    continue
+                if part.text is not None:
+                    print(f"\nModel response: {part.text}")
+                elif part.inline_data is not None:
+                    gemini_image = part.as_image()
+                    image_count += 1
 
-                _save_image(pil_image, filename, output_format, prompt,
-                            model_id, aspect_ratio, temperature)
-                saved_files.append(filename)
-                print(f"  Saved: {filename}")
+                    ext = output_format
+                    filename = output_path / f"gemini_{timestamp}_{image_count}.{ext}"
+
+                    with Image.open(io.BytesIO(gemini_image.image_bytes)) as pil_image:
+                        _save_image(
+                            pil_image, filename, output_format, prompt,
+                            model_id, aspect_ratio, temperature, image_size,
+                            thinking_level, google_search,
+                        )
+                    saved_files.append(filename)
+                    print(f"  Saved: {filename}")
 
     return saved_files
 

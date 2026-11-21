@@ -4,4 +4,4 @@ __version__ = "0.1.0"
 
 from .core import generate_image
 
-__all__ = ["generate_image", "__version__"]
+__all__ = ["__version__", "generate_image"]

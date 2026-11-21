@@ -77,6 +77,12 @@ gemini-imagegen --model nb21 --image-size 4K "A detailed botanical poster"
 
 # Panoramic banner (flash2, flash-lite, nb21 only; pair with 2K or 4K for usable height)
 gemini-imagegen --model nb21 --aspect 8:1 --image-size 2K "City skyline at dusk"
+
+# Use higher thinking effort for complex layouts or typography
+gemini-imagegen --thinking high "Detailed infographic explaining solar eclipses"
+
+# Ground generation in live Google Search results
+gemini-imagegen --search "5-day weather forecast poster for Tokyo"
 ```
 
 ## Models
@@ -110,6 +116,8 @@ recommends Nano Banana 2.1 as the replacement.
 | `--format` | | Output format (`png` or `webp`) |
 | `--output` | `-o` | Output directory (default: `output/`) |
 | `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`). Not supported by `flash`. |
+| `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` supports `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
+| `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `pro`, `flash2`). |
 
 ### Aspect ratios
 
@@ -118,11 +126,11 @@ recommends Nano Banana 2.1 as the replacement.
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
-Per-model capabilities (aspect ratios, image sizes, reference images, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
+Per-model capabilities (aspect ratios, image sizes, thinking levels, Google Search grounding, reference images, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
 
 ## PNG Metadata
 
-Generated PNG files include metadata with the prompt, model, aspect ratio, and temperature used. View with:
+Generated PNG files include metadata with the prompt, model, aspect ratio, and (when set) temperature, image size, thinking level, and Google Search grounding used. View with:
 
 ```bash
 gemini-imageinfo output/gemini_20231130_123456_1.png
@@ -148,11 +156,13 @@ saved_files = generate_image(
     temperature=1.2,
 )
 
-# Nano Banana 2.1 panorama at 4K
+# Nano Banana 2.1 panorama at 4K with high thinking and Google Search grounding
 saved_files = generate_image(
     prompt="A mountain range at dawn",
     model="nb21",
     aspect_ratio="8:1",
     image_size="4K",
+    thinking_level="high",
+    google_search=True,
 )
 ```

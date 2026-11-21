@@ -18,7 +18,8 @@ def main():
     args = parser.parse_args()
 
     try:
-        img = Image.open(args.image)
+        with Image.open(args.image) as img:
+            metadata = dict(img.info)
     except FileNotFoundError:
         print(f"Error: File not found: {args.image}", file=sys.stderr)
         sys.exit(1)
@@ -26,7 +27,6 @@ def main():
         print(f"Error opening image: {e}", file=sys.stderr)
         sys.exit(1)
 
-    metadata = img.info
     if not metadata:
         print("No metadata found.")
         sys.exit(0)

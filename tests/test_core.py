@@ -62,6 +62,40 @@ def test_non_positive_number_raises():
         core.generate_image("a cat", number=0)
 
 
+def test_nb3_spec():
+    spec = core.MODEL_SPECS["nb3"]
+    assert spec.model_id == "gemini-nano-banana-3"
+    assert spec.image_sizes == ("1K", "2K", "4K", "8K")
+    assert spec.aspect_ratios == core.GEMINI3_ASPECT_RATIOS
+    assert spec.thinking_levels == ("minimal", "medium", "high")
+    assert spec.supports_search
+    assert spec.deprecated is None
+    assert "8K" in core.IMAGE_SIZES
+
+
+def test_nb3_accepts_8k_panorama_with_thinking_and_search(tmp_path):
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            "a skyline",
+            model="nb3",
+            aspect_ratio="8:1",
+            image_size="8K",
+            thinking_level="medium",
+            google_search=True,
+            output_dir=str(tmp_path),
+        )
+    assert len(saved) == 1
+    assert calls[0]["model"] == "gemini-nano-banana-3"
+    assert calls[0]["config"].image_config.image_size == "8K"
+
+
+@pytest.mark.parametrize("model", ["flash2", "flash-lite", "pro", "nb21"])
+def test_8k_rejected_for_models_without_it(model):
+    with pytest.raises(ValueError, match="Image size '8K' is not supported"):
+        core.generate_image("a cat", model=model, image_size="8K")
+
+
 @pytest.mark.parametrize("model", ["flash", "pro"])
 def test_panoramic_aspect_ratio_rejected_for_unsupported_models(model):
     with pytest.raises(ValueError, match="Aspect ratio '8:1' is not supported"):
@@ -74,8 +108,8 @@ def test_image_size_rejected_for_flash():
 
 
 def test_invalid_image_size_rejected():
-    with pytest.raises(ValueError, match="Image size '8K' is not supported"):
-        core.generate_image("a cat", model="nb21", image_size="8K")
+    with pytest.raises(ValueError, match="Image size '16K' is not supported"):
+        core.generate_image("a cat", model="nb3", image_size="16K")
 
 
 def test_too_many_reference_images_rejected(tmp_path):
@@ -111,6 +145,7 @@ def test_thinking_rejected_for_flash():
     ("model", "level"),
     [
         ("nb21", "low"),
+        ("nb3", "low"),
         ("pro", "minimal"),
         ("pro", "medium"),
         ("flash2", "medium"),

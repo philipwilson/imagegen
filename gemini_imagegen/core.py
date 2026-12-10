@@ -21,8 +21,9 @@ load_dotenv()
 
 GEMINI_ASPECT_RATIOS = ('1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9')
 # Wide/tall panoramic ratios. Accepted by gemini-3.1-flash-image,
-# gemini-3.1-flash-lite-image and gemini-nano-banana-2.1; rejected (HTTP 400)
-# by gemini-2.5-flash-image and gemini-3-pro-image as of October 2026.
+# gemini-3.1-flash-lite-image, gemini-nano-banana-2.1 and gemini-nano-banana-3;
+# rejected (HTTP 400) by gemini-2.5-flash-image and gemini-3-pro-image as of
+# October 2026.
 EXTREME_ASPECT_RATIOS = ('1:4', '4:1', '1:8', '8:1')
 GEMINI3_ASPECT_RATIOS = GEMINI_ASPECT_RATIOS + EXTREME_ASPECT_RATIOS
 
@@ -53,6 +54,7 @@ def _gemini3(
     model_id: str,
     description: str,
     aspect_ratios: tuple[str, ...] = GEMINI3_ASPECT_RATIOS,
+    image_sizes: tuple[str, ...] = ('1K', '2K', '4K'),
     deprecated: str | None = None,
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE'),
     thinking_levels: tuple[str, ...] = ('minimal', 'high'),
@@ -63,7 +65,7 @@ def _gemini3(
         model_id=model_id,
         description=description,
         aspect_ratios=aspect_ratios,
-        image_sizes=('1K', '2K', '4K'),
+        image_sizes=image_sizes,
         deprecated=deprecated,
         response_modalities=response_modalities,
         thinking_levels=thinking_levels,
@@ -80,7 +82,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         deprecated='shutdown 2027-03-15, use flash-lite or nb21',
     ),
     'flash2': _gemini3('gemini-3.1-flash-image', 'Nano Banana 2',
-                       deprecated='since 2026-10-06, no shutdown date yet, use nb21'),
+                       deprecated='since 2026-10-06, no shutdown date yet, use nb21 or nb3'),
     'flash-lite': _gemini3('gemini-3.1-flash-lite-image', 'Nano Banana 2 Lite',
                            supports_search=False),
     # Pro accepts --image-size and Google Search, but not panoramic ratios (verified against the API).
@@ -90,12 +92,19 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     # nb21 returns every image twice (same pixels, re-encoded) when TEXT is
     # also requested, so -n 1 would save two files. Requesting IMAGE alone
     # yields exactly one part (verified October 2026).
-    'nb21': _gemini3('gemini-nano-banana-2.1', 'Nano Banana 2.1 - latest',
+    'nb21': _gemini3('gemini-nano-banana-2.1', 'Nano Banana 2.1',
                      response_modalities=('IMAGE',),
                      thinking_levels=('minimal', 'medium', 'high')),
+    # Nano Banana 3 (released 2026-12-08, Gemini API paid tier only). Adds 8K
+    # output. Unlike nb21 it returns a single image part when TEXT is also
+    # requested. Ratios, sizes, thinking levels, search and temperature were
+    # verified against the Gemini API in December 2026.
+    'nb3': _gemini3('gemini-nano-banana-3', 'Nano Banana 3 - latest, up to 8K',
+                    image_sizes=('1K', '2K', '4K', '8K'),
+                    thinking_levels=('minimal', 'medium', 'high')),
 }
 
-DEFAULT_MODEL = 'nb21'
+DEFAULT_MODEL = 'nb3'
 
 # Alias -> model ID, kept for callers that only need the mapping.
 MODELS = {alias: spec.model_id for alias, spec in MODEL_SPECS.items()}
@@ -218,7 +227,7 @@ def generate_image(
 
     Args:
         prompt: Text description of the image to generate
-        model: Model alias, a key of MODEL_SPECS (default: 'nb21')
+        model: Model alias, a key of MODEL_SPECS (default: 'nb3')
         aspect_ratio: Image aspect ratio (e.g., '1:1', '16:9'); allowed values
             depend on the model, see MODEL_SPECS[model].aspect_ratios
         output_dir: Directory to save generated images
@@ -226,7 +235,7 @@ def generate_image(
         number: Number of images to generate (default: 1)
         temperature: Generation temperature 0.0-2.0
         output_format: Output format 'png' or 'webp' (default: 'png')
-        image_size: Output image size '1K', '2K' or '4K'; allowed values depend
+        image_size: Output image size '1K', '2K', '4K' or '8K'; allowed values depend
             on the model, see MODEL_SPECS[model].image_sizes
         thinking_level: Reasoning depth (e.g., 'minimal', 'low', 'medium', 'high');
             allowed values depend on the model, see MODEL_SPECS[model].thinking_levels

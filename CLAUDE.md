@@ -44,16 +44,17 @@ This is a CLI tool for generating images using Google's Gemini image models, via
 
 All models support text-to-image and image editing (reference images, up to 14). Multiple images are produced by looping one `generate_content` call per image.
 
-Every per-model capability lives in the `MODEL_SPECS` table in `core.py` (a `ModelSpec` per alias: model ID, aspect ratios, image sizes, thinking levels, Google Search grounding, max reference images, temperature). `generate_image()` validates purely against that table, and the CLI derives its `--model`, `--aspect`, `--image-size`, `--thinking`, and `--search` choices/help from it. To add a model, add one entry (use the `_gemini3()` helper if it shares that family's capabilities) and a README row. Gemini 3 models accept `--image-size` 1K/2K/4K and `--thinking` (levels vary by model: `nb21` supports `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Google Search grounding (`--search`) is supported by `nb21`, `pro`, and `flash2` (not `flash` or `flash-lite`). The panoramic ratios 1:4, 4:1, 1:8, 8:1 are accepted by `flash2`, `flash-lite` and `nb21` but rejected by the API for `flash` and `pro` (verified October 2026). The original `flash` model accepts none of size, panoramic ratios, thinking, or search.
-`ModelSpec.response_modalities` controls what each `generate_content` call requests; `nb21` requests `IMAGE` only because with `TEXT` it returns every image twice (same pixels, re-encoded; verified October 2026).
+Every per-model capability lives in the `MODEL_SPECS` table in `core.py` (a `ModelSpec` per alias: model ID, aspect ratios, image sizes, thinking levels, Google Search grounding, max reference images, temperature). `generate_image()` validates purely against that table, and the CLI derives its `--model`, `--aspect`, `--image-size`, `--thinking`, and `--search` choices/help from it. To add a model, add one entry (use the `_gemini3()` helper if it shares that family's capabilities) and a README row. Gemini 3 models accept `--image-size` 1K/2K/4K (`nb3` also 8K) and `--thinking` (levels vary by model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Google Search grounding (`--search`) is supported by `nb21`, `nb3`, `pro`, and `flash2` (not `flash` or `flash-lite`). The panoramic ratios 1:4, 4:1, 1:8, 8:1 are accepted by `flash2`, `flash-lite`, `nb21` and `nb3` but rejected by the API for `flash` and `pro` (verified October 2026). The original `flash` model accepts none of size, panoramic ratios, thinking, or search.
+`ModelSpec.response_modalities` controls what each `generate_content` call requests; `nb21` requests `IMAGE` only because with `TEXT` it returns every image twice (same pixels, re-encoded; verified October 2026). `nb3` does not have that problem and requests the default `TEXT`+`IMAGE` (verified December 2026).
 
 ## Models
 
 - `flash` → `gemini-2.5-flash-image` (Nano Banana) - deprecated; Google shutdown March 15, 2027
-- `flash2` → `gemini-3.1-flash-image` (Nano Banana 2) - deprecated by Google October 6, 2026, no shutdown date yet; migrate to `nb21`
+- `flash2` → `gemini-3.1-flash-image` (Nano Banana 2) - deprecated by Google October 6, 2026, no shutdown date yet; migrate to `nb21` or `nb3`
 - `flash-lite` → `gemini-3.1-flash-lite-image` (Nano Banana 2 Lite)
 - `pro` → `gemini-3-pro-image` (Nano Banana Pro) - higher quality
-- `nb21` → `gemini-nano-banana-2.1` (Nano Banana 2.1) - **default**, latest, GA, supports `--image-size` up to 4K
+- `nb21` → `gemini-nano-banana-2.1` (Nano Banana 2.1) - GA, supports `--image-size` up to 4K
+- `nb3` → `gemini-nano-banana-3` (Nano Banana 3) - **default**, latest (released December 8, 2026), Gemini API paid tier only, supports `--image-size` up to 8K
 
 The default is `DEFAULT_MODEL` in `core.py`; the CLI and `generate_image()` both read it. A `ModelSpec.deprecated` note surfaces in `--help` and as a stderr warning at generation time; set it when Google deprecates a model, and remove the entry once the model is shut down.
 

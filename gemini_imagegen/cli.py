@@ -45,6 +45,7 @@ Examples:
   %(prog)s --model nb21 --aspect 8:1 --image-size 2K "Panoramic skyline banner"
   %(prog)s --thinking high "Detailed infographic explaining solar eclipses"
   %(prog)s --search "5-day weather forecast poster for Tokyo"
+  %(prog)s --model nb3 --image-size 8K "Print-resolution botanical poster"
         """
     )
     parser.add_argument(
@@ -113,6 +114,7 @@ Examples:
         help=(
             f"Output image size. 4K is supported by: "
             f"{', '.join(models_supporting(lambda s: '4K' in s.image_sizes))}; "
+            f"8K by: {', '.join(models_supporting(lambda s: '8K' in s.image_sizes))}; "
             f"not supported by: {', '.join(models_supporting(lambda s: not s.image_sizes))}"
         )
     )

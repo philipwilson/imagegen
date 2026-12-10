@@ -75,7 +75,7 @@ gemini-imagegen --format webp "A crystal ball"
 # Nano Banana 2.1 with 4K output
 gemini-imagegen --model nb21 --image-size 4K "A detailed botanical poster"
 
-# Panoramic banner (flash2, flash-lite, nb21 only; pair with 2K or 4K for usable height)
+# Panoramic banner (flash2, flash-lite, nb21, nb3 only; pair with 2K or 4K for usable height)
 gemini-imagegen --model nb21 --aspect 8:1 --image-size 2K "City skyline at dusk"
 
 # Use higher thinking effort for complex layouts or typography
@@ -83,6 +83,9 @@ gemini-imagegen --thinking high "Detailed infographic explaining solar eclipses"
 
 # Ground generation in live Google Search results
 gemini-imagegen --search "5-day weather forecast poster for Tokyo"
+
+# Nano Banana 3 with 8K output (Gemini API paid tier only)
+gemini-imagegen --model nb3 --image-size 8K "Print-resolution botanical poster"
 ```
 
 ## Models
@@ -92,10 +95,11 @@ All models support text-to-image and image editing with reference images.
 | Flag | Model ID | Description |
 |------|----------|-------------|
 | `--model flash` | `gemini-2.5-flash-image` | Nano Banana - original model. **Deprecated**: Google shutdown March 15, 2027 |
-| `--model flash2` | `gemini-3.1-flash-image` | Nano Banana 2. **Deprecated** by Google on October 6, 2026, no shutdown date announced yet; migrate to `nb21` |
+| `--model flash2` | `gemini-3.1-flash-image` | Nano Banana 2. **Deprecated** by Google on October 6, 2026, no shutdown date announced yet; migrate to `nb21` or `nb3` |
 | `--model flash-lite` | `gemini-3.1-flash-lite-image` | Nano Banana 2 Lite |
 | `--model pro` | `gemini-3-pro-image` | Nano Banana Pro - higher quality |
-| `--model nb21` | `gemini-nano-banana-2.1` | Nano Banana 2.1 - latest, flash-speed with improved quality, text rendering and up to 4K output (default) |
+| `--model nb21` | `gemini-nano-banana-2.1` | Nano Banana 2.1 - flash-speed with improved quality, text rendering and up to 4K output |
+| `--model nb3` | `gemini-nano-banana-3` | Nano Banana 3 - latest (released December 8, 2026), up to 8K output (default). Gemini API paid tier only |
 
 Using a deprecated model prints a warning to stderr but still works until Google's shutdown date.
 
@@ -115,13 +119,13 @@ recommends Nano Banana 2.1 as the replacement.
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
 | `--format` | | Output format (`png` or `webp`) |
 | `--output` | `-o` | Output directory (default: `output/`) |
-| `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`). Not supported by `flash`. |
-| `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` supports `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
-| `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `pro`, `flash2`). |
+| `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`, `nb3`), or `8K` (`nb3` only). Not supported by `flash`. |
+| `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
+| `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `nb3`, `pro`, `flash2`). |
 
 ### Aspect ratios
 
-- **`flash2`, `flash-lite`, `nb21`**: `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `4:5`, `5:4`, `9:16`, `16:9`, `21:9`, plus the panoramic ratios `1:4`, `4:1`, `1:8`, `8:1`
+- **`flash2`, `flash-lite`, `nb21`, `nb3`**: `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `4:5`, `5:4`, `9:16`, `16:9`, `21:9`, plus the panoramic ratios `1:4`, `4:1`, `1:8`, `8:1`
 - **`flash` and `pro`**: the ten standard ratios above only. The API rejects panoramic ratios for these models.
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.

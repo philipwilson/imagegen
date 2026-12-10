@@ -28,6 +28,9 @@ EXTREME_ASPECT_RATIOS = ('1:4', '4:1', '1:8', '8:1')
 GEMINI3_ASPECT_RATIOS = GEMINI_ASPECT_RATIOS + EXTREME_ASPECT_RATIOS
 
 OUTPUT_FORMATS = ['png', 'webp']
+# WebP cannot encode an image with a side longer than this. 8K panoramic
+# output from nb3 exceeds it (8:1 at 8K is about 23000 px wide).
+WEBP_MAX_DIMENSION = 16383
 TEMPERATURE_RANGE = (0.0, 2.0)
 MAX_REFERENCE_IMAGES = 14
 
@@ -410,12 +413,20 @@ def _generate_gemini(
                     gemini_image = part.as_image()
                     image_count += 1
 
-                    ext = output_format
-                    filename = output_path / f"gemini_{timestamp}_{image_count}.{ext}"
-
                     with Image.open(io.BytesIO(gemini_image.image_bytes)) as pil_image:
+                        # Never lose a generated image to an encoder limit.
+                        save_format = output_format
+                        if save_format == 'webp' and max(pil_image.size) > WEBP_MAX_DIMENSION:
+                            width, height = pil_image.size
+                            print(
+                                f"Warning: {width}x{height} exceeds WebP's "
+                                f"{WEBP_MAX_DIMENSION}-pixel limit; saving as PNG instead.",
+                                file=sys.stderr,
+                            )
+                            save_format = 'png'
+                        filename = output_path / f"gemini_{timestamp}_{image_count}.{save_format}"
                         _save_image(
-                            pil_image, filename, output_format, prompt,
+                            pil_image, filename, save_format, prompt,
                             model_id, aspect_ratio, temperature, image_size,
                             thinking_level, google_search,
                         )

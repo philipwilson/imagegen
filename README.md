@@ -117,7 +117,7 @@ recommends Nano Banana 2.1 as the replacement.
 | `--image` | `-i` | Reference image(s) for editing (up to 14) |
 | `--number` | `-n` | Number of images to generate |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
-| `--format` | | Output format (`png` or `webp`) |
+| `--format` | | Output format (`png` or `webp`). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it |
 | `--output` | `-o` | Output directory (default: `output/`) |
 | `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`, `nb3`), or `8K` (`nb3` only). Not supported by `flash`. |
 | `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |

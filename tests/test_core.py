@@ -343,6 +343,28 @@ def test_webp_output_format(tmp_path):
         assert img.format == "WEBP"
 
 
+def test_webp_falls_back_to_png_when_image_exceeds_webp_limit(tmp_path, capsys):
+    buf = io.BytesIO()
+    Image.new("RGB", (core.WEBP_MAX_DIMENSION + 1, 2), "red").save(buf, format="PNG")
+    data = buf.getvalue()
+    part = SimpleNamespace(
+        text=None,
+        inline_data=SimpleNamespace(data=data, mime_type="image/png"),
+        as_image=lambda: SimpleNamespace(image_bytes=data),
+    )
+    client, _ = _fake_client([SimpleNamespace(parts=[part])])
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            "a skyline", model="nb3", aspect_ratio="8:1", image_size="8K",
+            output_format="webp", output_dir=str(tmp_path),
+        )
+    assert [p.suffix for p in saved] == [".png"]
+    with Image.open(saved[0]) as img:
+        assert img.format == "PNG"
+        assert img.info["model"] == core.MODELS["nb3"]
+    assert "saving as PNG instead" in capsys.readouterr().err
+
+
 def test_multiple_images_and_deprecation_warning(tmp_path, capsys):
     client, calls = _fake_client(
         responses=[

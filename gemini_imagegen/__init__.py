@@ -2,6 +2,6 @@
 
 __version__ = "0.1.0"
 
-from .core import generate_image
+from .core import GenerationInterrupted, generate_image
 
-__all__ = ["__version__", "generate_image"]
+__all__ = ["GenerationInterrupted", "__version__", "generate_image"]

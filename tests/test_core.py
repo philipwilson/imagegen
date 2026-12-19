@@ -54,7 +54,7 @@ def test_unknown_model_raises():
 
 def test_invalid_output_format_raises():
     with pytest.raises(ValueError, match="Invalid output format"):
-        core.generate_image("a cat", output_format="jpeg")
+        core.generate_image("a cat", output_format="gif")
 
 
 def test_non_positive_number_raises():
@@ -250,6 +250,119 @@ def test_svg_warns_when_model_returns_only_a_raster(tmp_path, capsys):
         saved = core.generate_image("a logo", model="nb3", svg=True, output_dir=str(tmp_path))
     assert [p.suffix for p in saved] == [".png"]
     assert "returned no SVG" in capsys.readouterr().err
+
+
+# --- JPEG output tests ---
+
+
+def _jpeg_part():
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buf, format="JPEG")
+    return SimpleNamespace(
+        text=None, inline_data=SimpleNamespace(data=buf.getvalue(), mime_type="image/jpeg")
+    )
+
+
+def test_jpeg_converts_non_jpeg_image(tmp_path):
+    buf = io.BytesIO()
+    Image.new("RGBA", (4, 4), (255, 0, 0, 255)).save(buf, format="PNG")
+    part = SimpleNamespace(
+        text=None, inline_data=SimpleNamespace(data=buf.getvalue(), mime_type="image/png")
+    )
+    client, _ = _fake_client([SimpleNamespace(parts=[part])])
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image("a cat", output_format="jpeg", output_dir=str(tmp_path))
+    assert [p.suffix for p in saved] == [".jpg"]
+    with Image.open(saved[0]) as img:
+        assert img.format == "JPEG"
+        assert img.mode == "RGB"
+
+
+def test_jpeg_bytes_from_model_are_written_unchanged(tmp_path):
+    part = _jpeg_part()
+    client, _ = _fake_client([SimpleNamespace(parts=[part])])
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image("a cat", output_format="jpeg", output_dir=str(tmp_path))
+    assert saved[0].suffix == ".jpg"
+    assert saved[0].read_bytes() == part.inline_data.data
+
+
+def test_jpeg_rejected_with_transparent():
+    with pytest.raises(ValueError, match="jpeg cannot be combined with --transparent"):
+        core.generate_image("a sticker", model="nb3", output_format="jpeg", transparent=True)
+
+
+@pytest.mark.parametrize("preview", [_jpeg_part, _image_part])
+def test_svg_with_jpeg_format_keeps_preview_numbering(tmp_path, capsys, preview):
+    responses = [
+        SimpleNamespace(parts=[_svg_part(), preview()]),
+        SimpleNamespace(parts=[_svg_part(), preview()]),
+    ]
+    client, _ = _fake_client(responses)
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            "a logo", model="nb3", svg=True, number=2,
+            output_format="jpeg", output_dir=str(tmp_path),
+        )
+    names = [p.name.split("_", 3)[3] for p in saved]
+    assert names == ["1.svg", "1.jpg", "2.svg", "2.jpg"]
+    assert capsys.readouterr().out.count("(SVG preview)") == 2
+
+
+# --- Custom dimension tests ---
+
+
+def test_custom_dimensions_leave_aspect_ratio_unset(tmp_path):
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            "a thumbnail", model="nb3", image_size="1280x720", output_dir=str(tmp_path)
+        )
+    image_config = calls[0]["config"].image_config
+    assert image_config.image_size == "1280x720"
+    assert image_config.aspect_ratio is None
+    with Image.open(saved[0]) as img:
+        assert img.info["image_size"] == "1280x720"
+        assert "aspect_ratio" not in img.info
+
+
+def test_aspect_ratio_defaults_to_square_without_custom_dimensions(tmp_path):
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image("a cat", model="nb3", output_dir=str(tmp_path))
+    assert calls[0]["config"].image_config.aspect_ratio == "1:1"
+    with Image.open(saved[0]) as img:
+        assert img.info["aspect_ratio"] == "1:1"
+
+
+def test_custom_dimensions_rejected_with_aspect_ratio():
+    with pytest.raises(ValueError, match="cannot be combined with --aspect"):
+        core.generate_image("a cat", model="nb3", image_size="1024x768", aspect_ratio="4:3")
+
+
+@pytest.mark.parametrize("size", ["511x1024", "1024x511", "2049x1024", "1024x2049"])
+def test_custom_dimensions_out_of_range_rejected(size):
+    with pytest.raises(ValueError, match="out of range"):
+        core.generate_image("a cat", model="nb3", image_size=size)
+
+
+@pytest.mark.parametrize("size", ["512x512", "2048x2048"])
+def test_custom_dimensions_range_is_inclusive(tmp_path, size):
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        core.generate_image("a cat", model="nb3", image_size=size, output_dir=str(tmp_path))
+    assert calls[0]["config"].image_config.image_size == size
+
+
+@pytest.mark.parametrize("model", [m for m in core.MODEL_SPECS if m != "nb3"])
+def test_custom_dimensions_rejected_for_unsupported_models(model):
+    with pytest.raises(ValueError, match="Custom dimensions are not supported"):
+        core.generate_image("a cat", model=model, image_size="1024x768")
+
+
+def test_custom_dimensions_rejected_with_svg():
+    with pytest.raises(ValueError, match="'1024x768' is not supported with --svg"):
+        core.generate_image("a logo", model="nb3", svg=True, image_size="1024x768")
 
 
 # --- Authentication precedence tests ---

@@ -7,6 +7,9 @@ from pathlib import Path
 from . import __version__
 from .core import (
     ASPECT_RATIOS,
+    CUSTOM_DIMENSION_MAX,
+    CUSTOM_DIMENSION_MIN,
+    CUSTOM_DIMENSION_PATTERN,
     DEFAULT_MODEL,
     EXTREME_ASPECT_RATIOS,
     IMAGE_SIZES,
@@ -25,6 +28,16 @@ def _model_help() -> str:
         note = f"; DEPRECATED: {spec.deprecated}" if spec.deprecated else ''
         parts.append(f"{alias} ({spec.description}{note})")
     return f"Model: {', '.join(parts)}. Default: {DEFAULT_MODEL}"
+
+
+def _image_size(value: str) -> str:
+    """argparse type for --image-size: a named size or custom WIDTHxHEIGHT."""
+    if value in IMAGE_SIZES or CUSTOM_DIMENSION_PATTERN.fullmatch(value):
+        return value
+    raise argparse.ArgumentTypeError(
+        f"invalid value '{value}' (choose from {', '.join(IMAGE_SIZES)}, "
+        "or custom WIDTHxHEIGHT such as 1024x768)"
+    )
 
 
 def main():
@@ -49,6 +62,8 @@ Examples:
   %(prog)s --model nb3 --image-size 8K "Print-resolution botanical poster"
   %(prog)s --transparent "Die-cut sticker of a smiling red apple"
   %(prog)s --svg "Flat coffee shop logo with the text HELLO BREW"
+  %(prog)s --format jpeg "Photo of a lighthouse at dusk"
+  %(prog)s --image-size 1280x720 "Video thumbnail of a rocket launch"
         """
     )
     parser.add_argument(
@@ -82,9 +97,9 @@ Examples:
     parser.add_argument(
         '--aspect', '-a',
         choices=ASPECT_RATIOS,
-        default='1:1',
         help=(
-            'Aspect ratio. Default: 1:1. Panoramic ratios '
+            'Aspect ratio. Default: 1:1. Not combinable with a custom '
+            'WIDTHxHEIGHT --image-size. Panoramic ratios '
             f"({', '.join(EXTREME_ASPECT_RATIOS)}) are supported by: "
             f"{', '.join(models_supporting(lambda s: EXTREME_ASPECT_RATIOS[0] in s.aspect_ratios))}"
         )
@@ -104,7 +119,10 @@ Examples:
         '--format',
         choices=OUTPUT_FORMATS,
         default='png',
-        help='Output format. Default: png'
+        help=(
+            'Output format. Default: png. jpeg is not combinable with --transparent; '
+            'only png files carry prompt metadata'
+        )
     )
     parser.add_argument(
         '--output', '-o',
@@ -113,12 +131,16 @@ Examples:
     )
     parser.add_argument(
         '--image-size',
-        choices=IMAGE_SIZES,
+        type=_image_size,
+        metavar=f"{{{','.join(IMAGE_SIZES)},WIDTHxHEIGHT}}",
         help=(
             f"Output image size. 4K is supported by: "
             f"{', '.join(models_supporting(lambda s: '4K' in s.image_sizes))}; "
             f"8K by: {', '.join(models_supporting(lambda s: '8K' in s.image_sizes))}; "
-            f"not supported by: {', '.join(models_supporting(lambda s: not s.image_sizes))}"
+            f"not supported by: {', '.join(models_supporting(lambda s: not s.image_sizes))}. "
+            f"Custom WIDTHxHEIGHT pixel dimensions ({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} "
+            "per side, not combinable with --aspect or --svg) are supported by: "
+            f"{', '.join(models_supporting(lambda s: s.supports_custom_dimensions))}"
         )
     )
     parser.add_argument(

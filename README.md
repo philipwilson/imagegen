@@ -92,6 +92,12 @@ gemini-imagegen --transparent "Die-cut sticker of a smiling red apple"
 
 # Layered SVG with editable text (nb3 only); saves an .svg plus a raster preview
 gemini-imagegen --svg "Flat coffee shop logo with the text HELLO BREW"
+
+# Save as JPEG
+gemini-imagegen --format jpeg "Photo of a lighthouse at dusk"
+
+# Exact pixel dimensions (nb3 only); do not pass --aspect
+gemini-imagegen --image-size 1280x720 "Video thumbnail of a rocket launch"
 ```
 
 ## Models
@@ -118,14 +124,14 @@ recommends Nano Banana 2.1 as the replacement.
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--model` | `-m` | Model to use (see above) |
-| `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model) |
+| `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model). Default `1:1`. Cannot be combined with a custom `WIDTHxHEIGHT` `--image-size` |
 | `--file` | `-f` | Read prompt from a file |
 | `--image` | `-i` | Reference image(s) for editing (up to 14) |
 | `--number` | `-n` | Number of images to generate |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
-| `--format` | | Output format (`png` or `webp`). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it |
+| `--format` | | Output format (`png`, `webp` or `jpeg`, saved as `.jpg`). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files carry prompt metadata |
 | `--output` | `-o` | Output directory (default: `output/`) |
-| `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`, `nb3`), or `8K` (`nb3` only). Not supported by `flash`. |
+| `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`, `nb3`), or `8K` (`nb3` only). Not supported by `flash`. `nb3` also accepts custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect` or `--svg`. |
 | `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
 | `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `nb3`, `pro`, `flash2`). |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
@@ -138,7 +144,7 @@ recommends Nano Banana 2.1 as the replacement.
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
-Per-model capabilities (aspect ratios, image sizes, thinking levels, Google Search grounding, reference images, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
+Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, reference images, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
 
 ### Transparent and SVG output
 
@@ -152,7 +158,7 @@ only when the viewer can load it. PNG metadata cannot be embedded in an
 
 ## PNG Metadata
 
-Generated PNG files include metadata with the prompt, model, aspect ratio, and (when set) temperature, image size, thinking level, and Google Search grounding used. View with:
+Generated PNG files include metadata with the prompt, model, aspect ratio (omitted for custom `WIDTHxHEIGHT` sizes), and (when set) temperature, image size, thinking level, and Google Search grounding used. WebP and JPEG files carry no metadata. View with:
 
 ```bash
 gemini-imageinfo output/gemini_20231130_123456_1.png
@@ -181,6 +187,10 @@ saved_files = generate_image(
 # Transparent sticker and layered SVG logo (nb3)
 saved_files = generate_image(prompt="A die-cut sticker of a red apple", transparent=True)
 saved_files = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # [.svg, preview]
+
+# JPEG output, and exact pixel dimensions (nb3; leave aspect_ratio unset)
+saved_files = generate_image(prompt="A lighthouse at dusk", output_format="jpeg")
+saved_files = generate_image(prompt="A rocket launch thumbnail", image_size="1280x720")
 
 # Nano Banana 2.1 panorama at 4K with high thinking and Google Search grounding
 saved_files = generate_image(

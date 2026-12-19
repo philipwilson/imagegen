@@ -51,6 +51,8 @@ def test_cli_positional_prompt_forwards_arguments(monkeypatch, tmp_path):
         google_search=True,
         transparent=False,
         svg=False,
+        mask=None,
+        upscale=False,
     )
 
 
@@ -83,6 +85,35 @@ def test_cli_forwards_jpeg_format(monkeypatch, tmp_path):
         code = _run_cli(monkeypatch, ["A cat", "--format", "jpeg"])
     assert code == 0
     assert mock_gen.call_args.kwargs["output_format"] == "jpeg"
+
+
+def test_cli_forwards_mask_and_url_input(monkeypatch, tmp_path):
+    url = "https://www.youtube.com/watch?v=abc123"
+    with patch.object(cli, "generate_image", return_value=[tmp_path / "a.png"]) as mock_gen:
+        code = _run_cli(
+            monkeypatch, ["Add a balloon", "-i", "photo.jpg", "-i", url, "--mask", "sky.png"]
+        )
+    assert code == 0
+    assert mock_gen.call_args.kwargs["images"] == ["photo.jpg", url]
+    assert mock_gen.call_args.kwargs["mask"] == Path("sky.png")
+    assert mock_gen.call_args.kwargs["upscale"] is False
+
+
+def test_cli_upscale_needs_no_prompt(monkeypatch, tmp_path):
+    with patch.object(cli, "generate_image", return_value=[tmp_path / "a.png"]) as mock_gen:
+        code = _run_cli(monkeypatch, ["--upscale", "-i", "photo.jpg", "--image-size", "4K"])
+    assert code == 0
+    assert mock_gen.call_args.kwargs["prompt"] == ""
+    assert mock_gen.call_args.kwargs["upscale"] is True
+    assert mock_gen.call_args.kwargs["aspect_ratio"] is None
+
+
+def test_cli_upscale_rejects_prompt(monkeypatch, capsys):
+    with patch.object(cli, "generate_image") as mock_gen:
+        code = _run_cli(monkeypatch, ["--upscale", "-i", "photo.jpg", "Make it sharper"])
+    assert code == 2
+    assert "--upscale takes no prompt" in capsys.readouterr().err
+    mock_gen.assert_not_called()
 
 
 def test_cli_reads_prompt_from_file(monkeypatch, tmp_path):

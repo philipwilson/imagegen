@@ -1,6 +1,7 @@
 """Core image generation functionality (Gemini image models via generate_content)."""
 
 import io
+import mimetypes
 import os
 import re
 import sys
@@ -13,7 +14,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageOps
 from PIL.PngImagePlugin import PngInfo
 
 # Load .env file if present
@@ -50,9 +51,23 @@ CUSTOM_DIMENSION_MIN = 512
 CUSTOM_DIMENSION_MAX = 2048
 # File extension per output format.
 OUTPUT_EXTENSIONS = {'png': 'png', 'webp': 'webp', 'jpeg': 'jpg'}
-# The Gemini Developer API (API key) only accepts ImageConfig.background and
-# ImageConfig.task on this API version; the default version answers HTTP 400
-# "Unknown name". Vertex AI accepts them as is (verified December 2026).
+# Sizes --upscale can target. 8K needs an input of at least 2K (Google's docs).
+UPSCALE_IMAGE_SIZES = ('2K', '4K', '8K')
+# Video and PDF inputs passed with -i. A video is a local file or a YouTube
+# URL (any youtube.com or youtu.be address; the API decides which it can
+# read); other URLs are not fetched. Local videos and PDFs are sent inline.
+# No size limit is enforced here: inline videos up to 210 MB were accepted by
+# the Gemini API (verified December 2026).
+YOUTUBE_URL_PATTERN = re.compile(
+    r'https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be)/\S+', re.IGNORECASE
+)
+PDF_MIME_TYPE = 'application/pdf'
+# The Gemini Developer API (API key) only accepts ImageConfig.background,
+# ImageConfig.task and Part.image_metadata (mask editing) on this API version;
+# the default version answers HTTP 400 "Unknown name" (verified December
+# 2026). Vertex AI accepted background and task without an override when
+# --transparent and --svg were added; mask editing and upscaling have not
+# been tried on Vertex AI.
 _NEW_IMAGE_FIELDS_API_VERSION = 'v1alpha'
 TEMPERATURE_RANGE = (0.0, 2.0)
 MAX_REFERENCE_IMAGES = 14
@@ -77,6 +92,9 @@ class ModelSpec:
     supports_transparent: bool = False     # True: --transparent (RGBA output) accepted
     supports_svg: bool = False             # True: --svg (layered SVG output) accepted
     supports_custom_dimensions: bool = False  # True: custom WIDTHxHEIGHT --image-size accepted
+    supports_mask: bool = False            # True: --mask (binary mask editing) accepted
+    supports_upscale: bool = False         # True: --upscale (enlarge inputs unchanged) accepted
+    supports_video: bool = False           # True: video inputs (file or YouTube URL) accepted
 
 
 def _gemini3(
@@ -91,6 +109,9 @@ def _gemini3(
     supports_transparent: bool = False,
     supports_svg: bool = False,
     supports_custom_dimensions: bool = False,
+    supports_mask: bool = False,
+    supports_upscale: bool = False,
+    supports_video: bool = True,
 ) -> ModelSpec:
     """Shared capabilities of the Gemini 3 image family."""
     return ModelSpec(
@@ -105,6 +126,9 @@ def _gemini3(
         supports_transparent=supports_transparent,
         supports_svg=supports_svg,
         supports_custom_dimensions=supports_custom_dimensions,
+        supports_mask=supports_mask,
+        supports_upscale=supports_upscale,
+        supports_video=supports_video,
     )
 
 
@@ -120,10 +144,12 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                        deprecated='since 2026-10-06, no shutdown date yet, use nb21 or nb3'),
     'flash-lite': _gemini3('gemini-3.1-flash-lite-image', 'Nano Banana 2 Lite',
                            supports_search=False),
-    # Pro accepts --image-size and Google Search, but not panoramic ratios (verified against the API).
+    # Pro accepts --image-size and Google Search, but not panoramic ratios or
+    # video inputs (verified against the API).
     'pro': _gemini3('gemini-3-pro-image', 'Nano Banana Pro - higher quality',
                     aspect_ratios=GEMINI_ASPECT_RATIOS,
-                    thinking_levels=('low', 'high')),
+                    thinking_levels=('low', 'high'),
+                    supports_video=False),
     # nb21 returns every image twice (same pixels, re-encoded) when TEXT is
     # also requested, so -n 1 would save two files. Requesting IMAGE alone
     # yields exactly one part (verified October 2026).
@@ -132,16 +158,19 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                      thinking_levels=('minimal', 'medium', 'high')),
     # Nano Banana 3 (released 2026-12-08, Gemini API paid tier only). Adds 8K
     # output, transparent backgrounds, layered SVG output and custom
-    # WIDTHxHEIGHT dimensions. Unlike nb21 it returns a single image part when
-    # TEXT is also requested. Ratios, sizes, thinking levels, search,
-    # temperature, transparency, SVG and custom dimensions were verified
+    # WIDTHxHEIGHT dimensions, binary mask editing and upscaling. Unlike nb21
+    # it returns a single image part when TEXT is also requested. Ratios,
+    # sizes, thinking levels, search, temperature, transparency, SVG, custom
+    # dimensions, mask editing, upscaling and video/PDF inputs were verified
     # against the Gemini API in December 2026.
     'nb3': _gemini3('gemini-nano-banana-3', 'Nano Banana 3 - latest, up to 8K',
                     image_sizes=('1K', '2K', '4K', '8K'),
                     thinking_levels=('minimal', 'medium', 'high'),
                     supports_transparent=True,
                     supports_svg=True,
-                    supports_custom_dimensions=True),
+                    supports_custom_dimensions=True,
+                    supports_mask=True,
+                    supports_upscale=True),
 }
 
 DEFAULT_MODEL = 'nb3'
@@ -174,6 +203,60 @@ def models_supporting(predicate) -> list[str]:
     return [alias for alias, spec in MODEL_SPECS.items() if predicate(spec)]
 
 
+def _is_url(ref) -> bool:
+    return isinstance(ref, str) and ref.lower().startswith(('http://', 'https://'))
+
+
+def _input_kind(ref) -> tuple[str, str | None]:
+    """Classify a -i input as ('image' | 'video' | 'pdf', MIME type or None)."""
+    if _is_url(ref):
+        if not YOUTUBE_URL_PATTERN.fullmatch(ref):
+            raise ValueError(
+                f"Unsupported URL input: {ref}. Only YouTube URLs are accepted; "
+                "download other files and pass the local path"
+            )
+        return 'video', 'video/mp4'
+    mime_type, _ = mimetypes.guess_type(str(ref))
+    if mime_type == PDF_MIME_TYPE:
+        return 'pdf', mime_type
+    if mime_type and mime_type.startswith('video/'):
+        return 'video', mime_type
+    return 'image', None
+
+
+def _validate_mask(base_path: Path, mask_path: Path) -> None:
+    """Check the rules the API enforces for a binary mask edit."""
+    if not mask_path.exists():
+        raise ValueError(f"Mask not found: {mask_path}")
+    try:
+        with Image.open(mask_path) as mask_image:
+            mask_format = mask_image.format
+            mask_size = mask_image.size
+            brightest = mask_image.convert('L').getextrema()[1]
+        with Image.open(base_path) as base_image:
+            # The API compares against the base image as displayed.
+            base_size = ImageOps.exif_transpose(base_image).size
+            has_alpha = 'A' in base_image.getbands() or 'transparency' in base_image.info
+            base_transparent = (
+                has_alpha and base_image.convert('RGBA').getchannel('A').getextrema()[0] < 255
+            )
+    except OSError as e:
+        raise ValueError(f"Cannot read image for mask edit: {e}") from e
+    if base_transparent:
+        raise ValueError(
+            f"The base image has transparent pixels, which mask editing does not accept: {base_path}"
+        )
+    if mask_format != 'PNG':
+        raise ValueError(f"The mask must be a PNG file, got {mask_format}: {mask_path}")
+    if mask_size != base_size:
+        raise ValueError(
+            f"The mask is {mask_size[0]}x{mask_size[1]} but the base image is "
+            f"{base_size[0]}x{base_size[1]}; they must match exactly"
+        )
+    if brightest <= 127:
+        raise ValueError("The mask has no white pixels; white marks the area to edit")
+
+
 def _save_image(
     pil_image: Image.Image,
     filename: Path,
@@ -187,11 +270,14 @@ def _save_image(
     google_search: bool = False,
     transparent: bool = False,
     svg: bool = False,
+    mask: bool = False,
+    upscale: bool = False,
 ) -> None:
     """Save a PIL image with optional PNG metadata."""
     if output_format == 'png':
         metadata = PngInfo()
-        metadata.add_text("prompt", prompt)
+        if prompt:
+            metadata.add_text("prompt", prompt)
         metadata.add_text("model", model_id)
         if aspect_ratio is not None:
             metadata.add_text("aspect_ratio", aspect_ratio)
@@ -207,6 +293,10 @@ def _save_image(
             metadata.add_text("background", "transparent")
         if svg:
             metadata.add_text("svg_preview", "true")
+        if mask:
+            metadata.add_text("mask_edit", "true")
+        if upscale:
+            metadata.add_text("upscale", "true")
         pil_image.save(filename, pnginfo=metadata)
     elif output_format == 'webp':
         pil_image.save(filename, format='WEBP')
@@ -266,7 +356,7 @@ def generate_image(
     model: str = DEFAULT_MODEL,
     aspect_ratio: str | None = None,
     output_dir: str = 'output',
-    images: list[Path] | None = None,
+    images: list[Path | str] | None = None,
     number: int = 1,
     temperature: float | None = None,
     output_format: str = 'png',
@@ -275,19 +365,23 @@ def generate_image(
     google_search: bool = False,
     transparent: bool = False,
     svg: bool = False,
+    mask: Path | str | None = None,
+    upscale: bool = False,
 ) -> list[Path]:
     """
     Generate images from a text prompt using a Gemini image model.
 
     Args:
-        prompt: Text description of the image to generate
+        prompt: Text description of the image to generate (empty with upscale)
         model: Model alias, a key of MODEL_SPECS (default: 'nb3')
         aspect_ratio: Image aspect ratio (e.g., '1:1', '16:9'); allowed values
             depend on the model, see MODEL_SPECS[model].aspect_ratios.
             Defaults to '1:1'. Cannot be combined with custom WIDTHxHEIGHT
             image_size values (the API rejects both together)
         output_dir: Directory to save generated images
-        images: Optional list of reference image paths (up to 14)
+        images: Optional list of inputs (up to 14): reference image paths,
+            PDF paths, and on models with MODEL_SPECS[model].supports_video
+            video paths or YouTube URLs. Local videos and PDFs are sent inline
         number: Number of images to generate (default: 1)
         temperature: Generation temperature 0.0-2.0
         output_format: Output format 'png', 'webp' or 'jpeg' (default: 'png').
@@ -306,6 +400,16 @@ def generate_image(
             an .svg file plus a flattened raster preview. Not combinable with
             google_search; image_size is limited to SVG_IMAGE_SIZES. Supported
             models have MODEL_SPECS[model].supports_svg == True
+        mask: Path to a binary PNG mask for the first entry of images (the
+            base image); only its white area is edited. Must match the base
+            image's dimensions, and the base image must be opaque. Not
+            combinable with svg. aspect_ratio stays unset unless given.
+            Supported models have MODEL_SPECS[model].supports_mask == True
+        upscale: Enlarge every entry of images to image_size (one of
+            UPSCALE_IMAGE_SIZES) without changing its content; returns one
+            image per input. Takes no prompt, aspect_ratio, google_search, svg,
+            transparent or mask, and number must be 1. Supported models have
+            MODEL_SPECS[model].supports_upscale == True
 
     Returns:
         List of paths to saved images (with svg, the .svg files and their previews)
@@ -352,9 +456,10 @@ def generate_image(
                 "Custom --image-size dimensions cannot be combined with --aspect"
             )
     else:
-        if aspect_ratio is None:
+        # A mask edit or upscale keeps the input's shape unless told otherwise.
+        if aspect_ratio is None and mask is None and not upscale:
             aspect_ratio = '1:1'
-        if aspect_ratio not in spec.aspect_ratios:
+        if aspect_ratio is not None and aspect_ratio not in spec.aspect_ratios:
             raise ValueError(
                 f"Aspect ratio '{aspect_ratio}' is not supported by {label}. "
                 f"Choose from: {list(spec.aspect_ratios)}"
@@ -393,14 +498,56 @@ def generate_image(
             "JPEG cannot store an alpha channel"
         )
 
+    input_kinds = [_input_kind(ref)[0] for ref in images or ()]
     if images:
         if not spec.max_reference_images:
             raise ValueError(f"Reference images are not supported by {label}")
         if len(images) > spec.max_reference_images:
             raise ValueError(f"{label} accepts at most {spec.max_reference_images} reference images")
-        for img_path in images:
-            if not Path(img_path).exists():
-                raise ValueError(f"Image not found: {img_path}")
+        if 'video' in input_kinds and not spec.supports_video:
+            raise ValueError(f"Video inputs are not supported by {label}")
+        for ref, kind in zip(images, input_kinds):
+            if _is_url(ref):
+                continue
+            if not Path(ref).exists():
+                noun = {'image': 'Image', 'video': 'Video', 'pdf': 'PDF'}[kind]
+                raise ValueError(f"{noun} not found: {ref}")
+
+    if mask is not None:
+        if not spec.supports_mask:
+            raise ValueError(f"--mask is not supported by {label}")
+        if upscale:
+            raise ValueError("--mask cannot be combined with --upscale")
+        if svg:
+            raise ValueError("--mask cannot be combined with --svg")
+        if not images or input_kinds[0] != 'image':
+            raise ValueError("--mask needs a base image as the first --image/-i input")
+        _validate_mask(Path(images[0]), Path(mask))
+
+    if upscale:
+        if not spec.supports_upscale:
+            raise ValueError(f"--upscale is not supported by {label}")
+        if prompt and prompt.strip():
+            raise ValueError("--upscale takes no prompt: it enlarges the inputs unchanged")
+        if not images or any(kind != 'image' for kind in input_kinds):
+            raise ValueError("--upscale needs one or more image inputs (--image/-i)")
+        if image_size not in UPSCALE_IMAGE_SIZES:
+            raise ValueError(
+                f"--upscale needs --image-size set to one of: {list(UPSCALE_IMAGE_SIZES)}"
+            )
+        if aspect_ratio is not None:
+            raise ValueError("--upscale cannot be combined with --aspect")
+        if google_search:
+            raise ValueError("--upscale cannot be combined with --search")
+        if svg:
+            raise ValueError("--upscale cannot be combined with --svg")
+        if transparent:
+            raise ValueError(
+                "--upscale cannot be combined with --transparent: "
+                "the output keeps the input's background"
+            )
+        if number != 1:
+            raise ValueError("--upscale returns one image per input; --number must be 1")
 
     if temperature is not None:
         if not spec.supports_temperature:
@@ -418,8 +565,11 @@ def generate_image(
     if spec.deprecated:
         print(f"Warning: model {label} is deprecated by Google ({spec.deprecated}).", file=sys.stderr)
 
-    print(f"Generating {number} image(s)...")
-    print(f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}")
+    if upscale:
+        print(f"Upscaling {len(images)} image(s)...")
+    else:
+        print(f"Generating {number} image(s)...")
+        print(f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}")
     print(f"  Model: {model_id}")
     if aspect_ratio:
         print(f"  Aspect ratio: {aspect_ratio}")
@@ -435,6 +585,8 @@ def generate_image(
         print("  Background: transparent")
     if svg:
         print("  Output: layered SVG with raster preview")
+    if mask is not None:
+        print(f"  Mask: {mask} (edits limited to its white area)")
 
     timestamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')
     saved_files = _generate_gemini(
@@ -442,6 +594,7 @@ def generate_image(
         temperature, output_format, images, image_size,
         output_path, timestamp, spec.response_modalities,
         thinking_level, google_search, transparent, svg,
+        Path(mask) if mask is not None else None, upscale,
     )
 
     if not saved_files:
@@ -458,7 +611,7 @@ def _generate_gemini(
     aspect_ratio: str | None,
     temperature: float | None,
     output_format: str,
-    images: list[Path] | None,
+    images: list[Path | str] | None,
     image_size: str | None,
     output_path: Path,
     timestamp: str,
@@ -467,6 +620,8 @@ def _generate_gemini(
     google_search: bool = False,
     transparent: bool = False,
     svg: bool = False,
+    mask: Path | None = None,
+    upscale: bool = False,
 ) -> list[Path]:
     """Generate images using Gemini models."""
     # Build generation config. Custom WIDTHxHEIGHT dimensions and aspect_ratio
@@ -480,11 +635,14 @@ def _generate_gemini(
         image_config.background = types.Background.TRANSPARENT
     if svg:
         image_config.task = types.ImageTask.SVG_LAYERING
+    if upscale:
+        image_config.task = types.ImageTask.UPSCALE
     gen_config = types.GenerateContentConfig(
         response_modalities=list(response_modalities),
         image_config=image_config,
     )
-    if (transparent or svg) and not getattr(client, 'vertexai', False):
+    needs_new_fields = transparent or svg or upscale or mask is not None
+    if needs_new_fields and not getattr(client, 'vertexai', False):
         gen_config.http_options = types.HttpOptions(api_version=_NEW_IMAGE_FIELDS_API_VERSION)
     if temperature is not None:
         gen_config.temperature = temperature
@@ -505,15 +663,43 @@ def _generate_gemini(
     image_count = 0
 
     with ExitStack() as stack:
-        # Build contents list with prompt and optional reference images
-        contents: list = [prompt]
+        # Build contents: the prompt (none when upscaling), then the inputs.
+        contents: list = [] if upscale else [prompt]
         if images:
-            print(f"  Reference images: {len(images)}")
-            for img_path in images:
-                path = Path(img_path)
+            print(f"  Inputs: {len(images)}")
+            for index, ref in enumerate(images):
+                kind, mime_type = _input_kind(ref)
+                if _is_url(ref):
+                    contents.append(types.Part(
+                        file_data=types.FileData(file_uri=ref, mime_type=mime_type)
+                    ))
+                    continue
+                path = Path(ref)
                 if not path.exists():
-                    raise ValueError(f"Image not found: {img_path}")
-                contents.append(stack.enter_context(Image.open(path)))
+                    raise ValueError(f"Image not found: {ref}")
+                if kind != 'image':
+                    contents.append(types.Part(
+                        inline_data=types.Blob(data=path.read_bytes(), mime_type=mime_type)
+                    ))
+                elif mask is not None and index == 0:
+                    # The base image and its mask go as raw bytes so their
+                    # pixel dimensions reach the API unchanged.
+                    with Image.open(path) as base_image:
+                        base_mime = Image.MIME.get(base_image.format, 'image/png')
+                    contents.append(types.Part(
+                        inline_data=types.Blob(data=path.read_bytes(), mime_type=base_mime),
+                        image_metadata=types.ImageMetadata(
+                            reference_type=types.ImageReferenceType.BASE_IMAGE
+                        ),
+                    ))
+                    contents.append(types.Part(
+                        inline_data=types.Blob(data=mask.read_bytes(), mime_type='image/png'),
+                        image_metadata=types.ImageMetadata(
+                            reference_type=types.ImageReferenceType.MASK
+                        ),
+                    ))
+                else:
+                    contents.append(stack.enter_context(Image.open(path)))
 
         for i in range(number):
             if number > 1:
@@ -584,6 +770,7 @@ def _generate_gemini(
                                 pil_image, filename, save_format, prompt,
                                 model_id, aspect_ratio, temperature, image_size,
                                 thinking_level, google_search, transparent, svg,
+                                mask is not None, upscale,
                             )
                     saved_files.append(filename)
                     print(f"  Saved: {filename}{' (SVG preview)' if is_preview else ''}")

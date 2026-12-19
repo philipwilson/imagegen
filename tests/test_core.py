@@ -365,6 +365,264 @@ def test_custom_dimensions_rejected_with_svg():
         core.generate_image("a logo", model="nb3", svg=True, image_size="1024x768")
 
 
+# --- Mask editing tests ---
+
+
+def _mask_files(tmp_path, base_size=(8, 8), mask_size=(8, 8), mask_format="PNG", white=True):
+    base = tmp_path / "base.jpg"
+    Image.new("RGB", base_size, "blue").save(base)
+    mask = tmp_path / ("mask.png" if mask_format == "PNG" else "mask.jpg")
+    mask_image = Image.new("L", mask_size, 0)
+    if white:
+        mask_image.putpixel((0, 0), 255)
+    mask_image.save(mask, format=mask_format)
+    return base, mask
+
+
+def test_mask_edit_labels_base_and_mask_parts(tmp_path):
+    base, mask = _mask_files(tmp_path)
+    extra = tmp_path / "extra.png"
+    Image.new("RGB", (4, 4), "green").save(extra)
+    client, calls = _fake_client()
+    client.vertexai = False
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            "add a balloon", model="nb3", images=[base, extra], mask=mask,
+            output_dir=str(tmp_path / "out"),
+        )
+    contents = calls[0]["contents"]
+    assert contents[0] == "add a balloon"
+    base_part, mask_part = contents[1], contents[2]
+    assert base_part.image_metadata.reference_type == core.types.ImageReferenceType.BASE_IMAGE
+    assert base_part.inline_data.data == base.read_bytes()
+    assert base_part.inline_data.mime_type == "image/jpeg"
+    assert mask_part.image_metadata.reference_type == core.types.ImageReferenceType.MASK
+    assert mask_part.inline_data.data == mask.read_bytes()
+    assert mask_part.inline_data.mime_type == "image/png"
+    assert isinstance(contents[3], Image.Image)
+    config = calls[0]["config"]
+    assert config.http_options.api_version == "v1alpha"
+    assert config.image_config.aspect_ratio is None
+    with Image.open(saved[0]) as img:
+        assert img.info["mask_edit"] == "true"
+        assert "aspect_ratio" not in img.info
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"mask_format": "JPEG"}, "must be a PNG file"),
+        ({"mask_size": (8, 4)}, "they must match exactly"),
+        ({"white": False}, "no white pixels"),
+    ],
+)
+def test_invalid_mask_rejected_before_client_creation(tmp_path, kwargs, message):
+    base, mask = _mask_files(tmp_path, **kwargs)
+    with (
+        patch.object(core, "_create_client") as mock_client,
+        pytest.raises(ValueError, match=message),
+    ):
+        core.generate_image("add a balloon", model="nb3", images=[base], mask=mask)
+    mock_client.assert_not_called()
+
+
+def test_mask_size_is_compared_after_exif_rotation(tmp_path):
+    base = tmp_path / "rotated.jpg"
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored 8x4, displayed 4x8
+    Image.new("RGB", (8, 4), "blue").save(base, exif=exif)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (4, 8), 255).save(mask)
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        core.generate_image(
+            "add a balloon", model="nb3", images=[base], mask=mask, output_dir=str(tmp_path / "o")
+        )
+    assert len(calls) == 1
+
+
+def test_mask_requirements(tmp_path):
+    base, mask = _mask_files(tmp_path)
+    with pytest.raises(ValueError, match="Mask not found"):
+        core.generate_image("x", model="nb3", images=[base], mask=tmp_path / "nope.png")
+    with pytest.raises(ValueError, match="--mask needs a base image"):
+        core.generate_image("x", model="nb3", mask=mask)
+    with pytest.raises(ValueError, match="--mask needs a base image"):
+        core.generate_image(
+            "x", model="nb3", images=["https://youtu.be/abc123", base], mask=mask
+        )
+    with pytest.raises(ValueError, match="--mask cannot be combined with --upscale"):
+        core.generate_image("", model="nb3", images=[base], mask=mask, upscale=True)
+    with pytest.raises(ValueError, match="--mask cannot be combined with --svg"):
+        core.generate_image("x", model="nb3", images=[base], mask=mask, svg=True)
+
+
+def test_mask_rejects_base_with_transparent_pixels(tmp_path):
+    base = tmp_path / "base.png"
+    Image.new("RGBA", (8, 8), (0, 0, 255, 0)).save(base)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (8, 8), 255).save(mask)
+    with pytest.raises(ValueError, match="transparent pixels"):
+        core.generate_image("x", model="nb3", images=[base], mask=mask)
+
+
+def test_mask_accepts_opaque_rgba_base_and_transparent_output(tmp_path):
+    base = tmp_path / "base.png"
+    Image.new("RGBA", (8, 8), (0, 0, 255, 255)).save(base)
+    mask = tmp_path / "mask.png"
+    Image.new("L", (8, 8), 255).save(mask)
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        core.generate_image(
+            "x", model="nb3", images=[base], mask=mask, transparent=True,
+            output_dir=str(tmp_path / "o"),
+        )
+    assert calls[0]["config"].image_config.background == core.types.Background.TRANSPARENT
+
+
+@pytest.mark.parametrize("model", [m for m in core.MODEL_SPECS if m != "nb3"])
+def test_mask_and_upscale_rejected_for_unsupported_models(tmp_path, model):
+    base, mask = _mask_files(tmp_path)
+    with pytest.raises(ValueError, match="--mask is not supported"):
+        core.generate_image("x", model=model, images=[base], mask=mask)
+    with pytest.raises(ValueError, match="--upscale is not supported"):
+        core.generate_image("", model=model, images=[base], upscale=True)
+
+
+# --- Upscale tests ---
+
+
+def test_upscale_sends_images_without_prompt_or_aspect(tmp_path):
+    refs = []
+    for name in ("a.png", "b.png"):
+        refs.append(tmp_path / name)
+        Image.new("RGB", (4, 4), "green").save(refs[-1])
+    client, calls = _fake_client([SimpleNamespace(parts=[_image_part("red"), _image_part("blue")])])
+    client.vertexai = False
+    with patch.object(core, "_create_client", return_value=client):
+        saved = core.generate_image(
+            "", model="nb3", images=refs, upscale=True, image_size="4K",
+            output_dir=str(tmp_path / "out"),
+        )
+    contents = calls[0]["contents"]
+    assert len(contents) == 2
+    assert all(isinstance(item, Image.Image) for item in contents)
+    config = calls[0]["config"]
+    assert config.image_config.task == core.types.ImageTask.UPSCALE
+    assert config.image_config.image_size == "4K"
+    assert config.image_config.aspect_ratio is None
+    assert config.http_options.api_version == "v1alpha"
+    assert [p.name.split("_", 3)[3] for p in saved] == ["1.png", "2.png"]
+    with Image.open(saved[0]) as img:
+        assert img.info["upscale"] == "true"
+        assert "prompt" not in img.info
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"prompt": "sharpen it"}, "takes no prompt"),
+        ({"images": None}, "needs one or more image inputs"),
+        ({"images": ["https://youtu.be/abc123"]}, "needs one or more image inputs"),
+        ({"image_size": None}, "needs --image-size"),
+        ({"image_size": "1K"}, "needs --image-size"),
+        ({"image_size": "1024x1024"}, "needs --image-size"),
+        ({"aspect_ratio": "16:9"}, "cannot be combined with --aspect"),
+        ({"google_search": True}, "cannot be combined with --search"),
+        ({"svg": True}, "cannot be combined with --svg"),
+        ({"transparent": True}, "cannot be combined with --transparent"),
+        ({"number": 2}, "--number must be 1"),
+    ],
+)
+def test_upscale_invalid_combinations_rejected(tmp_path, kwargs, message):
+    ref = tmp_path / "a.png"
+    Image.new("RGB", (4, 4), "green").save(ref)
+    args = {"prompt": "", "model": "nb3", "images": [ref], "upscale": True, "image_size": "2K"}
+    args.update(kwargs)
+    with pytest.raises(ValueError, match=message):
+        core.generate_image(**args)
+
+
+# --- Video and PDF input tests ---
+
+
+def test_youtube_url_is_sent_as_file_data(tmp_path):
+    url = "https://www.youtube.com/watch?v=abc123"
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        core.generate_image("a poster", model="nb3", images=[url], output_dir=str(tmp_path))
+    part = calls[0]["contents"][1]
+    assert part.file_data.file_uri == url
+    assert part.file_data.mime_type == "video/mp4"
+    assert calls[0]["config"].http_options is None
+
+
+@pytest.mark.parametrize(
+    ("name", "mime_type", "model"),
+    [("clip.mp4", "video/mp4", "nb21"), ("clip.mov", "video/quicktime", "flash-lite"),
+     ("report.pdf", "application/pdf", "flash"), ("report.pdf", "application/pdf", "pro")],
+)
+def test_local_video_and_pdf_are_sent_inline(tmp_path, name, mime_type, model):
+    media = tmp_path / name
+    media.write_bytes(b"not really media")
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        core.generate_image("a poster", model=model, images=[media], output_dir=str(tmp_path))
+    part = calls[0]["contents"][1]
+    assert part.inline_data.data == b"not really media"
+    assert part.inline_data.mime_type == mime_type
+
+
+@pytest.mark.parametrize("model", ["flash", "pro"])
+def test_video_rejected_for_unsupported_models(tmp_path, model):
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"x")
+    with pytest.raises(ValueError, match="Video inputs are not supported"):
+        core.generate_image("a poster", model=model, images=[clip])
+    with pytest.raises(ValueError, match="Video inputs are not supported"):
+        core.generate_image("a poster", model=model, images=["https://youtu.be/abc123"])
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://example.com/cat.png", "https://notyoutube.com/watch?v=a", "https://youtube.com.evil.test/a"],
+)
+def test_non_youtube_url_rejected(url):
+    with pytest.raises(ValueError, match="Only YouTube URLs are accepted"):
+        core.generate_image("a poster", model="nb3", images=[url])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.youtube.com/shorts/abc123",
+        "https://youtube.com/live/abc123",
+        "https://music.youtube.com/watch?v=abc123",
+        "HTTPS://WWW.YOUTUBE.COM/watch?v=abc123",
+        "https://youtu.be/abc123",
+    ],
+)
+def test_youtube_url_forms_accepted(tmp_path, url):
+    client, calls = _fake_client()
+    with patch.object(core, "_create_client", return_value=client):
+        core.generate_image("a poster", model="nb3", images=[url], output_dir=str(tmp_path))
+    assert calls[0]["contents"][1].file_data.file_uri == url
+
+
+@pytest.mark.parametrize(
+    ("name", "message"), [("gone.mp4", "Video not found"), ("gone.pdf", "PDF not found")]
+)
+def test_missing_video_or_pdf_named_correctly(tmp_path, name, message):
+    with pytest.raises(ValueError, match=message):
+        core.generate_image("a poster", model="nb3", images=[tmp_path / name])
+
+
+def test_video_capability_per_model():
+    assert core.models_supporting(lambda s: s.supports_video) == [
+        "flash2", "flash-lite", "nb21", "nb3"
+    ]
+
+
 # --- Authentication precedence tests ---
 
 

@@ -98,6 +98,19 @@ gemini-imagegen --format jpeg "Photo of a lighthouse at dusk"
 
 # Exact pixel dimensions (nb3 only); do not pass --aspect
 gemini-imagegen --image-size 1280x720 "Video thumbnail of a rocket launch"
+
+# Masked edit (nb3 only): change only the white area of a PNG mask
+gemini-imagegen -i photo.jpg --mask sky.png "Add a hot air balloon"
+
+# Upscale images unchanged (nb3 only); no prompt
+gemini-imagegen --upscale -i photo.jpg --image-size 4K
+
+# Video input: a local file or a YouTube URL (flash2, flash-lite, nb21, nb3)
+gemini-imagegen -i talk.mp4 "Poster summarising this video"
+gemini-imagegen -i "https://www.youtube.com/watch?v=VIDEO_ID" "Poster summarising this video"
+
+# PDF input (all models)
+gemini-imagegen -i report.pdf "Infographic of the key figures"
 ```
 
 ## Models
@@ -126,7 +139,7 @@ recommends Nano Banana 2.1 as the replacement.
 | `--model` | `-m` | Model to use (see above) |
 | `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model). Default `1:1`. Cannot be combined with a custom `WIDTHxHEIGHT` `--image-size` |
 | `--file` | `-f` | Read prompt from a file |
-| `--image` | `-i` | Reference image(s) for editing (up to 14) |
+| `--image` | `-i` | Input(s), up to 14: reference images for editing, PDF files, and video files or YouTube URLs (see Inputs below) |
 | `--number` | `-n` | Number of images to generate |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
 | `--format` | | Output format (`png`, `webp` or `jpeg`, saved as `.jpg`). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files carry prompt metadata |
@@ -135,6 +148,8 @@ recommends Nano Banana 2.1 as the replacement.
 | `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
 | `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `nb3`, `pro`, `flash2`). |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
+| `--mask` | | Binary PNG mask for the first `--image`: only its white area is edited (`nb3` only). See Inputs below. |
+| `--upscale` | | Enlarge the `--image` input(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
 | `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Sizes `1K`/`2K` only; cannot be combined with `--search`. |
 
 ### Aspect ratios
@@ -144,7 +159,26 @@ recommends Nano Banana 2.1 as the replacement.
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
-Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, reference images, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
+Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, reference images, video inputs, mask editing, upscaling, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
+
+### Inputs
+
+`-i` accepts more than reference images:
+
+- **Video** (`flash2`, `flash-lite`, `nb21`, `nb3`): a local video file or a YouTube URL. Other URLs are not fetched. `flash-lite` has a 65,536-token input limit: a 3-second clip works, a several-minute video does not.
+- **PDF** (all models): a local `.pdf` file.
+- Local videos and PDFs are sent inline in the request, so large files make for slow uploads.
+
+**Masked editing** (`--mask`, `nb3` only) restricts an edit to part of an image. The first `-i` is the base image; the mask is a PNG with exactly the same pixel dimensions, white where the model may paint and black where the image must stay as it is. Pixels along the mask boundary can still shift slightly for blending. Further `-i` images act as ordinary references. The output keeps the base image's shape unless you pass `--aspect`. The base image must be opaque, and `--mask` cannot be combined with `--svg`; it does work with `--transparent`.
+
+**Upscaling** (`--upscale`, `nb3` only) returns one enlarged image per `-i` input, in order. `8K` needs an input of at least 2K.
+
+With an API key, `--mask` and `--upscale` are sent to the `v1alpha` API version, like `--transparent` and `--svg` below.
+
+Two more `nb3` editing styles need no option, only a prompt:
+
+- **Sketch-guided edits**: draw arrows, boxes or doodles on a copy of the image and pass it with `-i` alongside a prompt describing the change.
+- **Layer decomposition**: `gemini-imagegen -i poster.png "Decompose the layers in this image."` returns 3 to 6 full-canvas PNG layers.
 
 ### Transparent and SVG output
 
@@ -187,6 +221,11 @@ saved_files = generate_image(
 # Transparent sticker and layered SVG logo (nb3)
 saved_files = generate_image(prompt="A die-cut sticker of a red apple", transparent=True)
 saved_files = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # [.svg, preview]
+
+# Masked edit, upscale, and video/PDF inputs
+saved_files = generate_image(prompt="Add a hot air balloon", images=["photo.jpg"], mask="sky.png")
+saved_files = generate_image(prompt="", images=["photo.jpg"], upscale=True, image_size="4K")
+saved_files = generate_image(prompt="Poster summarising this video", images=["talk.mp4"])
 
 # JPEG output, and exact pixel dimensions (nb3; leave aspect_ratio unset)
 saved_files = generate_image(prompt="A lighthouse at dusk", output_format="jpeg")

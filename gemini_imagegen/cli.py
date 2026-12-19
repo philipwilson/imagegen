@@ -17,6 +17,7 @@ from .core import (
     OUTPUT_FORMATS,
     SVG_IMAGE_SIZES,
     THINKING_LEVELS,
+    UPSCALE_IMAGE_SIZES,
     generate_image,
     models_supporting,
 )
@@ -64,6 +65,10 @@ Examples:
   %(prog)s --svg "Flat coffee shop logo with the text HELLO BREW"
   %(prog)s --format jpeg "Photo of a lighthouse at dusk"
   %(prog)s --image-size 1280x720 "Video thumbnail of a rocket launch"
+  %(prog)s -i photo.jpg --mask sky.png "Add a hot air balloon"
+  %(prog)s --upscale -i photo.jpg --image-size 4K
+  %(prog)s -i talk.mp4 "Poster summarising this video"
+  %(prog)s -i report.pdf "Infographic of the key figures"
         """
     )
     parser.add_argument(
@@ -83,10 +88,14 @@ Examples:
     )
     parser.add_argument(
         '--image', '-i',
-        type=Path,
         action='append',
         dest='images',
-        help='Reference image(s) for editing (max 14)'
+        metavar='INPUT',
+        help=(
+            'Input(s), max 14, repeatable: reference image(s) for editing, PDF files, '
+            'and video files or YouTube URLs. Video is supported by: '
+            f"{', '.join(models_supporting(lambda s: s.supports_video))}"
+        )
     )
     parser.add_argument(
         '--model', '-m',
@@ -178,13 +187,37 @@ Examples:
             f"Supported by: {', '.join(models_supporting(lambda s: s.supports_svg))}"
         )
     )
+    parser.add_argument(
+        '--mask',
+        type=Path,
+        help=(
+            'Binary PNG mask for the first --image: only its white area is edited. '
+            'Must match that image in pixel dimensions; the image must be opaque. '
+            'Not combinable with --svg. Supported by: '
+            f"{', '.join(models_supporting(lambda s: s.supports_mask))}"
+        )
+    )
+    parser.add_argument(
+        '--upscale',
+        action='store_true',
+        help=(
+            'Enlarge the --image input(s) to --image-size '
+            f"({'/'.join(UPSCALE_IMAGE_SIZES)}) without changing their content; takes no "
+            'prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask or -n. '
+            f"Supported by: {', '.join(models_supporting(lambda s: s.supports_upscale))}"
+        )
+    )
 
     args = parser.parse_args()
 
     # Determine the prompt source
-    if args.file and args.prompt is not None:
+    if args.upscale:
+        if args.file or args.prompt is not None:
+            parser.error("--upscale takes no prompt")
+        prompt = ''
+    elif args.file and args.prompt is not None:
         parser.error("Cannot specify both a prompt and --file/-f")
-    if args.file:
+    elif args.file:
         if not args.file.exists():
             print(f"Error: File not found: {args.file}", file=sys.stderr)
             sys.exit(1)
@@ -212,6 +245,8 @@ Examples:
             google_search=args.search,
             transparent=args.transparent,
             svg=args.svg,
+            mask=args.mask,
+            upscale=args.upscale,
         )
 
         if saved_files:

@@ -23,7 +23,7 @@ def main():
     except FileNotFoundError:
         print(f"Error: File not found: {args.image}", file=sys.stderr)
         sys.exit(1)
-    except Exception as e:
+    except (OSError, Image.DecompressionBombError) as e:
         print(f"Error opening image: {e}", file=sys.stderr)
         sys.exit(1)
 

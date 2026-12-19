@@ -7,7 +7,7 @@ name = "gemini-imagegen"
 version = "0.1.0"
 description = "Generate images using Google's Gemini Nano Banana models"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 keywords = ["gemini", "image-generation", "ai", "google"]

@@ -3,7 +3,9 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx2
 import pytest
+from google.genai import errors as genai_errors
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
@@ -174,6 +176,37 @@ def test_cli_exits_1_on_value_error(monkeypatch, capsys):
         code = _run_cli(monkeypatch, ["A cat"])
     assert code == 1
     assert "Error: bad arg" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [
+        (
+            genai_errors.ClientError(
+                400, {"error": {"code": 400, "message": "bad thing", "status": "INVALID_ARGUMENT"}}
+            ),
+            "bad thing",
+        ),
+        (httpx2.ConnectError("connection refused"), "connection refused"),
+        (PermissionError("cannot write output"), "cannot write output"),
+    ],
+)
+def test_cli_reports_expected_failures_in_one_line(monkeypatch, capsys, error, text):
+    with patch.object(cli, "generate_image", side_effect=error):
+        code = _run_cli(monkeypatch, ["A cat"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("Error generating image:")
+    assert text in err
+
+
+def test_cli_lets_unexpected_errors_propagate(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["gemini-imagegen", "A cat"])
+    with (
+        patch.object(cli, "generate_image", side_effect=RuntimeError("a bug")),
+        pytest.raises(RuntimeError, match="a bug"),
+    ):
+        cli.main()
 
 
 # --- gemini-imageinfo CLI tests ---

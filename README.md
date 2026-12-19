@@ -159,7 +159,7 @@ recommends Nano Banana 2.1 as the replacement.
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
-Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, reference images, video inputs, mask editing, upscaling, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
+Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, reference images, video inputs, mask editing, upscaling, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/models.py`. Adding a model is a single new entry there.
 
 ### Inputs
 

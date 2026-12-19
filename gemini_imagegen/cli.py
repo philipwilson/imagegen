@@ -5,21 +5,24 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import (
+from .client import GENERATION_ERRORS
+from .core import generate_image
+from .models import (
     ASPECT_RATIOS,
-    CUSTOM_DIMENSION_MAX,
-    CUSTOM_DIMENSION_MIN,
-    CUSTOM_DIMENSION_PATTERN,
     DEFAULT_MODEL,
     EXTREME_ASPECT_RATIOS,
     IMAGE_SIZES,
     MODEL_SPECS,
+    THINKING_LEVELS,
+    models_supporting,
+)
+from .request import (
+    CUSTOM_DIMENSION_MAX,
+    CUSTOM_DIMENSION_MIN,
+    CUSTOM_DIMENSION_PATTERN,
     OUTPUT_FORMATS,
     SVG_IMAGE_SIZES,
-    THINKING_LEVELS,
     UPSCALE_IMAGE_SIZES,
-    generate_image,
-    models_supporting,
 )
 
 
@@ -258,7 +261,7 @@ Examples:
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except Exception as e:
+    except GENERATION_ERRORS as e:
         print(f"Error generating image: {e}", file=sys.stderr)
         sys.exit(1)
 

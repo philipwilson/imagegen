@@ -18,7 +18,7 @@ def test_every_thinking_level_is_one_the_sdk_knows(alias):
 
 
 def test_thinking_levels_are_listed_shallowest_first():
-    assert models.THINKING_LEVELS == ["minimal", "low", "medium", "high"]
+    assert models.THINKING_LEVELS == ("minimal", "low", "medium", "high")
 
 
 def test_unions_cover_every_model():

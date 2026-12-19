@@ -1,5 +1,7 @@
 """generate() against a fake client: what is sent, what comes back, and how a run fails."""
 
+import io
+
 import pytest
 from google.genai import errors, types
 from PIL import Image
@@ -153,7 +155,8 @@ def test_mask_edit_labels_the_base_image_and_the_mask(tmp_path, fake_api):
     assert mask_part.image_metadata.reference_type == types.ImageReferenceType.MASK
     assert mask_part.inline_data.data == mask.read_bytes()
     assert mask_part.inline_data.mime_type == "image/png"
-    assert isinstance(reference, Image.Image)
+    assert reference.inline_data.data == extra.read_bytes()
+    assert reference.image_metadata is None
     config = calls[0]["config"]
     assert config.http_options.api_version == "v1alpha"
     assert config.image_config.aspect_ratio is None
@@ -164,12 +167,11 @@ def test_upscale_sends_the_images_without_a_prompt(tmp_path, fake_api):
     for ref in refs:
         Image.new("RGB", (4, 4), "green").save(ref)
     calls = fake_api([response(image_part("red"), image_part("blue"))])
-    request = ImageRequest("", inputs=refs, upscale=True, image_size="4K")
+    request = ImageRequest(inputs=refs, upscale=True, image_size="4K")
     saved = generate(request, tmp_path / "out")
 
     contents = calls[0]["contents"]
-    assert len(contents) == 2
-    assert all(isinstance(item, Image.Image) for item in contents)
+    assert [part.inline_data.data for part in contents] == [ref.read_bytes() for ref in refs]
     config = calls[0]["config"]
     assert config.image_config.task == types.ImageTask.UPSCALE
     assert config.image_config.image_size == "4K"
@@ -210,25 +212,38 @@ def test_local_video_and_pdf_are_sent_inline(tmp_path, fake_api, name, mime_type
     assert part.inline_data.mime_type == mime_type
 
 
-def test_reference_images_are_closed_even_when_the_run_fails(tmp_path, fake_api, monkeypatch):
-    ref_path = tmp_path / "ref.png"
-    Image.new("RGB", (4, 4), "green").save(ref_path)
-    sent = []
-    real_open = Image.open
+def test_reference_image_is_sent_as_the_files_own_bytes(tmp_path, fake_api):
+    # Re-encoding would drop the EXIF orientation and send a phone photo sideways.
+    photo = tmp_path / "photo.jpg"
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    Image.new("RGB", (8, 4), "blue").save(photo, exif=exif)
+    webp = tmp_path / "no_extension"
+    Image.new("RGB", (4, 4), "green").save(webp, format="WEBP")
+    calls = fake_api()
+    generate(ImageRequest("edit this", inputs=[photo, webp]), tmp_path / "out")
+    _, photo_part, webp_part = calls[0]["contents"]
+    assert photo_part.inline_data.data == photo.read_bytes()
+    assert photo_part.inline_data.mime_type == "image/jpeg"
+    assert photo_part.image_metadata is None
+    assert webp_part.inline_data.data == webp.read_bytes()
+    assert webp_part.inline_data.mime_type == "image/webp"
 
-    def tracking_open(fp, *args, **kwargs):
-        image = real_open(fp, *args, **kwargs)
-        if fp == ref_path:
-            sent.append(image)
-        return image
 
-    monkeypatch.setattr(Image, "open", tracking_open)
-    fake_api([_server_error()])
-    with pytest.raises(GenerationError):
-        generate(ImageRequest("edit this", inputs=[ref_path]), tmp_path)
-    # Opened once to check it and once to send it; neither is left open.
-    assert len(sent) == 2
-    assert all(image.fp is None or image.fp.closed for image in sent)
+def test_reference_image_in_another_format_is_sent_as_png_the_way_it_is_displayed(
+    tmp_path, fake_api
+):
+    scan = tmp_path / "scan.tiff"
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored 8x4, displayed 4x8
+    Image.new("RGB", (8, 4), "blue").save(scan, exif=exif)
+    calls = fake_api()
+    generate(ImageRequest("edit this", inputs=[scan]), tmp_path / "out")
+    blob = calls[0]["contents"][1].inline_data
+    assert blob.mime_type == "image/png"
+    with Image.open(io.BytesIO(blob.data)) as sent:
+        assert sent.format == "PNG"
+        assert sent.size == (4, 8)
 
 
 # --- runs of several requests, and failures ---
@@ -286,6 +301,12 @@ def test_write_failure_mid_response_keeps_the_earlier_files(tmp_path, fake_api, 
     with pytest.raises(GenerationError, match="read-only") as exc:
         generate(ImageRequest("two squares"), tmp_path)
     assert numbered(exc.value.saved_files) == ["1.png"]
+
+
+def test_a_failure_without_a_message_is_named_by_its_type(tmp_path, fake_api):
+    fake_api([TimeoutError()])
+    with pytest.raises(GenerationError, match=r"^TimeoutError$"):
+        generate(ImageRequest("a cat"), tmp_path)
 
 
 def test_network_failure_is_a_generation_error(tmp_path, fake_api):

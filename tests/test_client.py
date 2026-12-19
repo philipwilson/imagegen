@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import google.auth.exceptions
 import pytest
+from google import genai
 from google.genai import errors
 
 from gemini_imagegen import CredentialsError, client
@@ -27,7 +28,7 @@ def test_create_client_prefers_api_key(monkeypatch):
     monkeypatch.setenv("GOOGLE_GENERATIVE_AI_API_KEY", "test-key")
     monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
 
-    with patch.object(client.genai, "Client") as mock_client:
+    with patch.object(genai, "Client") as mock_client:
         client.create_client()
 
     mock_client.assert_called_once_with(api_key="test-key")
@@ -42,7 +43,7 @@ def test_create_client_forces_vertex_when_env_set(monkeypatch):
 
     with (
         patch("google.auth.default", return_value=(fake_creds, "adc-proj")),
-        patch.object(client.genai, "Client") as mock_client,
+        patch.object(genai, "Client") as mock_client,
     ):
         client.create_client()
 
@@ -63,7 +64,7 @@ def test_create_client_falls_back_to_adc_project_and_global_location(monkeypatch
 
     with (
         patch("google.auth.default", return_value=(fake_creds, "adc-proj")),
-        patch.object(client.genai, "Client") as mock_client,
+        patch.object(genai, "Client") as mock_client,
     ):
         client.create_client()
 

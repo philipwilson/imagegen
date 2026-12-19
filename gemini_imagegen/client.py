@@ -13,6 +13,8 @@ from google.genai import errors as genai_errors
 
 from .errors import CredentialsError
 
+__all__ = ["CLIENT_ERRORS", "create_client"]
+
 
 def _transport_errors() -> tuple[type[Exception], ...]:
     """Base error of each HTTP library the SDK can use (httpx2, or httpx as an extra).

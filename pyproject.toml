@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gemini-imagegen"
-version = "0.1.0"
+version = "0.2.0"
 description = "Generate images using Google's Gemini Nano Banana models"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,7 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 keywords = ["gemini", "image-generation", "ai", "google"]
 dependencies = [
-    "google-genai>=3.9.0",
+    "google-genai>=3.9.0,<4",   # preview fields are used; a major release may move them
     "google-auth>=2.0.0",
     "Pillow>=10.0.0",
     "python-dotenv>=1.0.0",
@@ -25,6 +25,7 @@ gemini-imageinfo = "gemini_imagegen.info:main"
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0.0",
+    "pytest-cov>=5.0",
     "ruff>=0.16",
     "mypy>=1.10",
 ]
@@ -33,9 +34,30 @@ dev = [
 testpaths = ["tests"]
 pythonpath = ["tests"]   # for tests/helpers.py
 
+[tool.coverage.run]
+source = ["gemini_imagegen"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 95
+
 [tool.mypy]
-files = ["gemini_imagegen"]
+files = ["gemini_imagegen", "tests"]
 strict = true
+
+[[tool.mypy.overrides]]
+# Tests carry no annotations, but their bodies are still checked against the
+# package's and the SDK's types.
+module = [
+    "conftest", "helpers", "test_cli", "test_client", "test_core", "test_docs", "test_models",
+    "test_output", "test_request",
+]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+check_untyped_defs = true
 
 [tool.ruff]
 line-length = 100
@@ -46,7 +68,7 @@ select = [
     "B", "BLE", "RET", "SIM", "PIE", "C4", "PLC", "RUF",   # likely bugs and needless code
     "UP", "PTH",           # current idioms
     "ARG",                 # unused arguments
-    "ANN",                 # type annotations (checked by mypy in the package)
+    "ANN",                 # type annotations in the package
     "N",
     "PT",
     "T20",                 # no print outside the two CLIs

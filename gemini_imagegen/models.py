@@ -4,6 +4,19 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
 
+__all__ = [
+    "ASPECT_RATIOS",
+    "DEFAULT_MODEL",
+    "EXTREME_ASPECT_RATIOS",
+    "IMAGE_SIZES",
+    "MAX_INPUTS",
+    "MODEL_SPECS",
+    "TEMPERATURE_RANGE",
+    "THINKING_LEVELS",
+    "ModelSpec",
+    "models_supporting",
+]
+
 GEMINI_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
 # Wide/tall panoramic ratios. Accepted by gemini-3.1-flash-image,
 # gemini-3.1-flash-lite-image, gemini-nano-banana-2.1 and gemini-nano-banana-3;
@@ -12,8 +25,9 @@ GEMINI_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16",
 EXTREME_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
 GEMINI3_ASPECT_RATIOS = GEMINI_ASPECT_RATIOS + EXTREME_ASPECT_RATIOS
 
+# Every model accepts a temperature in this range and this many inputs of any
+# kind (reference images, PDFs, videos) per request.
 TEMPERATURE_RANGE = (0.0, 2.0)
-# Inputs of every kind (reference images, PDFs, videos) per request.
 MAX_INPUTS = 14
 
 
@@ -25,8 +39,6 @@ class ModelSpec:
     description: str
     aspect_ratios: tuple[str, ...]
     image_sizes: tuple[str, ...] = ()  # the named sizes accepted; empty: none
-    max_inputs: int = MAX_INPUTS  # 0: no inputs accepted
-    supports_temperature: bool = True
     # Google's deprecation note; shown in help and warned about at run time.
     deprecated: str | None = None
     # Modalities requested per generate_content call. TEXT lets a model explain
@@ -111,16 +123,18 @@ MODEL_SPECS: dict[str, ModelSpec] = {
 DEFAULT_MODEL = "nb3"
 
 
-def _union(values: Callable[[ModelSpec], Iterable[str]]) -> list[str]:
+def _union(values: Callable[[ModelSpec], Iterable[str]]) -> tuple[str, ...]:
     """Every value some model accepts, in first-seen order."""
-    return list(dict.fromkeys(value for spec in MODEL_SPECS.values() for value in values(spec)))
+    return tuple(dict.fromkeys(value for spec in MODEL_SPECS.values() for value in values(spec)))
 
 
 ASPECT_RATIOS = _union(lambda spec: spec.aspect_ratios)
 IMAGE_SIZES = _union(lambda spec: spec.image_sizes)
 # Shallowest first. A level missing from this order fails at import.
 _THINKING_ORDER = ("minimal", "low", "medium", "high")
-THINKING_LEVELS = sorted(_union(lambda spec: spec.thinking_levels), key=_THINKING_ORDER.index)
+THINKING_LEVELS = tuple(
+    sorted(_union(lambda spec: spec.thinking_levels), key=_THINKING_ORDER.index)
+)
 
 
 def models_supporting(predicate: Callable[[ModelSpec], bool]) -> list[str]:

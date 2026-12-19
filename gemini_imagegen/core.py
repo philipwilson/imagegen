@@ -8,13 +8,13 @@ output.py (saving results) and errors.py (what all of them raise).
 Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
 """
 
+import io
 import logging
-from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .client import CLIENT_ERRORS, create_client
 from .errors import GenerationError
@@ -41,6 +41,13 @@ _EXPECTED_FAILURES: tuple[type[Exception], ...] = (
 # --transparent and --svg were added; mask editing and upscaling have not
 # been tried on Vertex AI.
 _PREVIEW_API_VERSION = "v1alpha"
+
+# Input images in these formats are sent as the file's own bytes, which keeps
+# what re-encoding loses: the EXIF orientation of a phone photo, and the
+# compression. The Gemini API accepted all three and showed the model a
+# rotated JPEG the way it is displayed (verified December 2026). Any other
+# image Pillow can read is converted to PNG.
+_FORMATS_SENT_AS_THEY_ARE = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 
 
 def generate(request: ImageRequest, output_dir: Path | str = DEFAULT_OUTPUT_DIR) -> list[Path]:
@@ -70,17 +77,17 @@ def generate(request: ImageRequest, output_dir: Path | str = DEFAULT_OUTPUT_DIR)
     config = _build_config(request, vertexai=bool(client.vertexai))
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        with ExitStack() as stack:
-            contents = _build_contents(request, stack)
-            for i in range(request.number):
-                if request.number > 1:
-                    log.info("Generating image %d/%d...", i + 1, request.number)
-                response = client.models.generate_content(
-                    model=request.model_id, contents=contents, config=config
-                )
-                files.save_parts(response.parts)
+        contents = _build_contents(request)
+        for i in range(request.number):
+            if request.number > 1:
+                log.info("Generating image %d/%d...", i + 1, request.number)
+            response = client.models.generate_content(
+                model=request.model_id, contents=contents, config=config
+            )
+            files.save_parts(response.parts)
     except _EXPECTED_FAILURES as e:
-        raise GenerationError(str(e), files.saved) from e
+        # Some failures, a network timeout among them, carry no message.
+        raise GenerationError(str(e) or type(e).__name__, files.saved) from e
 
     if not files.saved:
         log.warning("No images were generated. The model may have declined the request.")
@@ -88,9 +95,9 @@ def generate(request: ImageRequest, output_dir: Path | str = DEFAULT_OUTPUT_DIR)
 
 
 def generate_image(
-    prompt: str, *, output_dir: Path | str = DEFAULT_OUTPUT_DIR, **options: Any
+    prompt: str = "", *, output_dir: Path | str = DEFAULT_OUTPUT_DIR, **options: Any
 ) -> list[Path]:
-    """Generate images from a text prompt: generate(ImageRequest(prompt, **options), output_dir).
+    """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
 
     options are the fields of ImageRequest, which documents them. Raises
     RequestError if one is invalid for the model, and whatever generate() raises.
@@ -161,42 +168,40 @@ def _build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateCon
     return config
 
 
-def _build_contents(request: ImageRequest, stack: ExitStack) -> list[types.PartUnionDict]:
-    """The prompt (none when upscaling) followed by the inputs.
-
-    Reference images are opened on stack, which closes them when it exits.
-    """
+def _build_contents(request: ImageRequest) -> list[types.PartUnionDict]:
+    """The prompt (none when upscaling) followed by the inputs."""
     contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
     inputs = request.parsed_inputs
     if request.mask_edit is not None:
-        contents.extend(_mask_edit_parts(*request.mask_edit))
+        base, mask = request.mask_edit
+        contents.append(_image_part(base, types.ImageReferenceType.BASE_IMAGE))
+        contents.append(_image_part(mask, types.ImageReferenceType.MASK))
         inputs = inputs[1:]
     for item in inputs:
         if isinstance(item, YouTubeVideo):
             file_data = types.FileData(file_uri=item.url, mime_type=item.mime_type)
             contents.append(types.Part(file_data=file_data))
         elif item.kind == "image":
-            contents.append(stack.enter_context(Image.open(item.path)))
+            contents.append(_image_part(item.path))
         else:
             blob = types.Blob(data=item.path.read_bytes(), mime_type=item.mime_type)
             contents.append(types.Part(inline_data=blob))
     return contents
 
 
-def _mask_edit_parts(base: Path, mask: Path) -> list[types.Part]:
-    """The base image and its mask, labelled as such.
+def _image_part(path: Path, role: types.ImageReferenceType | None = None) -> types.Part:
+    """An input image; role labels the base image and the mask of a mask edit."""
+    metadata = None if role is None else types.ImageMetadata(reference_type=role)
+    return types.Part(inline_data=_image_blob(path), image_metadata=metadata)
 
-    Both go as raw bytes so their pixel dimensions reach the API unchanged.
-    """
-    with Image.open(base) as base_image:
-        base_mime = Image.MIME.get(base_image.format or "", "image/png")
-    return [
-        types.Part(
-            inline_data=types.Blob(data=base.read_bytes(), mime_type=base_mime),
-            image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.BASE_IMAGE),
-        ),
-        types.Part(
-            inline_data=types.Blob(data=mask.read_bytes(), mime_type="image/png"),
-            image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.MASK),
-        ),
-    ]
+
+def _image_blob(path: Path) -> types.Blob:
+    """The file's own bytes, or a PNG copy if the format is not one sent as it is."""
+    with Image.open(path) as image:
+        mime_type = _FORMATS_SENT_AS_THEY_ARE.get(image.format or "")
+        if mime_type is None:
+            buffer = io.BytesIO()
+            # The copy has no EXIF data, so it is turned the way the original is displayed.
+            ImageOps.exif_transpose(image).save(buffer, format="PNG")
+            return types.Blob(data=buffer.getvalue(), mime_type="image/png")
+    return types.Blob(data=path.read_bytes(), mime_type=mime_type)

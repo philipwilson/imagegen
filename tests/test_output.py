@@ -1,6 +1,5 @@
 """OutputFiles: which parts of a response are saved, in what format, under what names."""
 
-import io
 from datetime import datetime
 from unittest.mock import Mock
 
@@ -22,13 +21,15 @@ def stopped_clock(monkeypatch):
 
 
 @pytest.mark.parametrize("output_format", output.OUTPUT_FORMATS)
-def test_every_format_encodes_a_readable_image(output_format):
-    extension, data = output.encode_image(
-        Image.new("RGBA", (4, 4), "red"), output_format, {"prompt": "a cat"}
-    )
-    assert extension
-    with Image.open(io.BytesIO(data)) as img:
-        assert img.format.lower() == output_format
+def test_every_format_saves_a_readable_image(tmp_path, output_format):
+    files = OutputFiles(tmp_path, output_format, {"prompt": "a cat"})
+    files.save_parts([blob_part(png_bytes((255, 0, 0, 255), mode="RGBA"))])
+    with Image.open(files.saved[0]) as img:
+        assert img.format == output_format.upper()
+
+
+def test_only_jpeg_cannot_store_alpha():
+    assert [f for f in output.OUTPUT_FORMATS if not output.stores_alpha(f)] == ["jpeg"]
 
 
 def test_default_format_is_a_known_format():
@@ -89,6 +90,13 @@ def test_jpeg_bytes_from_the_model_are_written_unchanged(tmp_path):
     files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([part])
     assert files.saved[0].read_bytes() == part.inline_data.data
+
+
+def test_png_from_the_model_is_rewritten_to_carry_the_metadata(tmp_path):
+    part = image_part()
+    files = OutputFiles(tmp_path, "png", {"prompt": "a cat"})
+    files.save_parts([part])
+    assert files.saved[0].read_bytes() != part.inline_data.data
 
 
 def test_svg_and_its_preview_share_a_number(tmp_path, caplog):

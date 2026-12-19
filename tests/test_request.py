@@ -44,7 +44,7 @@ def test_a_changed_copy_is_checked_again():
 def test_request_is_immutable():
     request = ImageRequest(prompt="a cat")
     with pytest.raises(dataclasses.FrozenInstanceError):
-        request.prompt = "a dog"
+        request.prompt = "a dog"  # type: ignore[misc]
 
 
 def test_model_properties():
@@ -54,10 +54,23 @@ def test_model_properties():
     assert request.spec.thinking_levels == ("low", "high")
 
 
-@pytest.mark.parametrize("prompt", ["", "   ", None])  # None: what a caller without types sends
-def test_prompt_required_unless_upscaling(prompt):
+@pytest.mark.parametrize("kwargs", [{}, {"prompt": ""}, {"prompt": "   "}])
+def test_prompt_required_unless_upscaling(kwargs):
     with pytest.raises(RequestError, match="A prompt is required"):
-        ImageRequest(prompt=prompt)
+        ImageRequest(**kwargs)
+
+
+def test_upscale_request_names_no_prompt():
+    request = ImageRequest(inputs=["photo.jpg"], upscale=True, image_size="4K")
+    assert request.prompt == ""
+    assert "prompt" not in request.metadata()
+
+
+def test_choices_are_listed_in_plain_words():
+    with pytest.raises(RequestError, match=r"Choose from: png, webp, jpeg$"):
+        ImageRequest("a cat", output_format="gif")
+    with pytest.raises(RequestError, match=r"Choose from: low, high$"):
+        ImageRequest("a cat", model="pro", thinking_level="medium")
 
 
 def test_unknown_model_raises():
@@ -99,7 +112,7 @@ def test_invalid_image_size_rejected():
 
 def test_too_many_inputs_rejected(tmp_path):
     refs = [tmp_path / f"img_{i}.png" for i in range(models.MAX_INPUTS + 1)]
-    with pytest.raises(RequestError, match="at most 14 inputs"):
+    with pytest.raises(RequestError, match="At most 14 inputs are accepted, not 15"):
         check("a cat", inputs=refs)
 
 
@@ -278,26 +291,35 @@ def test_building_a_request_reads_nothing_from_disk(tmp_path):
 
 def test_inputs_are_classified_by_name():
     url = "https://youtu.be/abc123"
-    request = ImageRequest("a poster", inputs=["a.png", Path("b.pdf"), "c.mov", url])
-    assert request.inputs == ("a.png", Path("b.pdf"), "c.mov", url)
+    request = ImageRequest("a poster", inputs=["a.png", Path("b.PDF"), "c.MOV", url])
+    assert request.inputs == ("a.png", Path("b.PDF"), "c.MOV", url)
     assert request.parsed_inputs == (
-        LocalFile(Path("a.png"), "image", "image/png"),
-        LocalFile(Path("b.pdf"), "pdf", "application/pdf"),
-        LocalFile(Path("c.mov"), "video", "video/quicktime"),
+        LocalFile(Path("a.png"), "image", None),
+        LocalFile(Path("b.PDF"), "pdf", "application/pdf"),
+        LocalFile(Path("c.MOV"), "video", "video/quicktime"),
         YouTubeVideo(url),
-    )
-    assert ImageRequest("a cat", inputs=["no_extension"]).parsed_inputs == (
-        LocalFile(Path("no_extension"), "image", None),
     )
     assert ImageRequest("a cat").parsed_inputs == ()
 
 
-@pytest.mark.parametrize(
-    ("name", "mime_type"), [("notes.txt", "text/plain"), ("song.mp3", "audio/mpeg")]
-)
-def test_input_that_is_no_image_pdf_or_video_rejected(name, mime_type):
-    with pytest.raises(RequestError, match=f"Unsupported input type {mime_type}"):
-        ImageRequest("a poster", inputs=[name])
+@pytest.mark.parametrize("name", ["no_extension", "notes.txt", "photo.heic", "clip.unknown"])
+def test_any_other_name_is_taken_for_an_image(name):
+    assert ImageRequest("a cat", inputs=[name]).parsed_inputs == (
+        LocalFile(Path(name), "image", None),
+    )
+
+
+def test_inputs_may_be_any_iterable():
+    request = ImageRequest("a cat", inputs=iter(["a.png", "b.png"]))
+    assert request.inputs == ("a.png", "b.png")
+    assert len(request.parsed_inputs) == 2
+
+
+def test_custom_dimensions_are_ascii_digits():
+    assert ImageRequest("a cat", image_size="1024x768").custom_dimensions == (1024, 768)
+    with pytest.raises(RequestError, match="is not supported"):
+        # Arabic-Indic digits, which int() would read as 1024 and 768.
+        ImageRequest("a cat", image_size="\u0661\u0660\u0662\u0664x\u0667\u0666\u0668")
 
 
 @pytest.mark.parametrize(
@@ -326,7 +348,6 @@ def test_request_errors_are_value_errors():
         ({"inputs": "photo.jpg"}, "inputs must be a list"),
         ({"inputs": Path("photo.jpg")}, "inputs must be a list"),
         ({"inputs": None}, "inputs must be a list"),
-        ({"inputs": iter(["photo.jpg"])}, "inputs must be a list or tuple"),
         ({"inputs": [3]}, "An input must be a path or a URL, not int"),
         ({"mask": 3}, "An input must be a path or a URL, not int"),
         ({"number": 1.5}, "number must be a whole number"),
@@ -338,6 +359,8 @@ def test_request_errors_are_value_errors():
         ({"model": []}, "model must be a string, not list"),
         ({"image_size": 1024}, "image_size must be a string, not int"),
         ({"prompt": 7}, "prompt must be a string, not int"),
+        ({"prompt": None}, "prompt must be a string, not NoneType"),
+        ({"model": None}, "model must be a string, not NoneType"),
     ],
 )
 def test_wrongly_typed_option_is_a_request_error(kwargs, message):
@@ -354,9 +377,9 @@ def test_custom_dimensions_range_is_inclusive(size):
 
 
 def test_file_that_is_not_an_image_rejected(tmp_path):
-    fake = tmp_path / "fake.png"
+    fake = tmp_path / "notes.txt"
     fake.write_text("not a picture")
-    with pytest.raises(RequestError, match="Cannot read image"):
+    with pytest.raises(RequestError, match=r"notes.txt as an image. Inputs are images, PDFs"):
         check("a cat", inputs=[fake])
 
 
@@ -371,6 +394,13 @@ def test_image_too_large_to_open_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10)
     with pytest.raises(RequestError, match="Cannot read image"):
         check("a cat", inputs=[big])
+
+
+def test_unreadable_mask_is_named(tmp_path):
+    base, mask = mask_files(tmp_path)
+    mask.write_text("not a picture")
+    with pytest.raises(RequestError, match=r"Cannot read mask .*mask\.png"):
+        check("add a balloon", inputs=[base], mask=mask)
 
 
 def test_mask_size_is_compared_after_exif_rotation(tmp_path):

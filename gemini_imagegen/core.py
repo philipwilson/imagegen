@@ -20,7 +20,7 @@ from .client import GENERATION_ERRORS, create_client
 from .output import OutputFiles
 from .request import ImageRequest, YouTubeVideo
 
-__all__ = ['GenerationInterrupted', 'generate', 'generate_image']
+__all__ = ["GenerationInterrupted", "generate", "generate_image"]
 
 log = logging.getLogger(__name__)
 
@@ -43,10 +43,10 @@ class GenerationInterrupted(Exception):
 # 2026). Vertex AI accepted background and task without an override when
 # --transparent and --svg were added; mask editing and upscaling have not
 # been tried on Vertex AI.
-_NEW_IMAGE_FIELDS_API_VERSION = 'v1alpha'
+_NEW_IMAGE_FIELDS_API_VERSION = "v1alpha"
 
 
-def generate(request: ImageRequest, output_dir: Path | str = 'output') -> list[Path]:
+def generate(request: ImageRequest, output_dir: Path | str = "output") -> list[Path]:
     """Send request and save the images it returns into output_dir.
 
     Returns:
@@ -94,7 +94,7 @@ def generate(request: ImageRequest, output_dir: Path | str = 'output') -> list[P
     return files.saved
 
 
-def generate_image(prompt: str, *, output_dir: Path | str = 'output', **options: Any) -> list[Path]:
+def generate_image(prompt: str, *, output_dir: Path | str = "output", **options: Any) -> list[Path]:
     """Generate images from a text prompt: generate(ImageRequest(prompt, **options), output_dir).
 
     options are the fields of ImageRequest, which documents them. Raises
@@ -132,7 +132,7 @@ def _summary(request: ImageRequest) -> str:
         lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
     if request.inputs:
         lines.append(f"  Inputs: {len(request.inputs)}")
-    return '\n'.join(lines)
+    return "\n".join(lines)
 
 
 def _build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateContentConfig:
@@ -180,7 +180,7 @@ def _build_contents(request: ImageRequest, stack: ExitStack) -> list[types.PartU
         if isinstance(item, YouTubeVideo):
             file_data = types.FileData(file_uri=item.url, mime_type=item.mime_type)
             contents.append(types.Part(file_data=file_data))
-        elif item.kind == 'image':
+        elif item.kind == "image":
             contents.append(stack.enter_context(Image.open(item.path)))
         else:
             blob = types.Blob(data=item.path.read_bytes(), mime_type=item.mime_type)
@@ -194,14 +194,14 @@ def _mask_edit_parts(base: Path, mask: Path) -> list[types.Part]:
     Both go as raw bytes so their pixel dimensions reach the API unchanged.
     """
     with Image.open(base) as base_image:
-        base_mime = Image.MIME.get(base_image.format or '', 'image/png')
+        base_mime = Image.MIME.get(base_image.format or "", "image/png")
     return [
         types.Part(
             inline_data=types.Blob(data=base.read_bytes(), mime_type=base_mime),
             image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.BASE_IMAGE),
         ),
         types.Part(
-            inline_data=types.Blob(data=mask.read_bytes(), mime_type='image/png'),
+            inline_data=types.Blob(data=mask.read_bytes(), mime_type="image/png"),
             image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.MASK),
         ),
     ]

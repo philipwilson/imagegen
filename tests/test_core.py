@@ -133,8 +133,12 @@ def test_svg_with_jpeg_format_keeps_preview_numbering(tmp_path, caplog, preview)
     client, _ = fake_client(responses)
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
-            "a logo", model="nb3", svg=True, number=2,
-            output_format="jpeg", output_dir=str(tmp_path),
+            "a logo",
+            model="nb3",
+            svg=True,
+            number=2,
+            output_format="jpeg",
+            output_dir=str(tmp_path),
         )
     names = [p.name.split("_", 3)[3] for p in saved]
     assert names == ["1.svg", "1.jpg", "2.svg", "2.jpg"]
@@ -179,7 +183,10 @@ def test_mask_edit_labels_base_and_mask_parts(tmp_path):
     client, calls = fake_client()
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
-            "add a balloon", model="nb3", images=[base, extra], mask=mask,
+            "add a balloon",
+            model="nb3",
+            images=[base, extra],
+            mask=mask,
             output_dir=str(tmp_path / "out"),
         )
     contents = calls[0]["contents"]
@@ -241,7 +248,11 @@ def test_mask_accepts_opaque_rgba_base_and_transparent_output(tmp_path):
     client, calls = fake_client()
     with patch.object(core, "create_client", return_value=client):
         core.generate_image(
-            "x", model="nb3", images=[base], mask=mask, transparent=True,
+            "x",
+            model="nb3",
+            images=[base],
+            mask=mask,
+            transparent=True,
             output_dir=str(tmp_path / "o"),
         )
     assert calls[0]["config"].image_config.background == types.Background.TRANSPARENT
@@ -255,7 +266,11 @@ def test_upscale_sends_images_without_prompt_or_aspect(tmp_path):
     client, calls = fake_client([SimpleNamespace(parts=[image_part("red"), image_part("blue")])])
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
-            "", model="nb3", images=refs, upscale=True, image_size="4K",
+            "",
+            model="nb3",
+            images=refs,
+            upscale=True,
+            image_size="4K",
             output_dir=str(tmp_path / "out"),
         )
     contents = calls[0]["contents"]
@@ -285,8 +300,12 @@ def test_youtube_url_is_sent_as_file_data(tmp_path):
 
 @pytest.mark.parametrize(
     ("name", "mime_type", "model"),
-    [("clip.mp4", "video/mp4", "nb21"), ("clip.mov", "video/quicktime", "flash-lite"),
-     ("report.pdf", "application/pdf", "flash"), ("report.pdf", "application/pdf", "pro")],
+    [
+        ("clip.mp4", "video/mp4", "nb21"),
+        ("clip.mov", "video/quicktime", "flash-lite"),
+        ("report.pdf", "application/pdf", "flash"),
+        ("report.pdf", "application/pdf", "pro"),
+    ],
 )
 def test_local_video_and_pdf_are_sent_inline(tmp_path, name, mime_type, model):
     media = tmp_path / name
@@ -322,8 +341,11 @@ def _server_error():
 
 def test_failure_after_saving_reports_saved_files(tmp_path):
     client, calls = fake_client(
-        [SimpleNamespace(parts=[image_part()]), SimpleNamespace(parts=[image_part()]),
-         _server_error()]
+        [
+            SimpleNamespace(parts=[image_part()]),
+            SimpleNamespace(parts=[image_part()]),
+            _server_error(),
+        ]
     )
     with (
         patch.object(core, "create_client", return_value=client),
@@ -488,8 +510,12 @@ def test_webp_falls_back_to_png_when_image_exceeds_webp_limit(tmp_path, caplog):
     client, _ = fake_client([SimpleNamespace(parts=[part])])
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
-            "a skyline", model="nb3", aspect_ratio="8:1", image_size="8K",
-            output_format="webp", output_dir=str(tmp_path),
+            "a skyline",
+            model="nb3",
+            aspect_ratio="8:1",
+            image_size="8K",
+            output_format="webp",
+            output_dir=str(tmp_path),
         )
     assert [p.suffix for p in saved] == [".png"]
     with Image.open(saved[0]) as img:

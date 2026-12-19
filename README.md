@@ -203,6 +203,7 @@ gemini-imageinfo output/gemini_20231130_123456_1.png
 Or via Python:
 ```python
 from PIL import Image
+
 img = Image.open("output/gemini_20231130_123456_1.png")
 print(img.info)  # {'prompt': '...', 'model': '...', ...}
 ```
@@ -228,18 +229,21 @@ saved_files = generate_image(prompt="A flat logo with the text HELLO", svg=True)
 
 # If a run fails after saving some images, the paths are on the exception
 from gemini_imagegen import GenerationInterrupted
+
 try:
     saved_files = generate_image(prompt="A whimsical teapot", number=4)
 except GenerationInterrupted as e:
-    saved_files = e.saved_files   # e.__cause__ is the error that stopped the run
+    saved_files = e.saved_files  # e.__cause__ is the error that stopped the run
 
 # Build the request yourself to check options without generating, or to reuse one
 from gemini_imagegen import ImageRequest, generate
+
 request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio="16:9")
 saved_files = generate(request, "output")
 
 # Progress and warnings go to the "gemini_imagegen" logger; nothing is printed
 import logging
+
 logging.basicConfig(level=logging.INFO)
 
 # Masked edit, upscale, and video/PDF inputs

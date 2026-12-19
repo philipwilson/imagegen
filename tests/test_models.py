@@ -16,5 +16,8 @@ def test_nb3_spec():
 
 def test_video_capability_per_model():
     assert models.models_supporting(lambda s: s.supports_video) == [
-        "flash2", "flash-lite", "nb21", "nb3"
+        "flash2",
+        "flash-lite",
+        "nb21",
+        "nb3",
     ]

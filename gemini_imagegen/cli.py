@@ -60,7 +60,7 @@ def _library_log_printed() -> Iterator[None]:
 def _model_help() -> str:
     parts = []
     for alias, spec in MODEL_SPECS.items():
-        note = f"; DEPRECATED: {spec.deprecated}" if spec.deprecated else ''
+        note = f"; DEPRECATED: {spec.deprecated}" if spec.deprecated else ""
         parts.append(f"{alias} ({spec.description}{note})")
     return f"Model: {', '.join(parts)}. Default: {DEFAULT_MODEL}"
 
@@ -78,7 +78,7 @@ def _image_size(value: str) -> str:
 def _build_parser() -> argparse.ArgumentParser:
     model_choices = list(MODEL_SPECS)
     parser = argparse.ArgumentParser(
-        description='Generate images using Gemini (Nano Banana) image models',
+        description="Generate images using Gemini (Nano Banana) image models",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -103,77 +103,55 @@ Examples:
   %(prog)s --upscale -i photo.jpg --image-size 4K
   %(prog)s -i talk.mp4 "Poster summarising this video"
   %(prog)s -i report.pdf "Infographic of the key figures"
-        """
+        """,
     )
+    parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("prompt", nargs="?", help="Text description of the image to generate")
+    parser.add_argument("--file", "-f", type=Path, help="Read prompt from a file")
     parser.add_argument(
-        '--version', '-V',
-        action='version',
-        version=f'%(prog)s {__version__}'
-    )
-    parser.add_argument(
-        'prompt',
-        nargs='?',
-        help='Text description of the image to generate'
-    )
-    parser.add_argument(
-        '--file', '-f',
-        type=Path,
-        help='Read prompt from a file'
-    )
-    parser.add_argument(
-        '--image', '-i',
-        action='append',
-        dest='images',
-        metavar='INPUT',
+        "--image",
+        "-i",
+        action="append",
+        dest="images",
+        metavar="INPUT",
         help=(
-            'Input(s), max 14, repeatable: reference image(s) for editing, PDF files, '
-            'and video files or YouTube URLs. Video is supported by: '
+            "Input(s), max 14, repeatable: reference image(s) for editing, PDF files, "
+            "and video files or YouTube URLs. Video is supported by: "
             f"{', '.join(models_supporting(lambda s: s.supports_video))}"
-        )
+        ),
     )
     parser.add_argument(
-        '--model', '-m',
-        choices=model_choices,
-        default=DEFAULT_MODEL,
-        help=_model_help()
+        "--model", "-m", choices=model_choices, default=DEFAULT_MODEL, help=_model_help()
     )
     parser.add_argument(
-        '--aspect', '-a',
+        "--aspect",
+        "-a",
         choices=ASPECT_RATIOS,
         help=(
-            'Aspect ratio. Default: 1:1. Not combinable with a custom '
-            'WIDTHxHEIGHT --image-size. Panoramic ratios '
+            "Aspect ratio. Default: 1:1. Not combinable with a custom "
+            "WIDTHxHEIGHT --image-size. Panoramic ratios "
             f"({', '.join(EXTREME_ASPECT_RATIOS)}) are supported by: "
             f"{', '.join(models_supporting(lambda s: EXTREME_ASPECT_RATIOS[0] in s.aspect_ratios))}"
-        )
+        ),
     )
     parser.add_argument(
-        '--number', '-n',
-        type=int,
-        default=1,
-        help='Number of images to generate. Default: 1'
+        "--number", "-n", type=int, default=1, help="Number of images to generate. Default: 1"
     )
+    parser.add_argument("--temperature", "-t", type=float, help="Generation temperature 0.0-2.0")
     parser.add_argument(
-        '--temperature', '-t',
-        type=float,
-        help='Generation temperature 0.0-2.0'
-    )
-    parser.add_argument(
-        '--format',
+        "--format",
         choices=OUTPUT_FORMATS,
-        default='png',
+        default="png",
         help=(
-            'Output format. Default: png. jpeg is not combinable with --transparent; '
-            'only png files carry prompt metadata'
-        )
+            "Output format. Default: png. jpeg is not combinable with --transparent; "
+            "only png files carry prompt metadata"
+        ),
     )
     parser.add_argument(
-        '--output', '-o',
-        default='output',
-        help='Output directory. Default: output'
+        "--output", "-o", default="output", help="Output directory. Default: output"
     )
     parser.add_argument(
-        '--image-size',
+        "--image-size",
         type=_image_size,
         metavar=f"{{{','.join(IMAGE_SIZES)},WIDTHxHEIGHT}}",
         help=(
@@ -184,62 +162,62 @@ Examples:
             f"Custom WIDTHxHEIGHT pixel dimensions ({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} "
             "per side, not combinable with --aspect or --svg) are supported by: "
             f"{', '.join(models_supporting(lambda s: s.supports_custom_dimensions))}"
-        )
+        ),
     )
     parser.add_argument(
-        '--thinking',
+        "--thinking",
         choices=THINKING_LEVELS,
         help=(
-            'Reasoning depth (allowed levels depend on model). Supported by: '
+            "Reasoning depth (allowed levels depend on model). Supported by: "
             f"{', '.join(models_supporting(lambda s: bool(s.thinking_levels)))}; "
             f"not supported by: {', '.join(models_supporting(lambda s: not s.thinking_levels))}"
-        )
+        ),
     )
     parser.add_argument(
-        '--search',
-        action='store_true',
+        "--search",
+        action="store_true",
         help=(
-            'Enable Google Search grounding for real-world/current facts. Supported by: '
+            "Enable Google Search grounding for real-world/current facts. Supported by: "
             f"{', '.join(models_supporting(lambda s: s.supports_search))}"
-        )
+        ),
     )
 
     parser.add_argument(
-        '--transparent',
-        action='store_true',
+        "--transparent",
+        action="store_true",
         help=(
-            'Generate on a transparent background (RGBA). Supported by: '
+            "Generate on a transparent background (RGBA). Supported by: "
             f"{', '.join(models_supporting(lambda s: s.supports_transparent))}"
-        )
+        ),
     )
     parser.add_argument(
-        '--svg',
-        action='store_true',
+        "--svg",
+        action="store_true",
         help=(
-            'Generate a layered SVG with editable text, saved as .svg plus a raster '
+            "Generate a layered SVG with editable text, saved as .svg plus a raster "
             f"preview. Sizes {'/'.join(SVG_IMAGE_SIZES)} only; not combinable with --search. "
             f"Supported by: {', '.join(models_supporting(lambda s: s.supports_svg))}"
-        )
+        ),
     )
     parser.add_argument(
-        '--mask',
+        "--mask",
         type=Path,
         help=(
-            'Binary PNG mask for the first --image: only its white area is edited. '
-            'Must match that image in pixel dimensions; the image must be opaque. '
-            'Not combinable with --svg. Supported by: '
+            "Binary PNG mask for the first --image: only its white area is edited. "
+            "Must match that image in pixel dimensions; the image must be opaque. "
+            "Not combinable with --svg. Supported by: "
             f"{', '.join(models_supporting(lambda s: s.supports_mask))}"
-        )
+        ),
     )
     parser.add_argument(
-        '--upscale',
-        action='store_true',
+        "--upscale",
+        action="store_true",
         help=(
-            'Enlarge the --image input(s) to --image-size '
+            "Enlarge the --image input(s) to --image-size "
             f"({'/'.join(UPSCALE_IMAGE_SIZES)}) without changing their content; takes no "
-            'prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask or -n. '
+            "prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask or -n. "
             f"Supported by: {', '.join(models_supporting(lambda s: s.supports_upscale))}"
-        )
+        ),
     )
     return parser
 
@@ -249,7 +227,7 @@ def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     if args.upscale:
         if args.file or args.prompt is not None:
             parser.error("--upscale takes no prompt")
-        prompt = ''
+        prompt = ""
     elif args.file and args.prompt is not None:
         parser.error("Cannot specify both a prompt and --file/-f")
     elif args.file:
@@ -315,5 +293,5 @@ def main() -> None:
     sys.exit(0)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

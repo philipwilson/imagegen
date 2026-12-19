@@ -185,9 +185,7 @@ def test_mask_requirements(tmp_path):
     with pytest.raises(ValueError, match="--mask needs a base image"):
         check("x", model="nb3", mask=mask)
     with pytest.raises(ValueError, match="--mask needs a base image"):
-        check(
-            "x", model="nb3", images=["https://youtu.be/abc123", base], mask=mask
-        )
+        check("x", model="nb3", images=["https://youtu.be/abc123", base], mask=mask)
     with pytest.raises(ValueError, match="--mask cannot be combined with --upscale"):
         check("", model="nb3", images=[base], mask=mask, upscale=True)
     with pytest.raises(ValueError, match="--mask cannot be combined with --svg"):
@@ -249,7 +247,11 @@ def test_video_rejected_for_unsupported_models(tmp_path, model):
 
 @pytest.mark.parametrize(
     "url",
-    ["https://example.com/cat.png", "https://notyoutube.com/watch?v=a", "https://youtube.com.evil.test/a"],
+    [
+        "https://example.com/cat.png",
+        "https://notyoutube.com/watch?v=a",
+        "https://youtube.com.evil.test/a",
+    ],
 )
 def test_non_youtube_url_rejected(url):
     with pytest.raises(ValueError, match="Only YouTube URLs are accepted"):
@@ -267,7 +269,7 @@ def test_missing_video_or_pdf_named_correctly(tmp_path, name, message):
 def test_building_a_request_reads_nothing_from_disk(tmp_path):
     request = ImageRequest(
         "add a balloon", model="nb3", images=[tmp_path / "gone.jpg"], mask=tmp_path / "gone.png"
-    )   # no file exists, and none is needed
+    )  # no file exists, and none is needed
     with pytest.raises(ValueError, match="Image not found"):
         request.check_files()
 
@@ -287,11 +289,15 @@ def test_inputs_are_classified_by_name():
 
 def test_metadata_lists_only_the_options_in_use(tmp_path):
     assert ImageRequest("a cat").metadata() == {
-        "prompt": "a cat", "model": "gemini-nano-banana-3", "aspect_ratio": "1:1"
+        "prompt": "a cat",
+        "model": "gemini-nano-banana-3",
+        "aspect_ratio": "1:1",
     }
     base, mask = mask_files(tmp_path)
     request = ImageRequest("add a balloon", images=[base], mask=mask, transparent=True)
     assert request.metadata() == {
-        "prompt": "add a balloon", "model": "gemini-nano-banana-3",
-        "background": "transparent", "mask_edit": "true",
+        "prompt": "add a balloon",
+        "model": "gemini-nano-banana-3",
+        "background": "transparent",
+        "mask_edit": "true",
     }

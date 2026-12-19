@@ -7,13 +7,8 @@ from PIL import Image
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description='Display metadata from Gemini-generated images'
-    )
-    parser.add_argument(
-        'image',
-        help='Path to a PNG image file'
-    )
+    parser = argparse.ArgumentParser(description="Display metadata from Gemini-generated images")
+    parser.add_argument("image", help="Path to a PNG image file")
 
     args = parser.parse_args()
 
@@ -35,5 +30,5 @@ def main() -> None:
         print(f"{key}: {value}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

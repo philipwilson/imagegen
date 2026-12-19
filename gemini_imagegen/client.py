@@ -19,7 +19,7 @@ def _transport_errors() -> tuple[type[Exception], ...]:
     unwrapped, so they are not APIError.
     """
     found = []
-    for name in ('httpx2', 'httpx'):
+    for name in ("httpx2", "httpx"):
         try:
             found.append(importlib.import_module(name).HTTPError)
         except ImportError:
@@ -33,10 +33,8 @@ def _sdk_errors() -> tuple[type[Exception], ...]:
     Two of them do not derive from APIError; they are looked up by name
     because older supported SDK versions may not define them.
     """
-    names = ('APIError', 'UnknownApiResponseError', 'ContinuationInterruptedError')
-    return tuple(
-        getattr(genai_errors, name) for name in names if hasattr(genai_errors, name)
-    )
+    names = ("APIError", "UnknownApiResponseError", "ContinuationInterruptedError")
+    return tuple(getattr(genai_errors, name) for name in names if hasattr(genai_errors, name))
 
 
 # What a generation run can raise for reasons outside this program: the API
@@ -60,14 +58,14 @@ def create_client() -> genai.Client:
     2. Application Default Credentials via the Vertex AI backend
        (set up with `gcloud auth application-default login`).
     """
-    use_vertex = os.environ.get('GOOGLE_GENAI_USE_VERTEXAI', '').lower() in ('true', '1', 'yes')
-    api_key = os.environ.get('GOOGLE_GENERATIVE_AI_API_KEY')
+    use_vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1", "yes")
+    api_key = os.environ.get("GOOGLE_GENERATIVE_AI_API_KEY")
 
     if api_key and not use_vertex:
         return genai.Client(api_key=api_key)
 
-    project = os.environ.get('GOOGLE_CLOUD_PROJECT')
-    location = os.environ.get('GOOGLE_CLOUD_LOCATION', 'global')
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    location = os.environ.get("GOOGLE_CLOUD_LOCATION", "global")
 
     try:
         credentials, adc_project = google.auth.default()
@@ -87,6 +85,4 @@ def create_client() -> genai.Client:
             "`gcloud auth application-default set-quota-project PROJECT_ID`."
         )
 
-    return genai.Client(
-        vertexai=True, project=project, location=location, credentials=credentials
-    )
+    return genai.Client(vertexai=True, project=project, location=location, credentials=credentials)

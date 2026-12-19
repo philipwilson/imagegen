@@ -2,6 +2,7 @@
 
 import io
 import os
+import re
 import sys
 import warnings
 from contextlib import ExitStack
@@ -27,10 +28,32 @@ GEMINI_ASPECT_RATIOS = ('1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16',
 EXTREME_ASPECT_RATIOS = ('1:4', '4:1', '1:8', '8:1')
 GEMINI3_ASPECT_RATIOS = GEMINI_ASPECT_RATIOS + EXTREME_ASPECT_RATIOS
 
-OUTPUT_FORMATS = ['png', 'webp']
+# 'jpeg' is produced by converting the returned image locally: the SDK rejects
+# ImageConfig.image_output_options (native JPEG output) outside Gemini
+# Enterprise Agent Platform mode, so it is unavailable with an API key
+# (verified December 2026).
+OUTPUT_FORMATS = ['png', 'webp', 'jpeg']
 # WebP cannot encode an image with a side longer than this. 8K panoramic
 # output from nb3 exceeds it (8:1 at 8K is about 23000 px wide).
 WEBP_MAX_DIMENSION = 16383
+# Sizes accepted together with SVG output; larger sizes only upsample the preview.
+SVG_IMAGE_SIZES = ('1K', '2K')
+SVG_MIME_TYPE = 'image/svg+xml'
+JPEG_MIME_TYPE = 'image/jpeg'
+# Quality for locally converted JPEG output; Google's documented examples use 90.
+JPEG_QUALITY = 90
+# Custom WIDTHxHEIGHT --image-size values (nb3 only). Google's docs describe
+# roughly 512x512 to 2048x2048, mutually exclusive with aspect_ratio; verified
+# against the Gemini API December 2026.
+CUSTOM_DIMENSION_PATTERN = re.compile(r'(\d+)x(\d+)')
+CUSTOM_DIMENSION_MIN = 512
+CUSTOM_DIMENSION_MAX = 2048
+# File extension per output format.
+OUTPUT_EXTENSIONS = {'png': 'png', 'webp': 'webp', 'jpeg': 'jpg'}
+# The Gemini Developer API (API key) only accepts ImageConfig.background and
+# ImageConfig.task on this API version; the default version answers HTTP 400
+# "Unknown name". Vertex AI accepts them as is (verified December 2026).
+_NEW_IMAGE_FIELDS_API_VERSION = 'v1alpha'
 TEMPERATURE_RANGE = (0.0, 2.0)
 MAX_REFERENCE_IMAGES = 14
 
@@ -51,6 +74,9 @@ class ModelSpec:
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE')
     thinking_levels: tuple[str, ...] = ()  # empty: --thinking not accepted
     supports_search: bool = False          # True: --search (Google Search grounding) accepted
+    supports_transparent: bool = False     # True: --transparent (RGBA output) accepted
+    supports_svg: bool = False             # True: --svg (layered SVG output) accepted
+    supports_custom_dimensions: bool = False  # True: custom WIDTHxHEIGHT --image-size accepted
 
 
 def _gemini3(
@@ -62,6 +88,9 @@ def _gemini3(
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE'),
     thinking_levels: tuple[str, ...] = ('minimal', 'high'),
     supports_search: bool = True,
+    supports_transparent: bool = False,
+    supports_svg: bool = False,
+    supports_custom_dimensions: bool = False,
 ) -> ModelSpec:
     """Shared capabilities of the Gemini 3 image family."""
     return ModelSpec(
@@ -73,6 +102,9 @@ def _gemini3(
         response_modalities=response_modalities,
         thinking_levels=thinking_levels,
         supports_search=supports_search,
+        supports_transparent=supports_transparent,
+        supports_svg=supports_svg,
+        supports_custom_dimensions=supports_custom_dimensions,
     )
 
 
@@ -99,12 +131,17 @@ MODEL_SPECS: dict[str, ModelSpec] = {
                      response_modalities=('IMAGE',),
                      thinking_levels=('minimal', 'medium', 'high')),
     # Nano Banana 3 (released 2026-12-08, Gemini API paid tier only). Adds 8K
-    # output. Unlike nb21 it returns a single image part when TEXT is also
-    # requested. Ratios, sizes, thinking levels, search and temperature were
-    # verified against the Gemini API in December 2026.
+    # output, transparent backgrounds, layered SVG output and custom
+    # WIDTHxHEIGHT dimensions. Unlike nb21 it returns a single image part when
+    # TEXT is also requested. Ratios, sizes, thinking levels, search,
+    # temperature, transparency, SVG and custom dimensions were verified
+    # against the Gemini API in December 2026.
     'nb3': _gemini3('gemini-nano-banana-3', 'Nano Banana 3 - latest, up to 8K',
                     image_sizes=('1K', '2K', '4K', '8K'),
-                    thinking_levels=('minimal', 'medium', 'high')),
+                    thinking_levels=('minimal', 'medium', 'high'),
+                    supports_transparent=True,
+                    supports_svg=True,
+                    supports_custom_dimensions=True),
 }
 
 DEFAULT_MODEL = 'nb3'
@@ -143,18 +180,21 @@ def _save_image(
     output_format: str,
     prompt: str,
     model_id: str,
-    aspect_ratio: str,
+    aspect_ratio: str | None,
     temperature: float | None = None,
     image_size: str | None = None,
     thinking_level: str | None = None,
     google_search: bool = False,
+    transparent: bool = False,
+    svg: bool = False,
 ) -> None:
     """Save a PIL image with optional PNG metadata."""
     if output_format == 'png':
         metadata = PngInfo()
         metadata.add_text("prompt", prompt)
         metadata.add_text("model", model_id)
-        metadata.add_text("aspect_ratio", aspect_ratio)
+        if aspect_ratio is not None:
+            metadata.add_text("aspect_ratio", aspect_ratio)
         if temperature is not None:
             metadata.add_text("temperature", str(temperature))
         if image_size is not None:
@@ -163,9 +203,18 @@ def _save_image(
             metadata.add_text("thinking_level", thinking_level)
         if google_search:
             metadata.add_text("google_search", "true")
+        if transparent:
+            metadata.add_text("background", "transparent")
+        if svg:
+            metadata.add_text("svg_preview", "true")
         pil_image.save(filename, pnginfo=metadata)
-    else:
+    elif output_format == 'webp':
         pil_image.save(filename, format='WEBP')
+    else:
+        # JPEG carries no PNG-style text metadata and no alpha channel.
+        if pil_image.mode not in ('RGB', 'L'):
+            pil_image = pil_image.convert('RGB')
+        pil_image.save(filename, format='JPEG', quality=JPEG_QUALITY)
 
 
 def _create_client() -> genai.Client:
@@ -215,7 +264,7 @@ def _create_client() -> genai.Client:
 def generate_image(
     prompt: str,
     model: str = DEFAULT_MODEL,
-    aspect_ratio: str = '1:1',
+    aspect_ratio: str | None = None,
     output_dir: str = 'output',
     images: list[Path] | None = None,
     number: int = 1,
@@ -224,6 +273,8 @@ def generate_image(
     image_size: str | None = None,
     thinking_level: str | None = None,
     google_search: bool = False,
+    transparent: bool = False,
+    svg: bool = False,
 ) -> list[Path]:
     """
     Generate images from a text prompt using a Gemini image model.
@@ -232,21 +283,32 @@ def generate_image(
         prompt: Text description of the image to generate
         model: Model alias, a key of MODEL_SPECS (default: 'nb3')
         aspect_ratio: Image aspect ratio (e.g., '1:1', '16:9'); allowed values
-            depend on the model, see MODEL_SPECS[model].aspect_ratios
+            depend on the model, see MODEL_SPECS[model].aspect_ratios.
+            Defaults to '1:1'. Cannot be combined with custom WIDTHxHEIGHT
+            image_size values (the API rejects both together)
         output_dir: Directory to save generated images
         images: Optional list of reference image paths (up to 14)
         number: Number of images to generate (default: 1)
         temperature: Generation temperature 0.0-2.0
-        output_format: Output format 'png' or 'webp' (default: 'png')
+        output_format: Output format 'png', 'webp' or 'jpeg' (default: 'png').
+            JPEG cannot be combined with transparent output
         image_size: Output image size '1K', '2K', '4K' or '8K'; allowed values depend
-            on the model, see MODEL_SPECS[model].image_sizes
+            on the model, see MODEL_SPECS[model].image_sizes. Models with
+            MODEL_SPECS[model].supports_custom_dimensions also accept custom
+            'WIDTHxHEIGHT' pixel dimensions (mutually exclusive with aspect_ratio)
         thinking_level: Reasoning depth (e.g., 'minimal', 'low', 'medium', 'high');
             allowed values depend on the model, see MODEL_SPECS[model].thinking_levels
         google_search: Enable Google Search grounding for real-world/current facts;
             supported models have MODEL_SPECS[model].supports_search == True
+        transparent: Request a transparent background (RGBA output);
+            supported models have MODEL_SPECS[model].supports_transparent == True
+        svg: Request a layered SVG with editable text. Each image is saved as
+            an .svg file plus a flattened raster preview. Not combinable with
+            google_search; image_size is limited to SVG_IMAGE_SIZES. Supported
+            models have MODEL_SPECS[model].supports_svg == True
 
     Returns:
-        List of paths to saved images
+        List of paths to saved images (with svg, the .svg files and their previews)
     """
     spec = MODEL_SPECS.get(model)
     if not spec:
@@ -260,19 +322,42 @@ def generate_image(
     if number < 1:
         raise ValueError("Number of images must be at least 1")
 
-    if aspect_ratio not in spec.aspect_ratios:
-        raise ValueError(
-            f"Aspect ratio '{aspect_ratio}' is not supported by {label}. "
-            f"Choose from: {list(spec.aspect_ratios)}"
-        )
-
+    custom_dimensions = None
     if image_size is not None:
-        if not spec.image_sizes:
-            raise ValueError(f"--image-size is not supported by {label}")
-        if image_size not in spec.image_sizes:
+        dimensions = CUSTOM_DIMENSION_PATTERN.fullmatch(image_size)
+        if dimensions:
+            if not spec.supports_custom_dimensions:
+                raise ValueError(f"Custom dimensions are not supported by {label}")
+            width, height = int(dimensions[1]), int(dimensions[2])
+            if not (CUSTOM_DIMENSION_MIN <= width <= CUSTOM_DIMENSION_MAX) or not (
+                CUSTOM_DIMENSION_MIN <= height <= CUSTOM_DIMENSION_MAX
+            ):
+                raise ValueError(
+                    f"Custom dimension '{image_size}' is out of range: each side must be "
+                    f"between {CUSTOM_DIMENSION_MIN} and {CUSTOM_DIMENSION_MAX} pixels"
+                )
+            custom_dimensions = image_size
+        else:
+            if not spec.image_sizes:
+                raise ValueError(f"--image-size is not supported by {label}")
+            if image_size not in spec.image_sizes:
+                raise ValueError(
+                    f"Image size '{image_size}' is not supported by {label}. "
+                    f"Choose from: {list(spec.image_sizes)}"
+                )
+
+    if custom_dimensions is not None:
+        if aspect_ratio is not None:
             raise ValueError(
-                f"Image size '{image_size}' is not supported by {label}. "
-                f"Choose from: {list(spec.image_sizes)}"
+                "Custom --image-size dimensions cannot be combined with --aspect"
+            )
+    else:
+        if aspect_ratio is None:
+            aspect_ratio = '1:1'
+        if aspect_ratio not in spec.aspect_ratios:
+            raise ValueError(
+                f"Aspect ratio '{aspect_ratio}' is not supported by {label}. "
+                f"Choose from: {list(spec.aspect_ratios)}"
             )
 
     if thinking_level is not None:
@@ -287,6 +372,26 @@ def generate_image(
 
     if google_search and not spec.supports_search:
         raise ValueError(f"--search is not supported by {label}")
+
+    if transparent and not spec.supports_transparent:
+        raise ValueError(f"--transparent is not supported by {label}")
+
+    if svg:
+        if not spec.supports_svg:
+            raise ValueError(f"--svg is not supported by {label}")
+        if google_search:
+            raise ValueError("--svg cannot be combined with --search")
+        if image_size is not None and image_size not in SVG_IMAGE_SIZES:
+            raise ValueError(
+                f"Image size '{image_size}' is not supported with --svg. "
+                f"Choose from: {list(SVG_IMAGE_SIZES)}"
+            )
+
+    if output_format == 'jpeg' and transparent:
+        raise ValueError(
+            "--format jpeg cannot be combined with --transparent: "
+            "JPEG cannot store an alpha channel"
+        )
 
     if images:
         if not spec.max_reference_images:
@@ -316,7 +421,8 @@ def generate_image(
     print(f"Generating {number} image(s)...")
     print(f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}")
     print(f"  Model: {model_id}")
-    print(f"  Aspect ratio: {aspect_ratio}")
+    if aspect_ratio:
+        print(f"  Aspect ratio: {aspect_ratio}")
     if temperature is not None:
         print(f"  Temperature: {temperature}")
     if image_size:
@@ -325,13 +431,17 @@ def generate_image(
         print(f"  Thinking level: {thinking_level}")
     if google_search:
         print("  Google Search grounding: enabled")
+    if transparent:
+        print("  Background: transparent")
+    if svg:
+        print("  Output: layered SVG with raster preview")
 
     timestamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')
     saved_files = _generate_gemini(
         client, model_id, prompt, number, aspect_ratio,
         temperature, output_format, images, image_size,
         output_path, timestamp, spec.response_modalities,
-        thinking_level, google_search,
+        thinking_level, google_search, transparent, svg,
     )
 
     if not saved_files:
@@ -345,7 +455,7 @@ def _generate_gemini(
     model_id: str,
     prompt: str,
     number: int,
-    aspect_ratio: str,
+    aspect_ratio: str | None,
     temperature: float | None,
     output_format: str,
     images: list[Path] | None,
@@ -355,16 +465,27 @@ def _generate_gemini(
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE'),
     thinking_level: str | None = None,
     google_search: bool = False,
+    transparent: bool = False,
+    svg: bool = False,
 ) -> list[Path]:
     """Generate images using Gemini models."""
-    # Build generation config
-    image_config = types.ImageConfig(aspect_ratio=aspect_ratio)
+    # Build generation config. Custom WIDTHxHEIGHT dimensions and aspect_ratio
+    # are mutually exclusive, so aspect_ratio stays unset for custom sizes.
+    image_config = types.ImageConfig()
+    if aspect_ratio is not None:
+        image_config.aspect_ratio = aspect_ratio
     if image_size:
         image_config.image_size = image_size
+    if transparent:
+        image_config.background = types.Background.TRANSPARENT
+    if svg:
+        image_config.task = types.ImageTask.SVG_LAYERING
     gen_config = types.GenerateContentConfig(
         response_modalities=list(response_modalities),
         image_config=image_config,
     )
+    if (transparent or svg) and not getattr(client, 'vertexai', False):
+        gen_config.http_options = types.HttpOptions(api_version=_NEW_IMAGE_FIELDS_API_VERSION)
     if temperature is not None:
         gen_config.temperature = temperature
     if thinking_level is not None:
@@ -404,34 +525,68 @@ def _generate_gemini(
                 config=gen_config,
             )
 
+            # With --svg a response holds the SVG followed by a flattened
+            # raster preview; the pair shares one file number.
+            svg_awaiting_preview = False
             for part in response.parts or ():
                 if getattr(part, 'thought', False):
                     continue
                 if part.text is not None:
                     print(f"\nModel response: {part.text}")
                 elif part.inline_data is not None:
-                    gemini_image = part.as_image()
-                    image_count += 1
+                    image_bytes = part.inline_data.data
+                    if (part.inline_data.mime_type or '').startswith(SVG_MIME_TYPE):
+                        image_count += 1
+                        filename = output_path / f"gemini_{timestamp}_{image_count}.svg"
+                        filename.write_bytes(image_bytes)
+                        saved_files.append(filename)
+                        svg_awaiting_preview = True
+                        print(f"  Saved: {filename}")
+                        continue
 
-                    with Image.open(io.BytesIO(gemini_image.image_bytes)) as pil_image:
-                        # Never lose a generated image to an encoder limit.
-                        save_format = output_format
-                        if save_format == 'webp' and max(pil_image.size) > WEBP_MAX_DIMENSION:
-                            width, height = pil_image.size
+                    is_preview = svg_awaiting_preview
+                    if is_preview:
+                        svg_awaiting_preview = False
+                    else:
+                        image_count += 1
+                        if svg:
                             print(
-                                f"Warning: {width}x{height} exceeds WebP's "
-                                f"{WEBP_MAX_DIMENSION}-pixel limit; saving as PNG instead.",
+                                "Warning: the model returned no SVG for this image, "
+                                "only a raster image.",
                                 file=sys.stderr,
                             )
-                            save_format = 'png'
-                        filename = output_path / f"gemini_{timestamp}_{image_count}.{save_format}"
-                        _save_image(
-                            pil_image, filename, save_format, prompt,
-                            model_id, aspect_ratio, temperature, image_size,
-                            thinking_level, google_search,
+
+                    if output_format == 'jpeg' and (
+                        part.inline_data.mime_type or ''
+                    ).startswith(JPEG_MIME_TYPE):
+                        # The model already returned JPEG bytes: write them
+                        # unchanged instead of re-encoding through Pillow.
+                        filename = output_path / (
+                            f"gemini_{timestamp}_{image_count}.{OUTPUT_EXTENSIONS['jpeg']}"
                         )
+                        filename.write_bytes(image_bytes)
+                    else:
+                        with Image.open(io.BytesIO(image_bytes)) as pil_image:
+                            # Never lose a generated image to an encoder limit.
+                            save_format = output_format
+                            if save_format == 'webp' and max(pil_image.size) > WEBP_MAX_DIMENSION:
+                                width, height = pil_image.size
+                                print(
+                                    f"Warning: {width}x{height} exceeds WebP's "
+                                    f"{WEBP_MAX_DIMENSION}-pixel limit; saving as PNG instead.",
+                                    file=sys.stderr,
+                                )
+                                save_format = 'png'
+                            filename = output_path / (
+                                f"gemini_{timestamp}_{image_count}.{OUTPUT_EXTENSIONS[save_format]}"
+                            )
+                            _save_image(
+                                pil_image, filename, save_format, prompt,
+                                model_id, aspect_ratio, temperature, image_size,
+                                thinking_level, google_search, transparent, svg,
+                            )
                     saved_files.append(filename)
-                    print(f"  Saved: {filename}")
+                    print(f"  Saved: {filename}{' (SVG preview)' if is_preview else ''}")
 
     return saved_files
 

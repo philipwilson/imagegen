@@ -49,7 +49,40 @@ def test_cli_positional_prompt_forwards_arguments(monkeypatch, tmp_path):
         image_size="2K",
         thinking_level="high",
         google_search=True,
+        transparent=False,
+        svg=False,
     )
+
+
+def test_cli_forwards_transparent_and_svg(monkeypatch, tmp_path):
+    with patch.object(cli, "generate_image", return_value=[tmp_path / "a.svg"]) as mock_gen:
+        code = _run_cli(monkeypatch, ["A logo", "--transparent", "--svg"])
+    assert code == 0
+    assert mock_gen.call_args.kwargs["transparent"] is True
+    assert mock_gen.call_args.kwargs["svg"] is True
+
+
+def test_cli_forwards_custom_dimensions_without_aspect(monkeypatch, tmp_path):
+    with patch.object(cli, "generate_image", return_value=[tmp_path / "a.png"]) as mock_gen:
+        code = _run_cli(monkeypatch, ["A thumbnail", "--image-size", "1280x720"])
+    assert code == 0
+    assert mock_gen.call_args.kwargs["image_size"] == "1280x720"
+    assert mock_gen.call_args.kwargs["aspect_ratio"] is None
+
+
+def test_cli_rejects_malformed_image_size(monkeypatch, capsys):
+    with patch.object(cli, "generate_image") as mock_gen:
+        code = _run_cli(monkeypatch, ["A cat", "--image-size", "1024X768"])
+    assert code == 2
+    assert "WIDTHxHEIGHT" in capsys.readouterr().err
+    mock_gen.assert_not_called()
+
+
+def test_cli_forwards_jpeg_format(monkeypatch, tmp_path):
+    with patch.object(cli, "generate_image", return_value=[tmp_path / "a.jpg"]) as mock_gen:
+        code = _run_cli(monkeypatch, ["A cat", "--format", "jpeg"])
+    assert code == 0
+    assert mock_gen.call_args.kwargs["output_format"] == "jpeg"
 
 
 def test_cli_reads_prompt_from_file(monkeypatch, tmp_path):

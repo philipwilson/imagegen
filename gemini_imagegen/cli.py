@@ -12,6 +12,7 @@ from .core import (
     IMAGE_SIZES,
     MODEL_SPECS,
     OUTPUT_FORMATS,
+    SVG_IMAGE_SIZES,
     THINKING_LEVELS,
     generate_image,
     models_supporting,
@@ -46,6 +47,8 @@ Examples:
   %(prog)s --thinking high "Detailed infographic explaining solar eclipses"
   %(prog)s --search "5-day weather forecast poster for Tokyo"
   %(prog)s --model nb3 --image-size 8K "Print-resolution botanical poster"
+  %(prog)s --transparent "Die-cut sticker of a smiling red apple"
+  %(prog)s --svg "Flat coffee shop logo with the text HELLO BREW"
         """
     )
     parser.add_argument(
@@ -136,6 +139,24 @@ Examples:
         )
     )
 
+    parser.add_argument(
+        '--transparent',
+        action='store_true',
+        help=(
+            'Generate on a transparent background (RGBA). Supported by: '
+            f"{', '.join(models_supporting(lambda s: s.supports_transparent))}"
+        )
+    )
+    parser.add_argument(
+        '--svg',
+        action='store_true',
+        help=(
+            'Generate a layered SVG with editable text, saved as .svg plus a raster '
+            f"preview. Sizes {'/'.join(SVG_IMAGE_SIZES)} only; not combinable with --search. "
+            f"Supported by: {', '.join(models_supporting(lambda s: s.supports_svg))}"
+        )
+    )
+
     args = parser.parse_args()
 
     # Determine the prompt source
@@ -167,10 +188,12 @@ Examples:
             image_size=args.image_size,
             thinking_level=args.thinking,
             google_search=args.search,
+            transparent=args.transparent,
+            svg=args.svg,
         )
 
         if saved_files:
-            print(f"\nGenerated {len(saved_files)} image(s)")
+            print(f"\nSaved {len(saved_files)} file(s)")
             sys.exit(0)
         else:
             sys.exit(1)

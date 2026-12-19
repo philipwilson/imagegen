@@ -86,6 +86,12 @@ gemini-imagegen --search "5-day weather forecast poster for Tokyo"
 
 # Nano Banana 3 with 8K output (Gemini API paid tier only)
 gemini-imagegen --model nb3 --image-size 8K "Print-resolution botanical poster"
+
+# Transparent background (nb3 only): stickers, icons, cut-outs
+gemini-imagegen --transparent "Die-cut sticker of a smiling red apple"
+
+# Layered SVG with editable text (nb3 only); saves an .svg plus a raster preview
+gemini-imagegen --svg "Flat coffee shop logo with the text HELLO BREW"
 ```
 
 ## Models
@@ -122,6 +128,8 @@ recommends Nano Banana 2.1 as the replacement.
 | `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`, `nb3`), or `8K` (`nb3` only). Not supported by `flash`. |
 | `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
 | `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `nb3`, `pro`, `flash2`). |
+| `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
+| `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Sizes `1K`/`2K` only; cannot be combined with `--search`. |
 
 ### Aspect ratios
 
@@ -131,6 +139,16 @@ recommends Nano Banana 2.1 as the replacement.
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
 Per-model capabilities (aspect ratios, image sizes, thinking levels, Google Search grounding, reference images, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/core.py`. Adding a model is a single new entry there.
+
+### Transparent and SVG output
+
+`--transparent` and `--svg` work with both an API key and Vertex AI. With an
+API key the request is sent to the `v1alpha` API version, the only one where
+the Gemini Developer API currently accepts these fields.
+
+SVG files reference web fonts by URL, so text renders with the intended font
+only when the viewer can load it. PNG metadata cannot be embedded in an
+`.svg`; it is written to the preview image instead.
 
 ## PNG Metadata
 
@@ -159,6 +177,10 @@ saved_files = generate_image(
     number=2,
     temperature=1.2,
 )
+
+# Transparent sticker and layered SVG logo (nb3)
+saved_files = generate_image(prompt="A die-cut sticker of a red apple", transparent=True)
+saved_files = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # [.svg, preview]
 
 # Nano Banana 2.1 panorama at 4K with high thinking and Google Search grounding
 saved_files = generate_image(

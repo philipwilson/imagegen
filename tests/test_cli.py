@@ -49,7 +49,17 @@ def test_cli_positional_prompt_forwards_arguments(monkeypatch, tmp_path):
         image_size="2K",
         thinking_level="high",
         google_search=True,
+        transparent=False,
+        svg=False,
     )
+
+
+def test_cli_forwards_transparent_and_svg(monkeypatch, tmp_path):
+    with patch.object(cli, "generate_image", return_value=[tmp_path / "a.svg"]) as mock_gen:
+        code = _run_cli(monkeypatch, ["A logo", "--transparent", "--svg"])
+    assert code == 0
+    assert mock_gen.call_args.kwargs["transparent"] is True
+    assert mock_gen.call_args.kwargs["svg"] is True
 
 
 def test_cli_reads_prompt_from_file(monkeypatch, tmp_path):

@@ -1,7 +1,5 @@
 """The model table."""
 
-
-
 from gemini_imagegen import models
 
 

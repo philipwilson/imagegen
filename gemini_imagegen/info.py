@@ -6,7 +6,7 @@ import sys
 from PIL import Image
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description='Display metadata from Gemini-generated images'
     )

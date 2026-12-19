@@ -1,12 +1,17 @@
 """Command-line interface for Gemini image generation."""
 
 import argparse
+import logging
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+from dotenv import find_dotenv, load_dotenv
 
 from . import __version__
 from .client import GENERATION_ERRORS
-from .core import GenerationInterrupted, generate_image
+from .core import GenerationInterrupted, generate
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
@@ -23,7 +28,33 @@ from .request import (
     CUSTOM_DIMENSION_PATTERN,
     SVG_IMAGE_SIZES,
     UPSCALE_IMAGE_SIZES,
+    ImageRequest,
 )
+
+
+class _ConsoleHandler(logging.Handler):
+    """Print the library's log records: progress to stdout, warnings to stderr."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno >= logging.WARNING:
+            print(f"Warning: {record.getMessage()}", file=sys.stderr)
+        else:
+            print(record.getMessage())
+
+
+@contextmanager
+def _library_log_printed() -> Iterator[None]:
+    """Show the library's progress and warnings on the console while the block runs."""
+    logger = logging.getLogger(__package__)
+    handler = _ConsoleHandler()
+    previous_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
 
 
 def _model_help() -> str:
@@ -236,18 +267,19 @@ def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -
     return prompt
 
 
-def main():
+def main() -> None:
     parser = _build_parser()
     args = parser.parse_args()
     prompt = _resolve_prompt(parser, args)
+    # A .env file in the working directory (or above it) can supply the credentials.
+    load_dotenv(find_dotenv(usecwd=True))
 
     try:
-        saved_files = generate_image(
+        request = ImageRequest(
             prompt=prompt,
             model=args.model,
             aspect_ratio=args.aspect,
-            output_dir=args.output,
-            images=args.images,
+            images=args.images or (),
             number=args.number,
             temperature=args.temperature,
             output_format=args.format,
@@ -259,13 +291,8 @@ def main():
             mask=args.mask,
             upscale=args.upscale,
         )
-
-        if saved_files:
-            print(f"\nSaved {len(saved_files)} file(s)")
-            sys.exit(0)
-        else:
-            sys.exit(1)
-
+        with _library_log_printed():
+            saved_files = generate(request, args.output)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -281,6 +308,11 @@ def main():
     except GENERATION_ERRORS as e:
         print(f"Error generating image: {e}", file=sys.stderr)
         sys.exit(1)
+
+    if not saved_files:
+        sys.exit(1)
+    print(f"\nSaved {len(saved_files)} file(s)")
+    sys.exit(0)
 
 
 if __name__ == '__main__':

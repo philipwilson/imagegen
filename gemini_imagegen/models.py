@@ -1,6 +1,8 @@
 """The model table: every per-model capability lives in MODEL_SPECS."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 GEMINI_ASPECT_RATIOS = ('1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9')
 # Wide/tall panoramic ratios. Accepted by gemini-3.1-flash-image,
@@ -16,7 +18,7 @@ MAX_REFERENCE_IMAGES = 14
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Capabilities of one model alias. ImageRequest.validated() checks every option against this."""
+    """Capabilities of one model alias; ImageRequest checks every option against it."""
 
     model_id: str
     description: str
@@ -24,7 +26,8 @@ class ModelSpec:
     image_sizes: tuple[str, ...] = ()     # empty: --image-size not accepted
     max_reference_images: int = MAX_REFERENCE_IMAGES   # 0: reference images not accepted
     supports_temperature: bool = True
-    deprecated: str | None = None         # Google deprecation note; shown in help and warned at runtime
+    # Google's deprecation note; shown in help and warned about at run time.
+    deprecated: str | None = None
     # Modalities requested per generate_content call. TEXT lets a model explain
     # a refusal, but some models misbehave when it is requested.
     response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE')
@@ -38,39 +41,19 @@ class ModelSpec:
     supports_video: bool = False           # True: video inputs (file or YouTube URL) accepted
 
 
-def _gemini3(
-    model_id: str,
-    description: str,
-    aspect_ratios: tuple[str, ...] = GEMINI3_ASPECT_RATIOS,
-    image_sizes: tuple[str, ...] = ('1K', '2K', '4K'),
-    deprecated: str | None = None,
-    response_modalities: tuple[str, ...] = ('TEXT', 'IMAGE'),
-    thinking_levels: tuple[str, ...] = ('minimal', 'high'),
-    supports_search: bool = True,
-    supports_transparent: bool = False,
-    supports_svg: bool = False,
-    supports_custom_dimensions: bool = False,
-    supports_mask: bool = False,
-    supports_upscale: bool = False,
-    supports_video: bool = True,
-) -> ModelSpec:
-    """Shared capabilities of the Gemini 3 image family."""
-    return ModelSpec(
-        model_id=model_id,
-        description=description,
-        aspect_ratios=aspect_ratios,
-        image_sizes=image_sizes,
-        deprecated=deprecated,
-        response_modalities=response_modalities,
-        thinking_levels=thinking_levels,
-        supports_search=supports_search,
-        supports_transparent=supports_transparent,
-        supports_svg=supports_svg,
-        supports_custom_dimensions=supports_custom_dimensions,
-        supports_mask=supports_mask,
-        supports_upscale=supports_upscale,
-        supports_video=supports_video,
-    )
+# What the Gemini 3 image family shares; an entry overrides only what differs.
+_GEMINI3_DEFAULTS: dict[str, Any] = {
+    'aspect_ratios': GEMINI3_ASPECT_RATIOS,
+    'image_sizes': ('1K', '2K', '4K'),
+    'thinking_levels': ('minimal', 'high'),
+    'supports_search': True,
+    'supports_video': True,
+}
+
+
+def _gemini3(model_id: str, description: str, **overrides: Any) -> ModelSpec:
+    """A Gemini 3 family model: the shared capabilities, with overrides by field name."""
+    return ModelSpec(model_id, description, **{**_GEMINI3_DEFAULTS, **overrides})
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
@@ -139,6 +122,6 @@ THINKING_LEVELS = [
 ]
 
 
-def models_supporting(predicate) -> list[str]:
+def models_supporting(predicate: Callable[[ModelSpec], bool]) -> list[str]:
     """Aliases whose spec satisfies predicate(spec). Used to build CLI help."""
     return [alias for alias, spec in MODEL_SPECS.items() if predicate(spec)]

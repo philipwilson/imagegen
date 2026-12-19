@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "MIT"
 keywords = ["gemini", "image-generation", "ai", "google"]
 dependencies = [
-    "google-genai>=3.8.0",
+    "google-genai>=3.9.0",
     "google-auth>=2.0.0",
     "Pillow>=10.0.0",
     "python-dotenv>=1.0.0",
@@ -25,4 +25,37 @@ gemini-imageinfo = "gemini_imagegen.info:main"
 dev = [
     "pytest>=7.0.0",
     "ruff>=0.1.0",
+    "mypy>=1.10",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]   # for tests/helpers.py
+
+[tool.mypy]
+files = ["gemini_imagegen"]
+strict = true
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I",    # pycodestyle, pyflakes, import order
+    "B", "BLE", "RET", "SIM", "PIE", "C4", "PLC", "RUF",   # likely bugs and needless code
+    "UP", "PTH",           # current idioms
+    "ARG",                 # unused arguments
+    "ANN",                 # type annotations (checked by mypy in the package)
+    "N",
+    "PT",
+    "T20",                 # no print outside the two CLIs
+]
+ignore = [
+    "ANN401",              # **options passed straight through are Any on purpose
+    "N818",                # GenerationInterrupted reads better without an Error suffix
+]
+
+[tool.ruff.lint.per-file-ignores]
+"gemini_imagegen/cli.py" = ["T20"]
+"gemini_imagegen/info.py" = ["T20"]
+"tests/*" = ["ANN"]

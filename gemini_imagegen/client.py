@@ -1,15 +1,15 @@
-"""Authentication: build the genai client from the environment."""
+"""Authentication: build the genai client from the environment.
+
+Only the environment is read; the CLI is what loads a .env file into it.
+"""
 
 import importlib
 import os
 
+import google.auth
 import google.auth.exceptions
-from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
-
-# Load .env file if present
-load_dotenv()
 
 
 def _transport_errors() -> tuple[type[Exception], ...]:
@@ -70,16 +70,14 @@ def create_client() -> genai.Client:
     location = os.environ.get('GOOGLE_CLOUD_LOCATION', 'global')
 
     try:
-        import google.auth
-
         credentials, adc_project = google.auth.default()
-    except google.auth.exceptions.DefaultCredentialsError:
+    except google.auth.exceptions.DefaultCredentialsError as e:
         raise ValueError(
             "No credentials found. Either set GOOGLE_GENERATIVE_AI_API_KEY "
             "(get a key at https://aistudio.google.com/apikey) or run "
             "`gcloud auth application-default login` to use Application "
             "Default Credentials."
-        )
+        ) from e
 
     project = project or adc_project
     if not project:

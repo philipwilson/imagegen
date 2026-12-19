@@ -154,7 +154,7 @@ recommends Nano Banana 2.1 as the replacement.
 | `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
 | `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Sizes `1K`/`2K` only; cannot be combined with `--search`. |
 
-The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing, 2 for a mistake on the command line and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
+The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing, 2 if the request could not be sent as written (a mistake on the command line or an unusable input file) and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
 
 ### Aspect ratios
 
@@ -163,7 +163,7 @@ The command exits with status 0 if it saved at least one file, 1 if the run fail
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
-Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, inputs, video inputs, mask editing, upscaling, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/models.py`. Adding a model is a single new entry there.
+Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, video inputs, mask editing, upscaling) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/models.py`. Adding a model is a single new entry there.
 
 ### Inputs
 
@@ -171,7 +171,8 @@ Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking 
 
 - **Video** (`flash2`, `flash-lite`, `nb21`, `nb3`): a local video file or a YouTube URL. Other URLs are not fetched. `flash-lite` has a 65,536-token input limit: a 3-second clip works, a several-minute video does not.
 - **PDF** (all models): a local `.pdf` file.
-- An input is classified by its file name. A name that says it is something else (`notes.txt`, `song.mp3`) is rejected; a name that says nothing is tried as an image.
+- An input is classified by its file name: `.pdf` is a PDF; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`, `.avi`, `.mpeg`, `.mpg`, `.wmv`, `.flv` and `.3gp` are videos; any other file is opened as an image.
+- PNG, JPEG and WebP images are sent as they are, so a photo keeps its EXIF orientation. An image in another format is converted to PNG first.
 - Local videos and PDFs are sent inline in the request, so large files make for slow uploads.
 
 **Masked editing** (`--mask`, `nb3` only) restricts an edit to part of an image. The first `-i` is the base image; the mask is a PNG with exactly the same pixel dimensions, white where the model may paint and black where the image must stay as it is. Pixels along the mask boundary can still shift slightly for blending. Further `-i` images act as ordinary references. The output keeps the base image's shape unless you pass `--aspect`. The base image must be opaque, and `--mask` cannot be combined with `--svg`; it does work with `--transparent`.
@@ -224,7 +225,7 @@ print(img.info)  # {'prompt': '...', 'model': '...', ...}
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one.
+`generate_image(prompt, *, output_dir="output", **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one. The values it refers to (`MODEL_SPECS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `MAX_INPUTS`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`) can be imported from `gemini_imagegen`.
 
 ```python
 from gemini_imagegen import generate_image
@@ -254,7 +255,7 @@ logging.basicConfig(level=logging.INFO)
 
 # Masked edit, upscale, and video/PDF inputs
 saved_files = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
-saved_files = generate_image(prompt="", inputs=["photo.jpg"], upscale=True, image_size="4K")
+saved_files = generate_image(inputs=["photo.jpg"], upscale=True, image_size="4K")  # no prompt
 saved_files = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
 
 # JPEG output, and exact pixel dimensions (nb3; leave aspect_ratio unset)
@@ -295,7 +296,7 @@ except GenerationError as e:
 
 ```bash
 pip install -e ".[dev]"
-pytest && ruff check . && ruff format --check . && mypy
+pytest --cov && ruff check . && ruff format --check . && mypy
 ```
 
-The tests never contact the API.
+The tests never contact the API. `CHANGELOG.md` lists what changed in each version.

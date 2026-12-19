@@ -11,13 +11,14 @@ from google.genai import types
 from PIL import Image, UnidentifiedImageError
 from PIL.PngImagePlugin import PngInfo
 
+__all__ = ["DEFAULT_OUTPUT_FORMAT", "OUTPUT_FORMATS", "OutputFiles", "stores_alpha"]
+
 log = logging.getLogger(__name__)
 
 # WebP cannot encode an image with a side longer than this. 8K panoramic
 # output from nb3 exceeds it (8:1 at 8K is about 23000 px wide).
 WEBP_MAX_DIMENSION = 16383
 SVG_MIME_TYPE = "image/svg+xml"
-JPEG_MIME_TYPE = "image/jpeg"
 # Quality for locally converted JPEG output; Google's documented examples use 90.
 JPEG_QUALITY = 90
 
@@ -47,30 +48,34 @@ def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
 
 
 class _Format(NamedTuple):
+    """Everything this module knows about one output format."""
+
     extension: str
+    mime_type: str
     encode: Callable[[Image.Image, Mapping[str, str]], bytes]
+    has_alpha: bool = True  # can hold a transparent image
+    max_side: int | None = None  # the longest side it can encode, if limited
+    embeds_metadata: bool = False  # the encoder writes the request's metadata
 
 
-# The one place to add an output format; only PNG carries the request's metadata.
-# 'jpeg' is produced by converting the returned image locally: the SDK rejects
-# ImageConfig.image_output_options (native JPEG output) outside Gemini
-# Enterprise Agent Platform mode, so it is unavailable with an API key
-# (verified December 2026).
+# The one place to add an output format. 'jpeg' is produced by converting the
+# returned image locally: the SDK rejects ImageConfig.image_output_options
+# (native JPEG output) outside Gemini Enterprise Agent Platform mode, so it is
+# unavailable with an API key (verified December 2026).
 _FORMATS = {
-    "png": _Format("png", _encode_png),
-    "webp": _Format("webp", _encode_webp),
-    "jpeg": _Format("jpg", _encode_jpeg),
+    "png": _Format("png", "image/png", _encode_png, embeds_metadata=True),
+    "webp": _Format("webp", "image/webp", _encode_webp, max_side=WEBP_MAX_DIMENSION),
+    "jpeg": _Format("jpg", "image/jpeg", _encode_jpeg, has_alpha=False),
 }
-OUTPUT_FORMATS = list(_FORMATS)
+OUTPUT_FORMATS = tuple(_FORMATS)
 DEFAULT_OUTPUT_FORMAT = "png"
+# What an image too large for the chosen format is saved as: it has no side limit.
+_UNLIMITED_FORMAT = "png"
 
 
-def encode_image(
-    image: Image.Image, output_format: str, metadata: Mapping[str, str]
-) -> tuple[str, bytes]:
-    """Encode image as output_format (a key of OUTPUT_FORMATS): (file extension, bytes)."""
-    chosen = _FORMATS[output_format]
-    return chosen.extension, chosen.encode(image, metadata)
+def stores_alpha(output_format: str) -> bool:
+    """Whether output_format (one of OUTPUT_FORMATS) can hold a transparent image."""
+    return _FORMATS[output_format].has_alpha
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
@@ -144,20 +149,22 @@ class OutputFiles:
 
     def _encode(self, data: bytes, mime_type: str) -> tuple[str, bytes]:
         """One returned raster image in the run's output format: (file extension, bytes)."""
-        if self._format == "jpeg" and mime_type.startswith(JPEG_MIME_TYPE):
-            # The model already returned JPEG: keep its bytes instead of re-encoding.
-            return _FORMATS["jpeg"].extension, data
+        chosen = _FORMATS[self._format]
+        if mime_type.startswith(chosen.mime_type) and not chosen.embeds_metadata:
+            # Already in the format asked for: keep the bytes instead of re-encoding.
+            return chosen.extension, data
         with Image.open(io.BytesIO(data)) as image:
-            output_format = self._format
-            if output_format == "webp" and max(image.size) > WEBP_MAX_DIMENSION:
+            if chosen.max_side is not None and max(image.size) > chosen.max_side:
                 # Never lose a generated image to an encoder limit.
                 log.warning(
-                    "%dx%d exceeds WebP's %d-pixel limit; saving as PNG instead.",
+                    "%dx%d exceeds the %d-pixel limit of %s; saving as %s instead.",
                     *image.size,
-                    WEBP_MAX_DIMENSION,
+                    chosen.max_side,
+                    self._format.upper(),
+                    _UNLIMITED_FORMAT.upper(),
                 )
-                output_format = "png"
-            return encode_image(image, output_format, self._metadata)
+                chosen = _FORMATS[_UNLIMITED_FORMAT]
+            return chosen.extension, chosen.encode(image, self._metadata)
 
     def _run(self) -> str:
         return self._timestamp if self._attempt == 1 else f"{self._timestamp}-{self._attempt}"

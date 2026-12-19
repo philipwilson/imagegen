@@ -8,6 +8,7 @@ venv/
 .venv/
 env/
 .env
+.coverage
 
 # Output images
 output/

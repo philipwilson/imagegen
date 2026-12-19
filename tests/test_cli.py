@@ -135,12 +135,13 @@ def test_missing_or_blank_prompt_is_a_usage_error(argv, capsys):
     assert "Either provide a prompt" in capsys.readouterr().err
 
 
-def test_prompt_file_that_cannot_be_read_is_a_usage_error(tmp_path, capsys):
-    not_text = tmp_path / "binary.txt"
-    not_text.write_bytes(b"\xff\xfe\x00bad")
-    for unreadable in (tmp_path / "missing.txt", tmp_path, not_text):
-        assert run(["-f", str(unreadable)]) == 2
-        assert f"Cannot read --file {unreadable}" in capsys.readouterr().err
+@pytest.mark.parametrize("name", ["missing.txt", "a_directory", "binary.txt"])
+def test_prompt_file_that_cannot_be_read_is_a_usage_error(tmp_path, capsys, name):
+    (tmp_path / "a_directory").mkdir()
+    (tmp_path / "binary.txt").write_bytes(b"\xff\xfe\x00bad")
+    unreadable = tmp_path / name
+    assert run(["-f", str(unreadable)]) == 2
+    assert f"Cannot read --file {unreadable}" in capsys.readouterr().err
 
 
 def test_empty_prompt_file_is_a_usage_error(tmp_path, capsys):
@@ -158,18 +159,19 @@ def test_exit_status_is_1_when_nothing_was_saved(generate):
     assert run(["A cat"]) == 1
 
 
-def test_invalid_option_is_reported_without_generating(generate, capsys):
-    assert run(["A cat", "--model", "flash", "--thinking", "high"]) == 1
+def test_invalid_option_is_a_usage_error_reported_without_generating(generate, capsys):
+    assert run(["A cat", "--model", "flash", "--thinking", "high"]) == 2
     assert "Error: Thinking levels are not supported" in capsys.readouterr().err
     generate.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "error", [RequestError("Image not found: x.png"), CredentialsError("No credentials found.")]
+    ("error", "status"),
+    [(RequestError("Image not found: x.png"), 2), (CredentialsError("No credentials found."), 1)],
 )
-def test_errors_before_sending_are_reported_in_one_line(generate, capsys, error):
+def test_errors_before_sending_are_reported_in_one_line(generate, capsys, error, status):
     generate.side_effect = error
-    assert run(["A cat"]) == 1
+    assert run(["A cat"]) == status
     assert capsys.readouterr().err == f"Error: {error}\n"
 
 

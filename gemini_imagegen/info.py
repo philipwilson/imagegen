@@ -6,6 +6,8 @@ from collections.abc import Sequence
 
 from PIL import Image
 
+__all__ = ["main"]
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line (sys.argv if argv is None) and return the exit status."""

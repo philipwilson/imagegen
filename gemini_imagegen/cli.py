@@ -1,7 +1,8 @@
 """Command-line interface for Gemini image generation.
 
 Exit status: 0 if at least one file was saved, 1 if the run failed or saved
-nothing, 2 for a mistake on the command line, 130 if interrupted.
+nothing, 2 for a request that could not be sent as written (a mistake on the
+command line or an unusable input file), 130 if interrupted.
 """
 
 import argparse
@@ -15,7 +16,7 @@ from dotenv import find_dotenv, load_dotenv
 
 from . import __version__
 from .core import DEFAULT_OUTPUT_DIR, generate
-from .errors import GenerationError, ImagegenError
+from .errors import GenerationError, ImagegenError, RequestError
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
@@ -23,6 +24,7 @@ from .models import (
     IMAGE_SIZES,
     MAX_INPUTS,
     MODEL_SPECS,
+    TEMPERATURE_RANGE,
     THINKING_LEVELS,
     ModelSpec,
     models_supporting,
@@ -38,6 +40,9 @@ from .request import (
     parse_custom_dimensions,
 )
 
+__all__ = ["main"]
+
+EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 
 
@@ -151,7 +156,12 @@ Examples:
     parser.add_argument(
         "--number", "-n", type=int, default=1, help="Number of images to generate. Default: 1"
     )
-    parser.add_argument("--temperature", "-t", type=float, help="Generation temperature 0.0-2.0")
+    parser.add_argument(
+        "--temperature",
+        "-t",
+        type=float,
+        help="Generation temperature, {}-{}".format(*TEMPERATURE_RANGE),
+    )
     parser.add_argument(
         "--format",
         choices=OUTPUT_FORMATS,
@@ -297,6 +307,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             for saved_file in e.saved_files:
                 print(f"  {saved_file}", file=sys.stderr)
         return 1
+    except RequestError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_USAGE
     except ImagegenError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1

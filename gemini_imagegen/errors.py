@@ -6,6 +6,8 @@ Anything else that escapes generate() is a bug and keeps its traceback.
 from collections.abc import Sequence
 from pathlib import Path
 
+__all__ = ["CredentialsError", "GenerationError", "ImagegenError", "RequestError"]
+
 
 class ImagegenError(Exception):
     """Base of every error below."""

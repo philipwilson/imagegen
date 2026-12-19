@@ -3,8 +3,9 @@
 import logging
 
 import pytest
+from google import genai
 
-from gemini_imagegen import cli, client, core
+from gemini_imagegen import cli, core
 from helpers import fake_client
 
 
@@ -14,13 +15,13 @@ def _no_real_credentials(monkeypatch):
 
     The developer's .env holds a real key, and the CLI loads it. Without this
     a test that stops raising falls through to a real, billed API call. Tests
-    that need a client take the fake_api fixture, or patch client.genai.Client.
+    that need a client take the fake_api fixture, or patch genai.Client.
     """
 
     def _blocked(*_args, **_kwargs):
         raise AssertionError("test tried to create a real genai.Client")
 
-    monkeypatch.setattr(client.genai, "Client", _blocked)
+    monkeypatch.setattr(genai, "Client", _blocked)
     monkeypatch.setattr(cli, "load_dotenv", lambda *_args, **_kwargs: False)
 
 

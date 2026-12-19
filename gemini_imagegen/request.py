@@ -8,12 +8,8 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from .models import DEFAULT_MODEL, MODEL_SPECS, TEMPERATURE_RANGE, ModelSpec
+from .output import OUTPUT_FORMATS
 
-# 'jpeg' is produced by converting the returned image locally: the SDK rejects
-# ImageConfig.image_output_options (native JPEG output) outside Gemini
-# Enterprise Agent Platform mode, so it is unavailable with an API key
-# (verified December 2026).
-OUTPUT_FORMATS = ['png', 'webp', 'jpeg']
 # Sizes accepted together with SVG output; larger sizes only upsample the preview.
 SVG_IMAGE_SIZES = ('1K', '2K')
 # Custom WIDTHxHEIGHT --image-size values (nb3 only). Google's docs describe
@@ -56,8 +52,8 @@ def input_kind(ref) -> tuple[str, str | None]:
     return 'image', None
 
 
-def _validate_mask(base_path: Path, mask_path: Path) -> None:
-    """Check the rules the API enforces for a binary mask edit."""
+def _check_mask_files(base_path: Path, mask_path: Path) -> None:
+    """Check the rules the API enforces on the two images of a binary mask edit."""
     if not mask_path.exists():
         raise ValueError(f"Mask not found: {mask_path}")
     try:
@@ -91,7 +87,12 @@ def _validate_mask(base_path: Path, mask_path: Path) -> None:
 
 @dataclass(frozen=True)
 class ImageRequest:
-    """Everything one run asks for. Build it, then call validated()."""
+    """Everything one run asks for.
+
+    Build it, then call validated() (the options, against the model's spec)
+    and check_files() (the inputs on disk). images may be given as any
+    sequence and mask as a str; both are normalised on construction.
+    """
 
     prompt: str
     model: str = DEFAULT_MODEL
@@ -107,6 +108,11 @@ class ImageRequest:
     svg: bool = False
     mask: Path | None = None
     upscale: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'images', tuple(self.images or ()))
+        if self.mask is not None:
+            object.__setattr__(self, 'mask', Path(self.mask))
 
     @property
     def spec(self) -> ModelSpec:
@@ -125,8 +131,8 @@ class ImageRequest:
         """Check every option against the model's spec; raise ValueError on the first problem.
 
         Returns the request to send: aspect_ratio defaulted to '1:1' where
-        one applies, and thinking_level lower-cased. No client is created and
-        nothing is written, so a bad request costs nothing.
+        one applies, and thinking_level lower-cased. Reads nothing from disk
+        and contacts nothing; check_files() covers the inputs themselves.
         """
         if self.model not in MODEL_SPECS:
             raise ValueError(f"Unknown model '{self.model}'. Choose from: {list(MODEL_SPECS)}")
@@ -143,11 +149,26 @@ class ImageRequest:
         _check_output_options(request)
         input_kinds = _checked_input_kinds(request)
         if request.mask is not None:
-            _check_mask(request, input_kinds)
+            _check_mask_options(request, input_kinds)
         if request.upscale:
             _check_upscale(request, input_kinds)
         _check_temperature(request)
         return request
+
+    def check_files(self) -> None:
+        """Check the inputs on disk; raise ValueError on the first problem.
+
+        Every local input must exist, and a mask must fit its base image.
+        Call on a validated request, before creating a client.
+        """
+        for ref in self.images:
+            if is_url(ref):
+                continue
+            if not Path(ref).exists():
+                noun = {'image': 'Image', 'video': 'Video', 'pdf': 'PDF'}[input_kind(ref)[0]]
+                raise ValueError(f"{noun} not found: {ref}")
+        if self.mask is not None:
+            _check_mask_files(Path(self.images[0]), self.mask)
 
 
 def _checked_custom_dimensions(request: ImageRequest) -> bool:
@@ -240,7 +261,7 @@ def _check_output_options(request: ImageRequest) -> None:
 
 
 def _checked_input_kinds(request: ImageRequest) -> list[str]:
-    """Validate the -i inputs; return each one's kind ('image' | 'video' | 'pdf')."""
+    """Validate the -i inputs by name; return each one's kind ('image' | 'video' | 'pdf')."""
     spec, label, images = request.spec, request.label, request.images
     input_kinds = [input_kind(ref)[0] for ref in images]
     if images:
@@ -250,16 +271,10 @@ def _checked_input_kinds(request: ImageRequest) -> list[str]:
             raise ValueError(f"{label} accepts at most {spec.max_reference_images} reference images")
         if 'video' in input_kinds and not spec.supports_video:
             raise ValueError(f"Video inputs are not supported by {label}")
-        for ref, kind in zip(images, input_kinds):
-            if is_url(ref):
-                continue
-            if not Path(ref).exists():
-                noun = {'image': 'Image', 'video': 'Video', 'pdf': 'PDF'}[kind]
-                raise ValueError(f"{noun} not found: {ref}")
     return input_kinds
 
 
-def _check_mask(request: ImageRequest, input_kinds: list[str]) -> None:
+def _check_mask_options(request: ImageRequest, input_kinds: list[str]) -> None:
     if not request.spec.supports_mask:
         raise ValueError(f"--mask is not supported by {request.label}")
     if request.upscale:
@@ -268,7 +283,6 @@ def _check_mask(request: ImageRequest, input_kinds: list[str]) -> None:
         raise ValueError("--mask cannot be combined with --svg")
     if not request.images or input_kinds[0] != 'image':
         raise ValueError("--mask needs a base image as the first --image/-i input")
-    _validate_mask(Path(request.images[0]), request.mask)
 
 
 def _check_upscale(request: ImageRequest, input_kinds: list[str]) -> None:

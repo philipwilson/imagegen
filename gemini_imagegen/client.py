@@ -27,12 +27,24 @@ def _transport_errors() -> tuple[type[Exception], ...]:
     return tuple(found)
 
 
+def _sdk_errors() -> tuple[type[Exception], ...]:
+    """The SDK's errors about a request or its response.
+
+    Two of them do not derive from APIError; they are looked up by name
+    because older supported SDK versions may not define them.
+    """
+    names = ('APIError', 'UnknownApiResponseError', 'ContinuationInterruptedError')
+    return tuple(
+        getattr(genai_errors, name) for name in names if hasattr(genai_errors, name)
+    )
+
+
 # What a generation run can raise for reasons outside this program: the API
 # refusing or failing a request, authentication, the network, and reading or
 # writing files (OSError also covers an undecodable image). The CLI reports
 # these as one line; anything else is a bug and keeps its traceback.
 GENERATION_ERRORS: tuple[type[Exception], ...] = (
-    genai_errors.APIError,
+    *_sdk_errors(),
     google.auth.exceptions.GoogleAuthError,
     OSError,
     *_transport_errors(),

@@ -200,6 +200,18 @@ def test_cli_reports_expected_failures_in_one_line(monkeypatch, capsys, error, t
     assert text in err
 
 
+def test_cli_lists_files_saved_before_a_failure(monkeypatch, tmp_path, capsys):
+    saved = [tmp_path / "gemini_1.png", tmp_path / "gemini_2.png"]
+    error = cli.GenerationInterrupted(saved, RuntimeError("503 overloaded"))
+    with patch.object(cli, "generate_image", side_effect=error):
+        code = _run_cli(monkeypatch, ["A cat", "-n", "3"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "Error generating image: 503 overloaded" in err
+    assert "2 file(s) were saved before the failure" in err
+    assert str(saved[0]) in err and str(saved[1]) in err
+
+
 def test_cli_lets_unexpected_errors_propagate(monkeypatch):
     monkeypatch.setattr("sys.argv", ["gemini-imagegen", "A cat"])
     with (

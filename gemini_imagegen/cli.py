@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import __version__
 from .client import GENERATION_ERRORS
-from .core import generate_image
+from .core import GenerationInterrupted, generate_image
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
@@ -16,11 +16,11 @@ from .models import (
     THINKING_LEVELS,
     models_supporting,
 )
+from .output import OUTPUT_FORMATS
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
     CUSTOM_DIMENSION_PATTERN,
-    OUTPUT_FORMATS,
     SVG_IMAGE_SIZES,
     UPSCALE_IMAGE_SIZES,
 )
@@ -44,7 +44,7 @@ def _image_size(value: str) -> str:
     )
 
 
-def main():
+def _build_parser() -> argparse.ArgumentParser:
     model_choices = list(MODEL_SPECS)
     parser = argparse.ArgumentParser(
         description='Generate images using Gemini (Nano Banana) image models',
@@ -210,10 +210,11 @@ Examples:
             f"Supported by: {', '.join(models_supporting(lambda s: s.supports_upscale))}"
         )
     )
+    return parser
 
-    args = parser.parse_args()
 
-    # Determine the prompt source
+def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
+    """The prompt from the command line or --file; exits with a message if neither fits."""
     if args.upscale:
         if args.file or args.prompt is not None:
             parser.error("--upscale takes no prompt")
@@ -232,6 +233,13 @@ Examples:
         prompt = args.prompt
     else:
         parser.error("Either provide a prompt or use --file/-f to read from a file")
+    return prompt
+
+
+def main():
+    parser = _build_parser()
+    args = parser.parse_args()
+    prompt = _resolve_prompt(parser, args)
 
     try:
         saved_files = generate_image(
@@ -260,6 +268,15 @@ Examples:
 
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except GenerationInterrupted as e:
+        print(f"Error generating image: {e}", file=sys.stderr)
+        print(
+            f"The run stopped early; {len(e.saved_files)} file(s) were saved before the failure:",
+            file=sys.stderr,
+        )
+        for saved_file in e.saved_files:
+            print(f"  {saved_file}", file=sys.stderr)
         sys.exit(1)
     except GENERATION_ERRORS as e:
         print(f"Error generating image: {e}", file=sys.stderr)

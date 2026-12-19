@@ -1,9 +1,8 @@
 """Image generation with Gemini image models (generate_content).
 
-generate_image() is the entry point. The work is split across:
-models.py (the MODEL_SPECS table), request.py (ImageRequest and its
-validation), client.py (authentication) and output.py (saving results).
-The names those modules define are re-exported here for existing callers.
+generate_image() is the entry point. The rest lives in models.py (the
+MODEL_SPECS table), request.py (ImageRequest and its validation), client.py
+(authentication) and output.py (saving results).
 """
 
 import sys
@@ -16,53 +15,25 @@ from google import genai
 from google.genai import types
 from PIL import Image
 
-from .client import create_client as _create_client
-from .models import (
-    ASPECT_RATIOS,
-    DEFAULT_MODEL,
-    EXTREME_ASPECT_RATIOS,
-    GEMINI3_ASPECT_RATIOS,
-    GEMINI_ASPECT_RATIOS,
-    IMAGE_SIZES,
-    MAX_REFERENCE_IMAGES,
-    MODEL_SPECS,
-    MODELS,
-    TEMPERATURE_RANGE,
-    THINKING_LEVELS,
-    ModelSpec,
-    models_supporting,
-)
-from .output import (
-    JPEG_MIME_TYPE,
-    JPEG_QUALITY,
-    OUTPUT_EXTENSIONS,
-    SVG_MIME_TYPE,
-    WEBP_MAX_DIMENSION,
-    save_response_parts,
-)
-from .request import (
-    CUSTOM_DIMENSION_MAX,
-    CUSTOM_DIMENSION_MIN,
-    CUSTOM_DIMENSION_PATTERN,
-    OUTPUT_FORMATS,
-    PDF_MIME_TYPE,
-    SVG_IMAGE_SIZES,
-    UPSCALE_IMAGE_SIZES,
-    YOUTUBE_URL_PATTERN,
-    ImageRequest,
-    input_kind,
-    is_url,
-)
+from .client import GENERATION_ERRORS, create_client
+from .models import DEFAULT_MODEL
+from .output import save_response_parts
+from .request import ImageRequest, input_kind, is_url
 
-__all__ = [
-    'ASPECT_RATIOS', 'CUSTOM_DIMENSION_MAX', 'CUSTOM_DIMENSION_MIN', 'CUSTOM_DIMENSION_PATTERN',
-    'DEFAULT_MODEL', 'EXTREME_ASPECT_RATIOS', 'GEMINI3_ASPECT_RATIOS', 'GEMINI_ASPECT_RATIOS',
-    'IMAGE_SIZES', 'JPEG_MIME_TYPE', 'JPEG_QUALITY', 'MAX_REFERENCE_IMAGES', 'MODELS',
-    'MODEL_SPECS', 'OUTPUT_EXTENSIONS', 'OUTPUT_FORMATS', 'PDF_MIME_TYPE', 'SVG_IMAGE_SIZES',
-    'SVG_MIME_TYPE', 'TEMPERATURE_RANGE', 'THINKING_LEVELS', 'UPSCALE_IMAGE_SIZES',
-    'WEBP_MAX_DIMENSION', 'YOUTUBE_URL_PATTERN', 'ImageRequest', 'ModelSpec', 'generate_image',
-    'models_supporting',
-]
+__all__ = ['GenerationInterrupted', 'generate_image']
+
+
+class GenerationInterrupted(Exception):
+    """A run failed after some of its images were already saved.
+
+    saved_files lists what is on disk; __cause__ is the error that stopped
+    the run. A run that fails before saving anything raises that error as is.
+    """
+
+    def __init__(self, saved_files: list[Path], cause: BaseException):
+        super().__init__(str(cause))
+        self.saved_files = saved_files
+
 
 # The Gemini Developer API (API key) only accepts ImageConfig.background,
 # ImageConfig.task and Part.image_metadata (mask editing) on this API version;
@@ -135,12 +106,17 @@ def generate_image(
 
     Returns:
         List of paths to saved images (with svg, the .svg files and their previews)
+
+    Raises:
+        ValueError: an option is invalid for the model; nothing was sent.
+        GenerationInterrupted: the run failed after saving some images; its
+            saved_files lists them and __cause__ is the failure.
     """
     request = ImageRequest(
         prompt=prompt,
         model=model,
         aspect_ratio=aspect_ratio,
-        images=tuple(images or ()),
+        images=images,
         number=number,
         temperature=temperature,
         output_format=output_format,
@@ -149,11 +125,12 @@ def generate_image(
         google_search=google_search,
         transparent=transparent,
         svg=svg,
-        mask=Path(mask) if mask is not None else None,
+        mask=mask,
         upscale=upscale,
     ).validated()
+    request.check_files()
 
-    client = _create_client()
+    client = create_client()
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -295,18 +272,23 @@ def _generate_gemini(
             print(f"  Inputs: {len(request.images)}")
         contents = _build_contents(request, stack)
 
-        for i in range(request.number):
-            if request.number > 1:
-                print(f"\n  Generating image {i + 1}/{request.number}...")
+        try:
+            for i in range(request.number):
+                if request.number > 1:
+                    print(f"\n  Generating image {i + 1}/{request.number}...")
 
-            response = client.models.generate_content(
-                model=request.model_id,
-                contents=contents,
-                config=gen_config,
-            )
-            saved, image_count = save_response_parts(
-                response.parts, request, output_path, timestamp, image_count
-            )
-            saved_files.extend(saved)
+                response = client.models.generate_content(
+                    model=request.model_id,
+                    contents=contents,
+                    config=gen_config,
+                )
+                image_count = save_response_parts(
+                    response.parts, request, output_path, timestamp, image_count, saved_files
+                )
+        except GENERATION_ERRORS as e:
+            # Keep what was already saved reachable by the caller.
+            if not saved_files:
+                raise
+            raise GenerationInterrupted(saved_files, e) from e
 
     return saved_files

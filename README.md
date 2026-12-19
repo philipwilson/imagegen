@@ -222,6 +222,13 @@ saved_files = generate_image(
 saved_files = generate_image(prompt="A die-cut sticker of a red apple", transparent=True)
 saved_files = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # [.svg, preview]
 
+# If a run fails after saving some images, the paths are on the exception
+from gemini_imagegen import GenerationInterrupted
+try:
+    saved_files = generate_image(prompt="A whimsical teapot", number=4)
+except GenerationInterrupted as e:
+    saved_files = e.saved_files   # e.__cause__ is the error that stopped the run
+
 # Masked edit, upscale, and video/PDF inputs
 saved_files = generate_image(prompt="Add a hot air balloon", images=["photo.jpg"], mask="sky.png")
 saved_files = generate_image(prompt="", images=["photo.jpg"], upscale=True, image_size="4K")

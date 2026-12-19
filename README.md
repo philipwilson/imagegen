@@ -1,6 +1,6 @@
-# Gemini Image Generation CLI
+# gemini-imagegen
 
-Generate images using Google's Gemini (Nano Banana) image models.
+Generate images using Google's Gemini (Nano Banana) image models, from the command line or from Python.
 
 ## Installation
 
@@ -140,8 +140,8 @@ recommends Nano Banana 2.1 as the replacement.
 |--------|-------|-------------|
 | `--model` | `-m` | Model to use (see above) |
 | `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model). Default `1:1`. Cannot be combined with a custom `WIDTHxHEIGHT` `--image-size` |
-| `--file` | `-f` | Read prompt from a file |
-| `--image` | `-i` | Input(s), up to 14: reference images for editing, PDF files, and video files or YouTube URLs (see Inputs below) |
+| `--file` | `-f` | Read the prompt from a UTF-8 text file |
+| `--input` | `-i` | Input(s), up to 14, one per `-i`: reference images for editing, PDF files, and video files or YouTube URLs (see Inputs below). `--image` is an older name for the same option |
 | `--number` | `-n` | Number of images to generate |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
 | `--format` | | Output format (`png`, `webp` or `jpeg`, saved as `.jpg`). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files carry prompt metadata |
@@ -150,9 +150,11 @@ recommends Nano Banana 2.1 as the replacement.
 | `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
 | `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `nb3`, `pro`, `flash2`). |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
-| `--mask` | | Binary PNG mask for the first `--image`: only its white area is edited (`nb3` only). See Inputs below. |
-| `--upscale` | | Enlarge the `--image` input(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
+| `--mask` | | Binary PNG mask for the first `--input`: only its white area is edited (`nb3` only). See Inputs below. |
+| `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
 | `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Sizes `1K`/`2K` only; cannot be combined with `--search`. |
+
+The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing, 2 for a mistake on the command line and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
 
 ### Aspect ratios
 
@@ -161,7 +163,7 @@ recommends Nano Banana 2.1 as the replacement.
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
-Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, reference images, video inputs, mask editing, upscaling, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/models.py`. Adding a model is a single new entry there.
+Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking levels, Google Search grounding, inputs, video inputs, mask editing, upscaling, temperature) are defined in one place, the `MODEL_SPECS` table in `gemini_imagegen/models.py`. Adding a model is a single new entry there.
 
 ### Inputs
 
@@ -169,6 +171,7 @@ Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking 
 
 - **Video** (`flash2`, `flash-lite`, `nb21`, `nb3`): a local video file or a YouTube URL. Other URLs are not fetched. `flash-lite` has a 65,536-token input limit: a 3-second clip works, a several-minute video does not.
 - **PDF** (all models): a local `.pdf` file.
+- An input is classified by its file name. A name that says it is something else (`notes.txt`, `song.mp3`) is rejected; a name that says nothing is tried as an image.
 - Local videos and PDFs are sent inline in the request, so large files make for slow uploads.
 
 **Masked editing** (`--mask`, `nb3` only) restricts an edit to part of an image. The first `-i` is the base image; the mask is a PNG with exactly the same pixel dimensions, white where the model may paint and black where the image must stay as it is. Pixels along the mask boundary can still shift slightly for blending. Further `-i` images act as ordinary references. The output keeps the base image's shape unless you pass `--aspect`. The base image must be opaque, and `--mask` cannot be combined with `--svg`; it does work with `--transparent`.
@@ -194,22 +197,34 @@ only when the viewer can load it. PNG metadata cannot be embedded in an
 
 ## PNG Metadata
 
-Generated PNG files include metadata with the prompt, model, aspect ratio (omitted for custom `WIDTHxHEIGHT` sizes), and (when set) temperature, image size, thinking level, and Google Search grounding used. WebP and JPEG files carry no metadata. View with:
+Generated PNG files record the options that produced them, as text entries. WebP and JPEG files carry no metadata.
+
+| Key | Present |
+|-----|---------|
+| `prompt` | always, except for an upscale |
+| `model` | always (the model ID) |
+| `aspect_ratio` | unless the size was a custom `WIDTHxHEIGHT`, or a mask edit or upscale kept the input's shape |
+| `temperature`, `image_size`, `thinking_level` | when set |
+| `google_search`, `upscale`, `mask_edit`, `svg_preview` | `true` when used |
+| `background` | `transparent` with `--transparent` |
+
+View them with:
 
 ```bash
-gemini-imageinfo output/gemini_20231130_123456_1.png
+gemini-imageinfo output/gemini_20261219_123456_1.png
 ```
 
 Or via Python:
 ```python
 from PIL import Image
-img = Image.open("output/gemini_20231130_123456_1.png")
+
+img = Image.open("output/gemini_20261219_123456_1.png")
 print(img.info)  # {'prompt': '...', 'model': '...', ...}
 ```
 
 ## Python API
 
-`generate_image(prompt, output_dir="output", **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one. An invalid option raises `ValueError` before anything is sent.
+`generate_image(prompt, *, output_dir="output", **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one.
 
 ```python
 from gemini_imagegen import generate_image
@@ -226,26 +241,21 @@ saved_files = generate_image(
 saved_files = generate_image(prompt="A die-cut sticker of a red apple", transparent=True)
 saved_files = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # [.svg, preview]
 
-# If a run fails after saving some images, the paths are on the exception
-from gemini_imagegen import GenerationInterrupted
-try:
-    saved_files = generate_image(prompt="A whimsical teapot", number=4)
-except GenerationInterrupted as e:
-    saved_files = e.saved_files   # e.__cause__ is the error that stopped the run
-
 # Build the request yourself to check options without generating, or to reuse one
 from gemini_imagegen import ImageRequest, generate
+
 request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio="16:9")
 saved_files = generate(request, "output")
 
 # Progress and warnings go to the "gemini_imagegen" logger; nothing is printed
 import logging
+
 logging.basicConfig(level=logging.INFO)
 
 # Masked edit, upscale, and video/PDF inputs
-saved_files = generate_image(prompt="Add a hot air balloon", images=["photo.jpg"], mask="sky.png")
-saved_files = generate_image(prompt="", images=["photo.jpg"], upscale=True, image_size="4K")
-saved_files = generate_image(prompt="Poster summarising this video", images=["talk.mp4"])
+saved_files = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
+saved_files = generate_image(prompt="", inputs=["photo.jpg"], upscale=True, image_size="4K")
+saved_files = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
 
 # JPEG output, and exact pixel dimensions (nb3; leave aspect_ratio unset)
 saved_files = generate_image(prompt="A lighthouse at dusk", output_format="jpeg")
@@ -261,3 +271,31 @@ saved_files = generate_image(
     google_search=True,
 )
 ```
+
+### Errors
+
+Everything the package raises on purpose derives from `ImagegenError`:
+
+| Error | Meaning |
+|-------|---------|
+| `RequestError` | An option or an input file cannot be used. Also a `ValueError`. Nothing was sent |
+| `CredentialsError` | No usable credentials were found. Nothing was sent |
+| `GenerationError` | The run failed: the API refused or failed a request, the network failed, or a file could not be written. `saved_files` lists any images saved before the failure and `__cause__` is the underlying error |
+
+```python
+from gemini_imagegen import GenerationError, generate_image
+
+try:
+    saved_files = generate_image(prompt="A whimsical teapot", number=4)
+except GenerationError as e:
+    saved_files = e.saved_files
+```
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest && ruff check . && ruff format --check . && mypy
+```
+
+The tests never contact the API.

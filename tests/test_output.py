@@ -1,11 +1,24 @@
-"""Saving: every output format has an extension and an encoder."""
+"""OutputFiles: which parts of a response are saved, in what format, under what names."""
 
 import io
+from datetime import datetime
+from unittest.mock import Mock
 
 import pytest
+from google.genai import types
 from PIL import Image
 
 from gemini_imagegen import output
+from gemini_imagegen.output import OutputFiles
+from helpers import blob_part, image_part, jpeg_part, numbered, png_bytes, svg_part
+
+
+@pytest.fixture
+def stopped_clock(monkeypatch):
+    """Every run starts at the same second: 2026-12-19 21:35:50."""
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 12, 19, 21, 35, 50)
+    monkeypatch.setattr(output, "datetime", clock)
 
 
 @pytest.mark.parametrize("output_format", output.OUTPUT_FORMATS)
@@ -18,8 +31,166 @@ def test_every_format_encodes_a_readable_image(output_format):
         assert img.format.lower() == output_format
 
 
-def test_only_png_carries_the_metadata():
-    image = Image.new("RGB", (4, 4), "red")
-    _, data = output.encode_image(image, "png", {"prompt": "a cat"})
-    with Image.open(io.BytesIO(data)) as img:
+def test_default_format_is_a_known_format():
+    assert output.DEFAULT_OUTPUT_FORMAT in output.OUTPUT_FORMATS
+
+
+def test_png_carries_the_metadata(tmp_path):
+    files = OutputFiles(tmp_path, "png", {"prompt": "a cat", "model": "m"})
+    files.save_parts([image_part()])
+    with Image.open(files.saved[0]) as img:
         assert img.info["prompt"] == "a cat"
+        assert img.info["model"] == "m"
+
+
+def test_files_are_numbered_across_responses(tmp_path):
+    files = OutputFiles(tmp_path, "png", {})
+    files.save_parts([image_part("red"), image_part("blue")])
+    files.save_parts([image_part("green")])
+    assert numbered(files.saved) == ["1.png", "2.png", "3.png"]
+    assert all(path.parent == tmp_path for path in files.saved)
+
+
+def test_a_response_without_parts_saves_nothing(tmp_path):
+    files = OutputFiles(tmp_path, "png", {})
+    files.save_parts(None)
+    assert files.saved == []
+
+
+def test_webp_output(tmp_path):
+    files = OutputFiles(tmp_path, "webp", {})
+    files.save_parts([image_part()])
+    assert numbered(files.saved) == ["1.webp"]
+    with Image.open(files.saved[0]) as img:
+        assert img.format == "WEBP"
+
+
+def test_webp_falls_back_to_png_when_the_image_exceeds_webps_limit(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "webp", {"model": "m"})
+    files.save_parts([blob_part(png_bytes(size=(output.WEBP_MAX_DIMENSION + 1, 2)))])
+    assert numbered(files.saved) == ["1.png"]
+    with Image.open(files.saved[0]) as img:
+        assert img.format == "PNG"
+        assert img.info["model"] == "m"
+    assert "saving as PNG instead" in caplog.text
+
+
+def test_jpeg_converts_an_image_with_alpha(tmp_path):
+    files = OutputFiles(tmp_path, "jpeg", {})
+    files.save_parts([blob_part(png_bytes((255, 0, 0, 255), mode="RGBA"))])
+    assert numbered(files.saved) == ["1.jpg"]
+    with Image.open(files.saved[0]) as img:
+        assert img.format == "JPEG"
+        assert img.mode == "RGB"
+
+
+def test_jpeg_bytes_from_the_model_are_written_unchanged(tmp_path):
+    part = jpeg_part()
+    files = OutputFiles(tmp_path, "jpeg", {})
+    files.save_parts([part])
+    assert files.saved[0].read_bytes() == part.inline_data.data
+
+
+def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "png", {"svg_preview": "true"}, svg=True)
+    # Real responses lead with signature-only parts that carry neither text nor data.
+    files.save_parts([types.Part(), svg_part(), image_part()])
+    files.save_parts([svg_part(), image_part()])
+    assert numbered(files.saved) == ["1.svg", "1.png", "2.svg", "2.png"]
+    assert files.saved[0].read_bytes().startswith(b"<?xml")
+    with Image.open(files.saved[1]) as img:
+        assert img.info["svg_preview"] == "true"
+    assert caplog.text.count("(SVG preview)") == 2
+
+
+@pytest.mark.parametrize("preview", [jpeg_part, image_part])
+def test_svg_preview_takes_the_output_format(tmp_path, preview):
+    files = OutputFiles(tmp_path, "jpeg", {}, svg=True)
+    files.save_parts([svg_part(), preview()])
+    assert numbered(files.saved) == ["1.svg", "1.jpg"]
+
+
+def test_svg_run_warns_when_only_a_raster_comes_back(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "png", {}, svg=True)
+    files.save_parts([image_part()])
+    assert numbered(files.saved) == ["1.png"]
+    assert "returned no SVG" in caplog.text
+
+
+def test_unreadable_part_is_skipped_with_a_warning(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "png", {})
+    files.save_parts([image_part("red"), blob_part(b"RIFFxxxx", "audio/wav"), image_part("blue")])
+    assert numbered(files.saved) == ["1.png", "2.png"]
+    assert "Skipped a returned part of type 'audio/wav'" in caplog.text
+
+
+def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "png", {}, svg=True)
+    files.save_parts([svg_part(), blob_part(b"junk")])
+    files.save_parts([svg_part(), image_part()])
+    assert numbered(files.saved) == ["1.svg", "2.svg", "2.png"]
+    assert "not a readable image" in caplog.text
+
+
+def test_thoughts_are_skipped_and_text_is_logged(tmp_path, caplog):
+    thought_image = blob_part(png_bytes("yellow"))
+    thought_image.thought = True
+    files = OutputFiles(tmp_path, "png", {})
+    files.save_parts(
+        [
+            types.Part(thought=True, text="planning layout..."),
+            thought_image,
+            types.Part(text="Here is your square."),
+            types.Part(text=""),
+            image_part("blue"),
+        ]
+    )
+    assert numbered(files.saved) == ["1.png"]
+    assert "planning layout" not in caplog.text
+    assert caplog.text.count("Model response:") == 1
+    assert "Model response: Here is your square." in caplog.text
+
+
+@pytest.mark.usefixtures("stopped_clock")
+def test_runs_started_in_the_same_second_do_not_overwrite_each_other(tmp_path):
+    first = OutputFiles(tmp_path, "png", {})
+    first.save_parts([image_part("red")])
+    second = OutputFiles(tmp_path, "png", {})
+    second.save_parts([image_part("blue")])
+    assert [p.name for p in first.saved] == ["gemini_20261219_213550_1.png"]
+    assert [p.name for p in second.saved] == ["gemini_20261219_213550-2_1.png"]
+    with Image.open(first.saved[0]) as img:
+        assert img.getpixel((0, 0)) == (255, 0, 0)
+
+
+@pytest.mark.usefixtures("stopped_clock")
+def test_a_run_keeps_one_name_for_all_its_files(tmp_path):
+    # The second run's .svg would not collide with the first run's .png, but
+    # its preview would: the pair must not be split across two names.
+    first = OutputFiles(tmp_path, "png", {})
+    second = OutputFiles(tmp_path, "png", {}, svg=True)
+    first.save_parts([image_part()])
+    second.save_parts([svg_part(), image_part()])
+    first.save_parts([image_part()])
+    assert [p.name for p in first.saved] == [
+        "gemini_20261219_213550_1.png",
+        "gemini_20261219_213550_2.png",
+    ]
+    assert [p.name for p in second.saved] == [
+        "gemini_20261219_213550-2_1.svg",
+        "gemini_20261219_213550-2_1.png",
+    ]
+
+
+@pytest.mark.usefixtures("stopped_clock")
+def test_a_file_that_appears_under_the_runs_name_is_not_overwritten(tmp_path):
+    files = OutputFiles(tmp_path, "png", {})
+    files.save_parts([image_part()])
+    intruder = tmp_path / "gemini_20261219_213550_2.png"
+    intruder.write_bytes(b"someone else's")
+    files.save_parts([image_part()])
+    assert intruder.read_bytes() == b"someone else's"
+    assert [p.name for p in files.saved] == [
+        "gemini_20261219_213550_1.png",
+        "gemini_20261219_213550-2_2.png",
+    ]

@@ -4,7 +4,8 @@ import logging
 
 import pytest
 
-from gemini_imagegen import cli, client
+from gemini_imagegen import cli, client, core
+from helpers import fake_client
 
 
 @pytest.fixture(autouse=True)
@@ -13,8 +14,7 @@ def _no_real_credentials(monkeypatch):
 
     The developer's .env holds a real key, and the CLI loads it. Without this
     a test that stops raising falls through to a real, billed API call. Tests
-    that need a client patch core.create_client (see helpers.fake_client) or
-    client.genai.Client.
+    that need a client take the fake_api fixture, or patch client.genai.Client.
     """
 
     def _blocked(*_args, **_kwargs):
@@ -28,3 +28,19 @@ def _no_real_credentials(monkeypatch):
 def _capture_progress(caplog):
     """Let caplog see the library's progress messages, which are logged at INFO."""
     caplog.set_level(logging.INFO, logger="gemini_imagegen")
+
+
+@pytest.fixture
+def fake_api(monkeypatch):
+    """Install a fake client for generate() to use; returns the installer.
+
+    fake_api(responses, vertexai=...) takes what helpers.fake_client takes and
+    returns the list that records each generate_content call's arguments.
+    """
+
+    def install(responses=None, vertexai=False):
+        fake, calls = fake_client(responses, vertexai)
+        monkeypatch.setattr(core, "create_client", lambda: fake)
+        return calls
+
+    return install

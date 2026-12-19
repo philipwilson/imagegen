@@ -33,6 +33,19 @@ def jpeg_part():
     return blob_part(buf.getvalue(), "image/jpeg")
 
 
+def response(*parts):
+    """A generate_content response holding parts; with none given, one whose parts are None."""
+    if not parts:
+        return types.GenerateContentResponse()
+    content = types.Content(parts=list(parts))
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=content)])
+
+
+def numbered(paths):
+    """The file names without the run's prefix: gemini_<date>_<time>_1.png -> 1.png."""
+    return [path.name.split("_", 3)[3] for path in paths]
+
+
 def fake_client(responses=None, vertexai=False):
     """Build a fake genai client recording generate_content calls.
 
@@ -49,7 +62,7 @@ def fake_client(responses=None, vertexai=False):
             if isinstance(result, Exception):
                 raise result
             return result
-        return SimpleNamespace(parts=[image_part()])
+        return response(image_part())
 
     client = SimpleNamespace(
         vertexai=vertexai, models=SimpleNamespace(generate_content=generate_content)

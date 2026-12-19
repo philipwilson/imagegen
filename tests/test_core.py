@@ -1,15 +1,16 @@
 """generate_image() end to end against a fake client: requests built, responses saved, failures."""
 
-import io
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from google.genai import errors, types
-from helpers import fake_client, image_part, jpeg_part, mask_files, png_bytes, svg_part
+from helpers import blob_part, fake_client, image_part, jpeg_part, mask_files, png_bytes, svg_part
 from PIL import Image
 
 from gemini_imagegen import core, models, output
+from gemini_imagegen.request import ImageRequest
 
 
 def test_nb3_accepts_8k_panorama_with_thinking_and_search(tmp_path):
@@ -42,13 +43,8 @@ def test_missing_reference_image_rejected_before_client_creation(tmp_path):
 
 
 def test_transparent_sets_background_and_v1alpha_for_api_key_client(tmp_path):
-    buf = io.BytesIO()
-    Image.new("RGBA", (4, 4), (255, 0, 0, 0)).save(buf, format="PNG")
-    part = SimpleNamespace(
-        text=None, inline_data=SimpleNamespace(data=buf.getvalue(), mime_type="image/png")
-    )
+    part = blob_part(png_bytes((255, 0, 0, 0), mode="RGBA"))
     client, calls = fake_client([SimpleNamespace(parts=[part])])
-    client.vertexai = False
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
             "a sticker", model="nb3", transparent=True, output_dir=str(tmp_path)
@@ -64,8 +60,7 @@ def test_transparent_sets_background_and_v1alpha_for_api_key_client(tmp_path):
 
 
 def test_new_image_fields_keep_default_api_version_on_vertex(tmp_path):
-    client, calls = fake_client()
-    client.vertexai = True
+    client, calls = fake_client(vertexai=True)
     with patch.object(core, "create_client", return_value=client):
         core.generate_image("a sticker", model="nb3", transparent=True, output_dir=str(tmp_path))
     assert calls[0]["config"].http_options is None
@@ -73,7 +68,6 @@ def test_new_image_fields_keep_default_api_version_on_vertex(tmp_path):
 
 def test_plain_generation_does_not_change_api_version(tmp_path):
     client, calls = fake_client()
-    client.vertexai = False
     with patch.object(core, "create_client", return_value=client):
         core.generate_image("a cat", model="nb3", output_dir=str(tmp_path))
     config = calls[0]["config"]
@@ -84,7 +78,7 @@ def test_plain_generation_does_not_change_api_version(tmp_path):
 
 def test_svg_saves_svg_and_preview_sharing_a_number(tmp_path):
     # Real responses lead with signature-only parts that carry neither text nor data.
-    empty = SimpleNamespace(text=None, inline_data=None)
+    empty = types.Part()
     responses = [
         SimpleNamespace(parts=[empty, svg_part(), image_part()]),
         SimpleNamespace(parts=[svg_part(), image_part()]),
@@ -102,20 +96,16 @@ def test_svg_saves_svg_and_preview_sharing_a_number(tmp_path):
         assert img.info["svg_preview"] == "true"
 
 
-def test_svg_warns_when_model_returns_only_a_raster(tmp_path, capsys):
+def test_svg_warns_when_model_returns_only_a_raster(tmp_path, caplog):
     client, _ = fake_client([SimpleNamespace(parts=[image_part()])])
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image("a logo", model="nb3", svg=True, output_dir=str(tmp_path))
     assert [p.suffix for p in saved] == [".png"]
-    assert "returned no SVG" in capsys.readouterr().err
+    assert "returned no SVG" in caplog.text
 
 
 def test_jpeg_converts_non_jpeg_image(tmp_path):
-    buf = io.BytesIO()
-    Image.new("RGBA", (4, 4), (255, 0, 0, 255)).save(buf, format="PNG")
-    part = SimpleNamespace(
-        text=None, inline_data=SimpleNamespace(data=buf.getvalue(), mime_type="image/png")
-    )
+    part = blob_part(png_bytes((255, 0, 0, 255), mode="RGBA"))
     client, _ = fake_client([SimpleNamespace(parts=[part])])
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image("a cat", output_format="jpeg", output_dir=str(tmp_path))
@@ -135,7 +125,7 @@ def test_jpeg_bytes_from_model_are_written_unchanged(tmp_path):
 
 
 @pytest.mark.parametrize("preview", [jpeg_part, image_part])
-def test_svg_with_jpeg_format_keeps_preview_numbering(tmp_path, capsys, preview):
+def test_svg_with_jpeg_format_keeps_preview_numbering(tmp_path, caplog, preview):
     responses = [
         SimpleNamespace(parts=[svg_part(), preview()]),
         SimpleNamespace(parts=[svg_part(), preview()]),
@@ -148,7 +138,7 @@ def test_svg_with_jpeg_format_keeps_preview_numbering(tmp_path, capsys, preview)
         )
     names = [p.name.split("_", 3)[3] for p in saved]
     assert names == ["1.svg", "1.jpg", "2.svg", "2.jpg"]
-    assert capsys.readouterr().out.count("(SVG preview)") == 2
+    assert caplog.text.count("(SVG preview)") == 2
 
 
 def test_custom_dimensions_leave_aspect_ratio_unset(tmp_path):
@@ -187,7 +177,6 @@ def test_mask_edit_labels_base_and_mask_parts(tmp_path):
     extra = tmp_path / "extra.png"
     Image.new("RGB", (4, 4), "green").save(extra)
     client, calls = fake_client()
-    client.vertexai = False
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
             "add a balloon", model="nb3", images=[base, extra], mask=mask,
@@ -264,7 +253,6 @@ def test_upscale_sends_images_without_prompt_or_aspect(tmp_path):
         refs.append(tmp_path / name)
         Image.new("RGB", (4, 4), "green").save(refs[-1])
     client, calls = fake_client([SimpleNamespace(parts=[image_part("red"), image_part("blue")])])
-    client.vertexai = False
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
             "", model="nb3", images=refs, upscale=True, image_size="4K",
@@ -377,23 +365,19 @@ def test_write_failure_mid_response_keeps_earlier_files(tmp_path):
     assert [p.name.split("_", 3)[3] for p in exc.value.saved_files] == ["1.png"]
 
 
-def test_unreadable_part_is_skipped_with_warning(tmp_path, capsys):
-    unreadable = SimpleNamespace(
-        text=None, inline_data=SimpleNamespace(data=b"RIFFxxxx", mime_type="audio/wav")
-    )
+def test_unreadable_part_is_skipped_with_warning(tmp_path, caplog):
+    unreadable = blob_part(b"RIFFxxxx", "audio/wav")
     client, _ = fake_client(
         [SimpleNamespace(parts=[image_part("red"), unreadable, image_part("blue")])]
     )
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image("two squares", output_dir=str(tmp_path))
     assert [p.name.split("_", 3)[3] for p in saved] == ["1.png", "2.png"]
-    assert "skipped a returned part of type 'audio/wav'" in capsys.readouterr().err
+    assert "Skipped a returned part of type 'audio/wav'" in caplog.text
 
 
-def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, capsys):
-    unreadable = SimpleNamespace(
-        text=None, inline_data=SimpleNamespace(data=b"junk", mime_type="image/png")
-    )
+def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
+    unreadable = blob_part(b"junk")
     responses = [
         SimpleNamespace(parts=[svg_part(), unreadable]),
         SimpleNamespace(parts=[svg_part(), image_part()]),
@@ -404,17 +388,17 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, capsys):
             "a logo", model="nb3", svg=True, number=2, output_dir=str(tmp_path)
         )
     assert [p.name.split("_", 3)[3] for p in saved] == ["1.svg", "2.svg", "2.png"]
-    assert "not a readable image" in capsys.readouterr().err
+    assert "not a readable image" in caplog.text
 
 
-def test_none_response_parts_handled_gracefully(tmp_path, capsys):
+def test_none_response_parts_handled_gracefully(tmp_path, caplog):
     client, _ = fake_client(responses=[SimpleNamespace(parts=None)])
 
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image("blocked prompt", output_dir=str(tmp_path))
 
     assert saved == []
-    assert "No images were generated" in capsys.readouterr().out
+    assert "No images were generated" in caplog.text
 
 
 def test_png_metadata_includes_all_fields(tmp_path):
@@ -467,14 +451,10 @@ def test_thinking_level_emits_no_sdk_warning(tmp_path, recwarn, level):
     assert calls[0]["config"].thinking_config.thinking_level.value == level.upper()
 
 
-def test_thought_parts_are_skipped(tmp_path, capsys):
-    thought_text = SimpleNamespace(thought=True, text="planning layout...", inline_data=None)
-    thought_image = SimpleNamespace(
-        thought=True,
-        text=None,
-        inline_data=SimpleNamespace(data=png_bytes("yellow"), mime_type="image/png"),
-        as_image=lambda: SimpleNamespace(image_bytes=png_bytes("yellow")),
-    )
+def test_thought_parts_are_skipped(tmp_path, caplog):
+    thought_text = types.Part(thought=True, text="planning layout...")
+    thought_image = blob_part(png_bytes("yellow"))
+    thought_image.thought = True
     final_image = image_part("blue")
     client, _ = fake_client(
         responses=[SimpleNamespace(parts=[thought_text, thought_image, final_image])]
@@ -484,7 +464,7 @@ def test_thought_parts_are_skipped(tmp_path, capsys):
         saved = core.generate_image("a blue square", output_dir=str(tmp_path))
 
     assert len(saved) == 1
-    assert "planning layout" not in capsys.readouterr().out
+    assert "planning layout" not in caplog.text
 
 
 def test_webp_output_format(tmp_path):
@@ -503,15 +483,8 @@ def test_webp_output_format(tmp_path):
         assert img.format == "WEBP"
 
 
-def test_webp_falls_back_to_png_when_image_exceeds_webp_limit(tmp_path, capsys):
-    buf = io.BytesIO()
-    Image.new("RGB", (output.WEBP_MAX_DIMENSION + 1, 2), "red").save(buf, format="PNG")
-    data = buf.getvalue()
-    part = SimpleNamespace(
-        text=None,
-        inline_data=SimpleNamespace(data=data, mime_type="image/png"),
-        as_image=lambda: SimpleNamespace(image_bytes=data),
-    )
+def test_webp_falls_back_to_png_when_image_exceeds_webp_limit(tmp_path, caplog):
+    part = blob_part(png_bytes(size=(output.WEBP_MAX_DIMENSION + 1, 2)))
     client, _ = fake_client([SimpleNamespace(parts=[part])])
     with patch.object(core, "create_client", return_value=client):
         saved = core.generate_image(
@@ -522,10 +495,10 @@ def test_webp_falls_back_to_png_when_image_exceeds_webp_limit(tmp_path, capsys):
     with Image.open(saved[0]) as img:
         assert img.format == "PNG"
         assert img.info["model"] == models.MODELS["nb3"]
-    assert "saving as PNG instead" in capsys.readouterr().err
+    assert "saving as PNG instead" in caplog.text
 
 
-def test_multiple_images_and_deprecation_warning(tmp_path, capsys):
+def test_multiple_images_and_deprecation_warning(tmp_path, caplog):
     client, calls = fake_client(
         responses=[
             SimpleNamespace(parts=[image_part("red")]),
@@ -545,8 +518,7 @@ def test_multiple_images_and_deprecation_warning(tmp_path, capsys):
     assert len(saved) == 2
     assert saved[0].name.endswith("_1.png")
     assert saved[1].name.endswith("_2.png")
-    captured = capsys.readouterr()
-    assert "deprecated by Google" in captured.err
+    assert "deprecated by Google" in caplog.text
 
 
 def test_reference_images_are_closed_after_generation(tmp_path):
@@ -575,3 +547,36 @@ def test_reference_images_are_closed_after_generation(tmp_path):
 
     assert len(opened_fps) == 1
     assert opened_fps[0].closed
+
+
+def test_runs_started_in_the_same_second_do_not_overwrite_each_other(tmp_path):
+    first_client, _ = fake_client([SimpleNamespace(parts=[image_part("red")])])
+    second_client, _ = fake_client([SimpleNamespace(parts=[image_part("blue")])])
+    stamp = datetime(2026, 12, 19, 21, 35, 50)
+    with patch.object(output, "datetime") as clock:
+        clock.now.return_value = stamp
+        with patch.object(core, "create_client", return_value=first_client):
+            first = core.generate_image("a square", output_dir=tmp_path)
+        with patch.object(core, "create_client", return_value=second_client):
+            second = core.generate_image("a square", output_dir=tmp_path)
+    assert [p.name for p in first] == ["gemini_20261219_213550_1.png"]
+    assert [p.name for p in second] == ["gemini_20261219_213550-2_1.png"]
+    with Image.open(first[0]) as img:
+        assert img.getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_generate_takes_a_request(tmp_path):
+    client, calls = fake_client()
+    request = ImageRequest("a cat", model="nb21", aspect_ratio="16:9")
+    with patch.object(core, "create_client", return_value=client):
+        saved = core.generate(request, tmp_path)
+    assert len(saved) == 1
+    assert calls[0]["model"] == "gemini-nano-banana-2.1"
+    assert calls[0]["config"].image_config.aspect_ratio == "16:9"
+
+
+def test_generating_prints_nothing(tmp_path, capsys):
+    client, _ = fake_client()
+    with patch.object(core, "create_client", return_value=client):
+        core.generate_image("a cat", model="flash", output_dir=tmp_path)
+    assert capsys.readouterr() == ("", "")

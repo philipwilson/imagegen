@@ -1,26 +1,28 @@
 """Image generation with Gemini image models (generate_content).
 
-generate_image() is the entry point. The rest lives in models.py (the
-MODEL_SPECS table), request.py (ImageRequest and its validation), client.py
-(authentication) and output.py (saving results).
+generate() sends an ImageRequest; generate_image() builds the request from
+keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
+request.py (ImageRequest and its checks), client.py (authentication) and
+output.py (saving results).
+
+Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
 """
 
-import sys
-import warnings
+import logging
 from contextlib import ExitStack
-from datetime import datetime
 from pathlib import Path
+from typing import Any
 
-from google import genai
 from google.genai import types
 from PIL import Image
 
 from .client import GENERATION_ERRORS, create_client
-from .models import DEFAULT_MODEL
-from .output import save_response_parts
-from .request import ImageRequest, input_kind, is_url
+from .output import OutputFiles
+from .request import ImageRequest, YouTubeVideo
 
-__all__ = ['GenerationInterrupted', 'generate_image']
+__all__ = ['GenerationInterrupted', 'generate', 'generate_image']
+
+log = logging.getLogger(__name__)
 
 
 class GenerationInterrupted(Exception):
@@ -30,7 +32,7 @@ class GenerationInterrupted(Exception):
     the run. A run that fails before saving anything raises that error as is.
     """
 
-    def __init__(self, saved_files: list[Path], cause: BaseException):
+    def __init__(self, saved_files: list[Path], cause: BaseException) -> None:
         super().__init__(str(cause))
         self.saved_files = saved_files
 
@@ -44,251 +46,162 @@ class GenerationInterrupted(Exception):
 _NEW_IMAGE_FIELDS_API_VERSION = 'v1alpha'
 
 
-def generate_image(
-    prompt: str,
-    model: str = DEFAULT_MODEL,
-    aspect_ratio: str | None = None,
-    output_dir: str = 'output',
-    images: list[Path | str] | None = None,
-    number: int = 1,
-    temperature: float | None = None,
-    output_format: str = 'png',
-    image_size: str | None = None,
-    thinking_level: str | None = None,
-    google_search: bool = False,
-    transparent: bool = False,
-    svg: bool = False,
-    mask: Path | str | None = None,
-    upscale: bool = False,
-) -> list[Path]:
-    """
-    Generate images from a text prompt using a Gemini image model.
-
-    Args:
-        prompt: Text description of the image to generate (empty with upscale)
-        model: Model alias, a key of MODEL_SPECS (default: 'nb3')
-        aspect_ratio: Image aspect ratio (e.g., '1:1', '16:9'); allowed values
-            depend on the model, see MODEL_SPECS[model].aspect_ratios.
-            Defaults to '1:1'. Cannot be combined with custom WIDTHxHEIGHT
-            image_size values (the API rejects both together)
-        output_dir: Directory to save generated images
-        images: Optional list of inputs (up to 14): reference image paths,
-            PDF paths, and on models with MODEL_SPECS[model].supports_video
-            video paths or YouTube URLs. Local videos and PDFs are sent inline
-        number: Number of images to generate (default: 1)
-        temperature: Generation temperature 0.0-2.0
-        output_format: Output format 'png', 'webp' or 'jpeg' (default: 'png').
-            JPEG cannot be combined with transparent output
-        image_size: Output image size '1K', '2K', '4K' or '8K'; allowed values depend
-            on the model, see MODEL_SPECS[model].image_sizes. Models with
-            MODEL_SPECS[model].supports_custom_dimensions also accept custom
-            'WIDTHxHEIGHT' pixel dimensions (mutually exclusive with aspect_ratio)
-        thinking_level: Reasoning depth (e.g., 'minimal', 'low', 'medium', 'high');
-            allowed values depend on the model, see MODEL_SPECS[model].thinking_levels
-        google_search: Enable Google Search grounding for real-world/current facts;
-            supported models have MODEL_SPECS[model].supports_search == True
-        transparent: Request a transparent background (RGBA output);
-            supported models have MODEL_SPECS[model].supports_transparent == True
-        svg: Request a layered SVG with editable text. Each image is saved as
-            an .svg file plus a flattened raster preview. Not combinable with
-            google_search; image_size is limited to SVG_IMAGE_SIZES. Supported
-            models have MODEL_SPECS[model].supports_svg == True
-        mask: Path to a binary PNG mask for the first entry of images (the
-            base image); only its white area is edited. Must match the base
-            image's dimensions, and the base image must be opaque. Not
-            combinable with svg. aspect_ratio stays unset unless given.
-            Supported models have MODEL_SPECS[model].supports_mask == True
-        upscale: Enlarge every entry of images to image_size (one of
-            UPSCALE_IMAGE_SIZES) without changing its content; returns one
-            image per input. Takes no prompt, aspect_ratio, google_search, svg,
-            transparent or mask, and number must be 1. Supported models have
-            MODEL_SPECS[model].supports_upscale == True
+def generate(request: ImageRequest, output_dir: Path | str = 'output') -> list[Path]:
+    """Send request and save the images it returns into output_dir.
 
     Returns:
-        List of paths to saved images (with svg, the .svg files and their previews)
+        The paths saved (with svg, the .svg files and their previews); empty
+        if the model returned no image.
 
     Raises:
-        ValueError: an option is invalid for the model; nothing was sent.
+        ValueError: an input file is missing or unusable, or no credentials
+            were found; nothing was sent.
         GenerationInterrupted: the run failed after saving some images; its
             saved_files lists them and __cause__ is the failure.
     """
-    request = ImageRequest(
-        prompt=prompt,
-        model=model,
-        aspect_ratio=aspect_ratio,
-        images=images,
-        number=number,
-        temperature=temperature,
-        output_format=output_format,
-        image_size=image_size,
-        thinking_level=thinking_level,
-        google_search=google_search,
-        transparent=transparent,
-        svg=svg,
-        mask=mask,
-        upscale=upscale,
-    ).validated()
     request.check_files()
-
     client = create_client()
 
-    output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
 
     if request.spec.deprecated:
-        print(
-            f"Warning: model {request.label} is deprecated by Google ({request.spec.deprecated}).",
-            file=sys.stderr,
+        log.warning(
+            "Model %s is deprecated by Google (%s).", request.label, request.spec.deprecated
         )
-    _print_summary(request)
+    log.info(_summary(request))
 
-    timestamp = datetime.now().astimezone().strftime('%Y%m%d_%H%M%S')
-    saved_files = _generate_gemini(client, request, output_path, timestamp)
+    files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
+    config = _build_config(request, vertexai=bool(client.vertexai))
+    with ExitStack() as stack:
+        contents = _build_contents(request, stack)
+        try:
+            for i in range(request.number):
+                if request.number > 1:
+                    log.info("Generating image %d/%d...", i + 1, request.number)
+                response = client.models.generate_content(
+                    model=request.model_id, contents=contents, config=config
+                )
+                files.save_parts(response.parts)
+        except GENERATION_ERRORS as e:
+            # Keep what was already saved reachable by the caller.
+            if not files.saved:
+                raise
+            raise GenerationInterrupted(files.saved, e) from e
 
-    if not saved_files:
-        print("No images were generated. The model may have declined the request.")
+    if not files.saved:
+        log.warning("No images were generated. The model may have declined the request.")
+    return files.saved
 
-    return saved_files
+
+def generate_image(prompt: str, *, output_dir: Path | str = 'output', **options: Any) -> list[Path]:
+    """Generate images from a text prompt: generate(ImageRequest(prompt, **options), output_dir).
+
+    options are the fields of ImageRequest, which documents them. Raises
+    ValueError if one is invalid for the model, and whatever generate() raises.
+    """
+    return generate(ImageRequest(prompt=prompt, **options), output_dir)
 
 
-def _print_summary(request: ImageRequest) -> None:
-    """Tell the user what is about to be sent."""
+def _summary(request: ImageRequest) -> str:
+    """What is about to be sent, one option per line."""
     if request.upscale:
-        print(f"Upscaling {len(request.images)} image(s)...")
+        lines = [f"Upscaling {len(request.inputs)} image(s)..."]
     else:
         prompt = request.prompt
-        print(f"Generating {request.number} image(s)...")
-        print(f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}")
-    print(f"  Model: {request.model_id}")
-    if request.aspect_ratio:
-        print(f"  Aspect ratio: {request.aspect_ratio}")
+        lines = [
+            f"Generating {request.number} image(s)...",
+            f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
+        ]
+    lines.append(f"  Model: {request.model_id}")
+    if request.effective_aspect_ratio is not None:
+        lines.append(f"  Aspect ratio: {request.effective_aspect_ratio}")
     if request.temperature is not None:
-        print(f"  Temperature: {request.temperature}")
-    if request.image_size:
-        print(f"  Image size: {request.image_size}")
-    if request.thinking_level:
-        print(f"  Thinking level: {request.thinking_level}")
+        lines.append(f"  Temperature: {request.temperature}")
+    if request.image_size is not None:
+        lines.append(f"  Image size: {request.image_size}")
+    if request.thinking_level is not None:
+        lines.append(f"  Thinking level: {request.thinking_level}")
     if request.google_search:
-        print("  Google Search grounding: enabled")
+        lines.append("  Google Search grounding: enabled")
     if request.transparent:
-        print("  Background: transparent")
+        lines.append("  Background: transparent")
     if request.svg:
-        print("  Output: layered SVG with raster preview")
+        lines.append("  Output: layered SVG with raster preview")
     if request.mask is not None:
-        print(f"  Mask: {request.mask} (edits limited to its white area)")
+        lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
+    if request.inputs:
+        lines.append(f"  Inputs: {len(request.inputs)}")
+    return '\n'.join(lines)
 
 
-def _build_config(request: ImageRequest, vertexai: bool) -> types.GenerateContentConfig:
-    """Translate a validated request into the SDK's generation config."""
-    # Custom WIDTHxHEIGHT dimensions and aspect_ratio are mutually exclusive,
-    # so aspect_ratio stays unset for custom sizes.
-    image_config = types.ImageConfig()
-    if request.aspect_ratio is not None:
-        image_config.aspect_ratio = request.aspect_ratio
-    if request.image_size:
-        image_config.image_size = request.image_size
-    if request.transparent:
-        image_config.background = types.Background.TRANSPARENT
+def _build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateContentConfig:
+    """Translate a request into the SDK's generation config."""
+    task = None
     if request.svg:
-        image_config.task = types.ImageTask.SVG_LAYERING
-    if request.upscale:
-        image_config.task = types.ImageTask.UPSCALE
-    gen_config = types.GenerateContentConfig(
+        task = types.ImageTask.SVG_LAYERING
+    elif request.upscale:
+        task = types.ImageTask.UPSCALE
+    config = types.GenerateContentConfig(
         response_modalities=list(request.spec.response_modalities),
-        image_config=image_config,
+        image_config=types.ImageConfig(
+            aspect_ratio=request.effective_aspect_ratio,
+            image_size=request.image_size,
+            background=types.Background.TRANSPARENT if request.transparent else None,
+            task=task,
+        ),
+        temperature=request.temperature,
     )
     needs_new_fields = (
         request.transparent or request.svg or request.upscale or request.mask is not None
     )
     if needs_new_fields and not vertexai:
-        gen_config.http_options = types.HttpOptions(api_version=_NEW_IMAGE_FIELDS_API_VERSION)
-    if request.temperature is not None:
-        gen_config.temperature = request.temperature
+        config.http_options = types.HttpOptions(api_version=_NEW_IMAGE_FIELDS_API_VERSION)
     if request.thinking_level is not None:
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message=r".*is not a valid ThinkingLevel",
-                category=UserWarning,
-            )
-            gen_config.thinking_config = types.ThinkingConfig(
-                thinking_level=request.thinking_level.upper(),
-            )
+        config.thinking_config = types.ThinkingConfig(
+            thinking_level=types.ThinkingLevel[request.thinking_level.upper()]
+        )
     if request.google_search:
-        gen_config.tools = [types.Tool(google_search=types.GoogleSearch())]
-    return gen_config
+        config.tools = [types.Tool(google_search=types.GoogleSearch())]
+    return config
 
 
-def _build_contents(request: ImageRequest, stack: ExitStack) -> list:
+def _build_contents(request: ImageRequest, stack: ExitStack) -> list[types.PartUnionDict]:
     """The prompt (none when upscaling) followed by the inputs.
 
     Reference images are opened on stack, which closes them when it exits.
     """
-    contents: list = [] if request.upscale else [request.prompt]
-    for index, ref in enumerate(request.images):
-        kind, mime_type = input_kind(ref)
-        if is_url(ref):
-            contents.append(types.Part(
-                file_data=types.FileData(file_uri=ref, mime_type=mime_type)
-            ))
-            continue
-        path = Path(ref)
-        if kind != 'image':
-            contents.append(types.Part(
-                inline_data=types.Blob(data=path.read_bytes(), mime_type=mime_type)
-            ))
-        elif request.mask is not None and index == 0:
-            # The base image and its mask go as raw bytes so their pixel
-            # dimensions reach the API unchanged.
-            with Image.open(path) as base_image:
-                base_mime = Image.MIME.get(base_image.format, 'image/png')
-            contents.append(types.Part(
-                inline_data=types.Blob(data=path.read_bytes(), mime_type=base_mime),
-                image_metadata=types.ImageMetadata(
-                    reference_type=types.ImageReferenceType.BASE_IMAGE
-                ),
-            ))
-            contents.append(types.Part(
-                inline_data=types.Blob(data=request.mask.read_bytes(), mime_type='image/png'),
-                image_metadata=types.ImageMetadata(
-                    reference_type=types.ImageReferenceType.MASK
-                ),
-            ))
+    contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
+    inputs = request.inputs
+    if request.mask_edit is not None:
+        contents.extend(_mask_edit_parts(*request.mask_edit))
+        inputs = inputs[1:]
+    for item in inputs:
+        if isinstance(item, YouTubeVideo):
+            file_data = types.FileData(file_uri=item.url, mime_type=item.mime_type)
+            contents.append(types.Part(file_data=file_data))
+        elif item.kind == 'image':
+            contents.append(stack.enter_context(Image.open(item.path)))
         else:
-            contents.append(stack.enter_context(Image.open(path)))
+            blob = types.Blob(data=item.path.read_bytes(), mime_type=item.mime_type)
+            contents.append(types.Part(inline_data=blob))
     return contents
 
 
-def _generate_gemini(
-    client: genai.Client, request: ImageRequest, output_path: Path, timestamp: str
-) -> list[Path]:
-    """Send the request (once per image asked for) and save what comes back."""
-    gen_config = _build_config(request, getattr(client, 'vertexai', False))
-    saved_files: list[Path] = []
-    image_count = 0
+def _mask_edit_parts(base: Path, mask: Path) -> list[types.Part]:
+    """The base image and its mask, labelled as such.
 
-    with ExitStack() as stack:
-        if request.images:
-            print(f"  Inputs: {len(request.images)}")
-        contents = _build_contents(request, stack)
-
-        try:
-            for i in range(request.number):
-                if request.number > 1:
-                    print(f"\n  Generating image {i + 1}/{request.number}...")
-
-                response = client.models.generate_content(
-                    model=request.model_id,
-                    contents=contents,
-                    config=gen_config,
-                )
-                image_count = save_response_parts(
-                    response.parts, request, output_path, timestamp, image_count, saved_files
-                )
-        except GENERATION_ERRORS as e:
-            # Keep what was already saved reachable by the caller.
-            if not saved_files:
-                raise
-            raise GenerationInterrupted(saved_files, e) from e
-
-    return saved_files
+    Both go as raw bytes so their pixel dimensions reach the API unchanged.
+    """
+    with Image.open(base) as base_image:
+        base_mime = Image.MIME.get(base_image.format or '', 'image/png')
+    return [
+        types.Part(
+            inline_data=types.Blob(data=base.read_bytes(), mime_type=base_mime),
+            image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.BASE_IMAGE),
+        ),
+        types.Part(
+            inline_data=types.Blob(data=mask.read_bytes(), mime_type='image/png'),
+            image_metadata=types.ImageMetadata(reference_type=types.ImageReferenceType.MASK),
+        ),
+    ]

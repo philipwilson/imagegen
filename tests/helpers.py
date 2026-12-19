@@ -3,26 +3,42 @@
 import io
 from types import SimpleNamespace
 
+from google.genai import types
 from PIL import Image
 
 
-def png_bytes(color="red"):
+def png_bytes(color="red", mode="RGB", size=(4, 4)):
     buf = io.BytesIO()
-    Image.new("RGB", (4, 4), color).save(buf, format="PNG")
+    Image.new(mode, size, color).save(buf, format="PNG")
     return buf.getvalue()
 
 
+def blob_part(data, mime_type="image/png"):
+    """A response part carrying data, as the SDK returns it."""
+    return types.Part(inline_data=types.Blob(data=data, mime_type=mime_type))
+
+
 def image_part(color="red"):
-    data = png_bytes(color)
-    return SimpleNamespace(
-        text=None,
-        inline_data=SimpleNamespace(data=data, mime_type="image/png"),
-        as_image=lambda: SimpleNamespace(image_bytes=data),
-    )
+    return blob_part(png_bytes(color))
 
 
-def fake_client(responses=None):
-    """Build a fake genai client recording generate_content calls."""
+def svg_part():
+    data = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'
+    return blob_part(data, "image/svg+xml")
+
+
+def jpeg_part():
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buf, format="JPEG")
+    return blob_part(buf.getvalue(), "image/jpeg")
+
+
+def fake_client(responses=None, vertexai=False):
+    """Build a fake genai client recording generate_content calls.
+
+    responses are returned in order (an exception is raised instead); with
+    none given, every call returns one red image.
+    """
     calls = []
     response_iter = iter(responses) if responses is not None else None
 
@@ -35,21 +51,10 @@ def fake_client(responses=None):
             return result
         return SimpleNamespace(parts=[image_part()])
 
-    client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
-    return client, calls
-
-
-def svg_part():
-    data = b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>'
-    return SimpleNamespace(text=None, inline_data=SimpleNamespace(data=data, mime_type="image/svg+xml"))
-
-
-def jpeg_part():
-    buf = io.BytesIO()
-    Image.new("RGB", (4, 4), "red").save(buf, format="JPEG")
-    return SimpleNamespace(
-        text=None, inline_data=SimpleNamespace(data=buf.getvalue(), mime_type="image/jpeg")
+    client = SimpleNamespace(
+        vertexai=vertexai, models=SimpleNamespace(generate_content=generate_content)
     )
+    return client, calls
 
 
 def mask_files(tmp_path, base_size=(8, 8), mask_size=(8, 8), mask_format="PNG", white=True):

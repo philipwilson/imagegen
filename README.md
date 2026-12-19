@@ -22,10 +22,12 @@ Set it via environment variable:
 export GOOGLE_GENERATIVE_AI_API_KEY="your-api-key"
 ```
 
-Or create a `.env` file in your project directory:
+Or create a `.env` file in the directory you run `gemini-imagegen` from (or one above it):
 ```
 GOOGLE_GENERATIVE_AI_API_KEY=your-api-key
 ```
+
+Only the command-line tool reads `.env`. The Python API reads the environment as it is.
 
 ### Option 2: Application Default Credentials (Vertex AI)
 
@@ -207,6 +209,8 @@ print(img.info)  # {'prompt': '...', 'model': '...', ...}
 
 ## Python API
 
+`generate_image(prompt, output_dir="output", **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one. An invalid option raises `ValueError` before anything is sent.
+
 ```python
 from gemini_imagegen import generate_image
 
@@ -228,6 +232,15 @@ try:
     saved_files = generate_image(prompt="A whimsical teapot", number=4)
 except GenerationInterrupted as e:
     saved_files = e.saved_files   # e.__cause__ is the error that stopped the run
+
+# Build the request yourself to check options without generating, or to reuse one
+from gemini_imagegen import ImageRequest, generate
+request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio="16:9")
+saved_files = generate(request, "output")
+
+# Progress and warnings go to the "gemini_imagegen" logger; nothing is printed
+import logging
+logging.basicConfig(level=logging.INFO)
 
 # Masked edit, upscale, and video/PDF inputs
 saved_files = generate_image(prompt="Add a hot air balloon", images=["photo.jpg"], mask="sky.png")

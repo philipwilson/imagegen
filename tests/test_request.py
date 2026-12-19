@@ -1,41 +1,44 @@
 """ImageRequest: validation against the model table, and the checks on input files."""
 
-
 import dataclasses
+from pathlib import Path
 
 import pytest
 from helpers import mask_files
 from PIL import Image
 
 from gemini_imagegen import models
-from gemini_imagegen.request import ImageRequest
+from gemini_imagegen.request import ImageRequest, LocalFile, YouTubeVideo
 
 
 def check(*args, **kwargs):
-    """Run the two checks generate_image() runs before it creates a client."""
-    request = ImageRequest(*args, **kwargs).validated()
+    """Run the two checks generate() makes before it creates a client."""
+    request = ImageRequest(*args, **kwargs)
     request.check_files()
     return request
 
 
-def test_validated_returns_normalised_copy():
-    request = ImageRequest(prompt="a cat", model="nb21", thinking_level="HIGH")
-    validated = request.validated()
-    assert validated.aspect_ratio == "1:1"
-    assert validated.thinking_level == "high"
-    # The original is untouched.
+def test_aspect_ratio_defaults_to_square():
+    request = ImageRequest(prompt="a cat")
     assert request.aspect_ratio is None
-    assert request.thinking_level == "HIGH"
+    assert request.effective_aspect_ratio == "1:1"
 
 
-def test_validated_leaves_aspect_ratio_unset_for_custom_dimensions():
-    validated = ImageRequest(prompt="a cat", model="nb3", image_size="1280x720").validated()
-    assert validated.aspect_ratio is None
+def test_thinking_level_is_lower_cased():
+    request = ImageRequest(prompt="a cat", model="nb21", thinking_level="HIGH")
+    assert request.thinking_level == "high"
 
 
-def test_validated_is_idempotent():
-    validated = ImageRequest(prompt="a cat", aspect_ratio="16:9", temperature=1.0).validated()
-    assert validated.validated() == validated
+def test_custom_dimensions_leave_the_aspect_ratio_to_the_api():
+    request = ImageRequest(prompt="a cat", model="nb3", image_size="1280x720")
+    assert request.effective_aspect_ratio is None
+
+
+def test_a_changed_copy_is_checked_again():
+    request = ImageRequest(prompt="a cat", model="nb3")
+    assert dataclasses.replace(request, image_size="1280x720").effective_aspect_ratio is None
+    with pytest.raises(ValueError, match="Image size '8K' is not supported"):
+        dataclasses.replace(request, model="pro", image_size="8K")
 
 
 def test_request_is_immutable():
@@ -51,9 +54,10 @@ def test_model_properties():
     assert request.spec.thinking_levels == ("low", "high")
 
 
-def test_unknown_model_reported_before_spec_lookup():
-    with pytest.raises(ValueError, match="Unknown model 'nope'"):
-        ImageRequest(prompt="a cat", model="nope").validated()
+@pytest.mark.parametrize("prompt", ["", "   ", None])
+def test_prompt_required_unless_upscaling(prompt):
+    with pytest.raises(ValueError, match="A prompt is required"):
+        ImageRequest(prompt=prompt)
 
 
 def test_unknown_model_raises():
@@ -260,17 +264,34 @@ def test_missing_video_or_pdf_named_correctly(tmp_path, name, message):
         check("a poster", model="nb3", images=[tmp_path / name])
 
 
-def test_validated_reads_nothing_from_disk(tmp_path):
+def test_building_a_request_reads_nothing_from_disk(tmp_path):
     request = ImageRequest(
         "add a balloon", model="nb3", images=[tmp_path / "gone.jpg"], mask=tmp_path / "gone.png"
-    )
-    validated = request.validated()   # no file exists, and none is needed
+    )   # no file exists, and none is needed
     with pytest.raises(ValueError, match="Image not found"):
-        validated.check_files()
+        request.check_files()
 
 
-def test_images_and_mask_are_normalised_on_construction():
-    request = ImageRequest("a cat", images=["a.png", "b.png"], mask="m.png")
-    assert request.images == ("a.png", "b.png")
-    assert request.mask.name == "m.png"
-    assert ImageRequest("a cat", images=None).images == ()
+def test_inputs_are_classified_by_name():
+    url = "https://youtu.be/abc123"
+    request = ImageRequest("a poster", images=["a.png", Path("b.pdf"), "c.mov", url])
+    assert request.images == ("a.png", Path("b.pdf"), "c.mov", url)
+    assert request.inputs == (
+        LocalFile(Path("a.png"), "image", None),
+        LocalFile(Path("b.pdf"), "pdf", "application/pdf"),
+        LocalFile(Path("c.mov"), "video", "video/quicktime"),
+        YouTubeVideo(url),
+    )
+    assert ImageRequest("a cat", images=None).inputs == ()
+
+
+def test_metadata_lists_only_the_options_in_use(tmp_path):
+    assert ImageRequest("a cat").metadata() == {
+        "prompt": "a cat", "model": "gemini-nano-banana-3", "aspect_ratio": "1:1"
+    }
+    base, mask = mask_files(tmp_path)
+    request = ImageRequest("add a balloon", images=[base], mask=mask, transparent=True)
+    assert request.metadata() == {
+        "prompt": "add a balloon", "model": "gemini-nano-banana-3",
+        "background": "transparent", "mask_edit": "true",
+    }

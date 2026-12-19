@@ -1,4 +1,4 @@
-"""Authentication precedence, and the set of expected failures."""
+"""Authentication precedence, and the failures a client call is expected to raise."""
 
 from unittest.mock import patch
 
@@ -6,14 +6,21 @@ import google.auth.exceptions
 import pytest
 from google.genai import errors
 
-from gemini_imagegen import client
-from gemini_imagegen.client import GENERATION_ERRORS
+from gemini_imagegen import CredentialsError, client
+from gemini_imagegen.client import CLIENT_ERRORS
 
 
-def test_sdk_errors_outside_apierror_are_expected_failures():
-    for name in ("APIError", "UnknownApiResponseError", "ContinuationInterruptedError"):
-        assert issubclass(getattr(errors, name), GENERATION_ERRORS)
-    assert not issubclass(RuntimeError, GENERATION_ERRORS)
+def test_client_errors_cover_the_sdk_auth_and_transport():
+    for expected in (
+        errors.ServerError,
+        errors.UnknownApiResponseError,
+        errors.ContinuationInterruptedError,
+        google.auth.exceptions.RefreshError,
+        *client._transport_errors(),
+    ):
+        assert issubclass(expected, CLIENT_ERRORS)
+    assert client._transport_errors()
+    assert not issubclass(RuntimeError, CLIENT_ERRORS)
 
 
 def test_create_client_prefers_api_key(monkeypatch):
@@ -77,7 +84,7 @@ def test_create_client_raises_when_no_credentials(monkeypatch):
             "google.auth.default",
             side_effect=google.auth.exceptions.DefaultCredentialsError("missing"),
         ),
-        pytest.raises(ValueError, match="No credentials found"),
+        pytest.raises(CredentialsError, match="No credentials found"),
     ):
         client.create_client()
 
@@ -89,6 +96,6 @@ def test_create_client_raises_when_adc_missing_project(monkeypatch):
 
     with (
         patch("google.auth.default", return_value=(object(), None)),
-        pytest.raises(ValueError, match="no project is set"),
+        pytest.raises(CredentialsError, match="no project is set"),
     ):
         client.create_client()

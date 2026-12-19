@@ -1,8 +1,8 @@
 """The model table: every per-model capability lives in MODEL_SPECS."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from functools import partial
 
 GEMINI_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
 # Wide/tall panoramic ratios. Accepted by gemini-3.1-flash-image,
@@ -13,7 +13,8 @@ EXTREME_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
 GEMINI3_ASPECT_RATIOS = GEMINI_ASPECT_RATIOS + EXTREME_ASPECT_RATIOS
 
 TEMPERATURE_RANGE = (0.0, 2.0)
-MAX_REFERENCE_IMAGES = 14
+# Inputs of every kind (reference images, PDFs, videos) per request.
+MAX_INPUTS = 14
 
 
 @dataclass(frozen=True)
@@ -23,41 +24,38 @@ class ModelSpec:
     model_id: str
     description: str
     aspect_ratios: tuple[str, ...]
-    image_sizes: tuple[str, ...] = ()  # empty: --image-size not accepted
-    max_reference_images: int = MAX_REFERENCE_IMAGES  # 0: reference images not accepted
+    image_sizes: tuple[str, ...] = ()  # the named sizes accepted; empty: none
+    max_inputs: int = MAX_INPUTS  # 0: no inputs accepted
     supports_temperature: bool = True
     # Google's deprecation note; shown in help and warned about at run time.
     deprecated: str | None = None
     # Modalities requested per generate_content call. TEXT lets a model explain
     # a refusal, but some models misbehave when it is requested.
     response_modalities: tuple[str, ...] = ("TEXT", "IMAGE")
-    thinking_levels: tuple[str, ...] = ()  # empty: --thinking not accepted
-    supports_search: bool = False  # True: --search (Google Search grounding) accepted
-    supports_transparent: bool = False  # True: --transparent (RGBA output) accepted
-    supports_svg: bool = False  # True: --svg (layered SVG output) accepted
-    supports_custom_dimensions: bool = False  # True: custom WIDTHxHEIGHT --image-size accepted
-    supports_mask: bool = False  # True: --mask (binary mask editing) accepted
-    supports_upscale: bool = False  # True: --upscale (enlarge inputs unchanged) accepted
-    supports_video: bool = False  # True: video inputs (file or YouTube URL) accepted
+    thinking_levels: tuple[str, ...] = ()  # the levels accepted; empty: none
+    supports_search: bool = False  # Google Search grounding
+    supports_transparent: bool = False  # transparent (RGBA) output
+    supports_svg: bool = False  # layered SVG output
+    supports_custom_dimensions: bool = False  # WIDTHxHEIGHT as the image size
+    supports_mask: bool = False  # binary mask editing
+    supports_upscale: bool = False  # enlarging inputs unchanged
+    supports_video: bool = False  # video inputs (file or YouTube URL)
 
 
-# What the Gemini 3 image family shares; an entry overrides only what differs.
-_GEMINI3_DEFAULTS: dict[str, Any] = {
-    "aspect_ratios": GEMINI3_ASPECT_RATIOS,
-    "image_sizes": ("1K", "2K", "4K"),
-    "thinking_levels": ("minimal", "high"),
-    "supports_search": True,
-    "supports_video": True,
-}
-
-
-def _gemini3(model_id: str, description: str, **overrides: Any) -> ModelSpec:
-    """A Gemini 3 family model: the shared capabilities, with overrides by field name."""
-    return ModelSpec(model_id, description, **{**_GEMINI3_DEFAULTS, **overrides})
+# A Gemini 3 family model: what the family shares, which an entry overrides
+# by field name where it differs.
+_gemini3 = partial(
+    ModelSpec,
+    aspect_ratios=GEMINI3_ASPECT_RATIOS,
+    image_sizes=("1K", "2K", "4K"),
+    thinking_levels=("minimal", "high"),
+    supports_search=True,
+    supports_video=True,
+)
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
-    # The original Nano Banana: no --image-size, panoramic ratios, thinking or search.
+    # The original Nano Banana: no image sizes, panoramic ratios, thinking or search.
     "flash": ModelSpec(
         model_id="gemini-2.5-flash-image",
         description="Nano Banana - original model",
@@ -72,7 +70,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "flash-lite": _gemini3(
         "gemini-3.1-flash-lite-image", "Nano Banana 2 Lite", supports_search=False
     ),
-    # Pro accepts --image-size and Google Search, but not panoramic ratios or
+    # Pro accepts image sizes and Google Search, but not panoramic ratios or
     # video inputs (verified against the API).
     "pro": _gemini3(
         "gemini-3-pro-image",
@@ -82,7 +80,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         supports_video=False,
     ),
     # nb21 returns every image twice (same pixels, re-encoded) when TEXT is
-    # also requested, so -n 1 would save two files. Requesting IMAGE alone
+    # also requested, so one request would save two files. Requesting IMAGE alone
     # yields exactly one part (verified October 2026).
     "nb21": _gemini3(
         "gemini-nano-banana-2.1",
@@ -112,27 +110,17 @@ MODEL_SPECS: dict[str, ModelSpec] = {
 
 DEFAULT_MODEL = "nb3"
 
-# Alias -> model ID, kept for callers that only need the mapping.
-MODELS = {alias: spec.model_id for alias, spec in MODEL_SPECS.items()}
+
+def _union(values: Callable[[ModelSpec], Iterable[str]]) -> list[str]:
+    """Every value some model accepts, in first-seen order."""
+    return list(dict.fromkeys(value for spec in MODEL_SPECS.values() for value in values(spec)))
 
 
-def _union(attr: str) -> list[str]:
-    """Ordered union of a tuple-valued spec attribute across all models."""
-    seen: dict[str, None] = {}
-    for spec in MODEL_SPECS.values():
-        for value in getattr(spec, attr):
-            seen.setdefault(value, None)
-    return list(seen)
-
-
-ASPECT_RATIOS = _union("aspect_ratios")  # every ratio some model accepts
-IMAGE_SIZES = _union("image_sizes")  # every size some model accepts
+ASPECT_RATIOS = _union(lambda spec: spec.aspect_ratios)
+IMAGE_SIZES = _union(lambda spec: spec.image_sizes)
+# Shallowest first. A level missing from this order fails at import.
 _THINKING_ORDER = ("minimal", "low", "medium", "high")
-_thinking_union = _union("thinking_levels")
-THINKING_LEVELS = [
-    *(lvl for lvl in _THINKING_ORDER if lvl in _thinking_union),
-    *(lvl for lvl in _thinking_union if lvl not in _THINKING_ORDER),
-]
+THINKING_LEVELS = sorted(_union(lambda spec: spec.thinking_levels), key=_THINKING_ORDER.index)
 
 
 def models_supporting(predicate: Callable[[ModelSpec], bool]) -> list[str]:

@@ -1,8 +1,20 @@
-"""Gemini Image Generation CLI using Nano Banana models."""
+"""Generate images with Google's Gemini (Nano Banana) image models."""
 
-__version__ = "0.1.0"
+from importlib.metadata import version
 
-from .core import GenerationInterrupted, generate, generate_image
+from .core import generate, generate_image
+from .errors import CredentialsError, GenerationError, ImagegenError, RequestError
 from .request import ImageRequest
 
-__all__ = ["GenerationInterrupted", "ImageRequest", "__version__", "generate", "generate_image"]
+__version__ = version("gemini-imagegen")
+
+__all__ = [
+    "CredentialsError",
+    "GenerationError",
+    "ImageRequest",
+    "ImagegenError",
+    "RequestError",
+    "__version__",
+    "generate",
+    "generate_image",
+]

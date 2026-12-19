@@ -1,35 +1,44 @@
-"""Command-line interface for Gemini image generation."""
+"""Command-line interface for Gemini image generation.
+
+Exit status: 0 if at least one file was saved, 1 if the run failed or saved
+nothing, 2 for a mistake on the command line, 130 if interrupted.
+"""
 
 import argparse
 import logging
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
 
 from . import __version__
-from .client import GENERATION_ERRORS
-from .core import GenerationInterrupted, generate
+from .core import DEFAULT_OUTPUT_DIR, generate
+from .errors import GenerationError, ImagegenError
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
     EXTREME_ASPECT_RATIOS,
     IMAGE_SIZES,
+    MAX_INPUTS,
     MODEL_SPECS,
     THINKING_LEVELS,
+    ModelSpec,
     models_supporting,
 )
-from .output import OUTPUT_FORMATS
+from .output import DEFAULT_OUTPUT_FORMAT, OUTPUT_FORMATS
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
-    CUSTOM_DIMENSION_PATTERN,
+    DEFAULT_ASPECT_RATIO,
     SVG_IMAGE_SIZES,
     UPSCALE_IMAGE_SIZES,
     ImageRequest,
+    parse_custom_dimensions,
 )
+
+EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 
 
 class _ConsoleHandler(logging.Handler):
@@ -65,9 +74,14 @@ def _model_help() -> str:
     return f"Model: {', '.join(parts)}. Default: {DEFAULT_MODEL}"
 
 
+def _models(predicate: Callable[[ModelSpec], bool]) -> str:
+    """The aliases of the models satisfying predicate, for a help string."""
+    return ", ".join(models_supporting(predicate))
+
+
 def _image_size(value: str) -> str:
     """argparse type for --image-size: a named size or custom WIDTHxHEIGHT."""
-    if value in IMAGE_SIZES or CUSTOM_DIMENSION_PATTERN.fullmatch(value):
+    if value in IMAGE_SIZES or parse_custom_dimensions(value):
         return value
     raise argparse.ArgumentTypeError(
         f"invalid value '{value}' (choose from {', '.join(IMAGE_SIZES)}, "
@@ -76,8 +90,8 @@ def _image_size(value: str) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    model_choices = list(MODEL_SPECS)
     parser = argparse.ArgumentParser(
+        prog="gemini-imagegen",
         description="Generate images using Gemini (Nano Banana) image models",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -107,31 +121,31 @@ Examples:
     )
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("prompt", nargs="?", help="Text description of the image to generate")
-    parser.add_argument("--file", "-f", type=Path, help="Read prompt from a file")
+    parser.add_argument("--file", "-f", type=Path, help="Read the prompt from a UTF-8 text file")
     parser.add_argument(
+        "--input",
         "--image",
         "-i",
         action="append",
-        dest="images",
+        dest="inputs",
         metavar="INPUT",
         help=(
-            "Input(s), max 14, repeatable: reference image(s) for editing, PDF files, "
-            "and video files or YouTube URLs. Video is supported by: "
-            f"{', '.join(models_supporting(lambda s: s.supports_video))}"
+            f"Input(s), max {MAX_INPUTS}, repeatable: reference image(s) for editing, PDF "
+            "files, and video files or YouTube URLs. Video is supported by: "
+            f"{_models(lambda s: s.supports_video)}"
         ),
     )
     parser.add_argument(
-        "--model", "-m", choices=model_choices, default=DEFAULT_MODEL, help=_model_help()
+        "--model", "-m", choices=list(MODEL_SPECS), default=DEFAULT_MODEL, help=_model_help()
     )
     parser.add_argument(
         "--aspect",
         "-a",
         choices=ASPECT_RATIOS,
         help=(
-            "Aspect ratio. Default: 1:1. Not combinable with a custom "
-            "WIDTHxHEIGHT --image-size. Panoramic ratios "
-            f"({', '.join(EXTREME_ASPECT_RATIOS)}) are supported by: "
-            f"{', '.join(models_supporting(lambda s: EXTREME_ASPECT_RATIOS[0] in s.aspect_ratios))}"
+            f"Aspect ratio. Default: {DEFAULT_ASPECT_RATIO}. Not combinable with a custom "
+            f"WIDTHxHEIGHT --image-size. Panoramic ratios ({', '.join(EXTREME_ASPECT_RATIOS)}) "
+            f"are supported by: {_models(lambda s: EXTREME_ASPECT_RATIOS[0] in s.aspect_ratios)}"
         ),
     )
     parser.add_argument(
@@ -141,36 +155,40 @@ Examples:
     parser.add_argument(
         "--format",
         choices=OUTPUT_FORMATS,
-        default="png",
+        default=DEFAULT_OUTPUT_FORMAT,
         help=(
-            "Output format. Default: png. jpeg is not combinable with --transparent; "
-            "only png files carry prompt metadata"
+            f"Output format. Default: {DEFAULT_OUTPUT_FORMAT}. jpeg is not combinable with "
+            "--transparent; only png files carry prompt metadata"
         ),
     )
     parser.add_argument(
-        "--output", "-o", default="output", help="Output directory. Default: output"
+        "--output",
+        "-o",
+        type=Path,
+        default=Path(DEFAULT_OUTPUT_DIR),
+        help=f"Output directory. Default: {DEFAULT_OUTPUT_DIR}",
     )
     parser.add_argument(
         "--image-size",
         type=_image_size,
         metavar=f"{{{','.join(IMAGE_SIZES)},WIDTHxHEIGHT}}",
         help=(
-            f"Output image size. 4K is supported by: "
-            f"{', '.join(models_supporting(lambda s: '4K' in s.image_sizes))}; "
-            f"8K by: {', '.join(models_supporting(lambda s: '8K' in s.image_sizes))}; "
-            f"not supported by: {', '.join(models_supporting(lambda s: not s.image_sizes))}. "
+            f"Output image size. 4K is supported by: {_models(lambda s: '4K' in s.image_sizes)}; "
+            f"8K by: {_models(lambda s: '8K' in s.image_sizes)}; "
+            f"not supported by: {_models(lambda s: not s.image_sizes)}. "
             f"Custom WIDTHxHEIGHT pixel dimensions ({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} "
             "per side, not combinable with --aspect or --svg) are supported by: "
-            f"{', '.join(models_supporting(lambda s: s.supports_custom_dimensions))}"
+            f"{_models(lambda s: s.supports_custom_dimensions)}"
         ),
     )
     parser.add_argument(
         "--thinking",
+        type=str.lower,
         choices=THINKING_LEVELS,
         help=(
             "Reasoning depth (allowed levels depend on model). Supported by: "
-            f"{', '.join(models_supporting(lambda s: bool(s.thinking_levels)))}; "
-            f"not supported by: {', '.join(models_supporting(lambda s: not s.thinking_levels))}"
+            f"{_models(lambda s: bool(s.thinking_levels))}; "
+            f"not supported by: {_models(lambda s: not s.thinking_levels)}"
         ),
     )
     parser.add_argument(
@@ -178,16 +196,15 @@ Examples:
         action="store_true",
         help=(
             "Enable Google Search grounding for real-world/current facts. Supported by: "
-            f"{', '.join(models_supporting(lambda s: s.supports_search))}"
+            f"{_models(lambda s: s.supports_search)}"
         ),
     )
-
     parser.add_argument(
         "--transparent",
         action="store_true",
         help=(
             "Generate on a transparent background (RGBA). Supported by: "
-            f"{', '.join(models_supporting(lambda s: s.supports_transparent))}"
+            f"{_models(lambda s: s.supports_transparent)}"
         ),
     )
     parser.add_argument(
@@ -196,58 +213,56 @@ Examples:
         help=(
             "Generate a layered SVG with editable text, saved as .svg plus a raster "
             f"preview. Sizes {'/'.join(SVG_IMAGE_SIZES)} only; not combinable with --search. "
-            f"Supported by: {', '.join(models_supporting(lambda s: s.supports_svg))}"
+            f"Supported by: {_models(lambda s: s.supports_svg)}"
         ),
     )
     parser.add_argument(
         "--mask",
         type=Path,
         help=(
-            "Binary PNG mask for the first --image: only its white area is edited. "
+            "Binary PNG mask for the first --input: only its white area is edited. "
             "Must match that image in pixel dimensions; the image must be opaque. "
-            "Not combinable with --svg. Supported by: "
-            f"{', '.join(models_supporting(lambda s: s.supports_mask))}"
+            f"Not combinable with --svg. Supported by: {_models(lambda s: s.supports_mask)}"
         ),
     )
     parser.add_argument(
         "--upscale",
         action="store_true",
         help=(
-            "Enlarge the --image input(s) to --image-size "
+            "Enlarge the --input image(s) to --image-size "
             f"({'/'.join(UPSCALE_IMAGE_SIZES)}) without changing their content; takes no "
             "prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask or -n. "
-            f"Supported by: {', '.join(models_supporting(lambda s: s.supports_upscale))}"
+            f"Supported by: {_models(lambda s: s.supports_upscale)}"
         ),
     )
     return parser
 
 
 def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
-    """The prompt from the command line or --file; exits with a message if neither fits."""
+    """The prompt from the command line or --file; exits with a usage error if neither fits."""
     if args.upscale:
-        if args.file or args.prompt is not None:
+        if args.file is not None or args.prompt is not None:
             parser.error("--upscale takes no prompt")
-        prompt = ""
-    elif args.file and args.prompt is not None:
+        return ""
+    if args.file is None:
+        if args.prompt is None or not args.prompt.strip():
+            parser.error("Either provide a prompt or use --file/-f to read from a file")
+        return str(args.prompt)
+    if args.prompt is not None:
         parser.error("Cannot specify both a prompt and --file/-f")
-    elif args.file:
-        if not args.file.exists():
-            print(f"Error: File not found: {args.file}", file=sys.stderr)
-            sys.exit(1)
-        prompt = args.file.read_text().strip()
-        if not prompt:
-            print(f"Error: File is empty: {args.file}", file=sys.stderr)
-            sys.exit(1)
-    elif args.prompt and args.prompt.strip():
-        prompt = args.prompt
-    else:
-        parser.error("Either provide a prompt or use --file/-f to read from a file")
+    try:
+        prompt = str(args.file.read_text(encoding="utf-8")).strip()
+    except (OSError, UnicodeDecodeError) as e:
+        parser.error(f"Cannot read --file {args.file}: {e}")
+    if not prompt:
+        parser.error(f"--file {args.file} is empty")
     return prompt
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line (sys.argv if argv is None) and return the exit status."""
     parser = _build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     prompt = _resolve_prompt(parser, args)
     # A .env file in the working directory (or above it) can supply the credentials.
     load_dotenv(find_dotenv(usecwd=True))
@@ -257,7 +272,7 @@ def main() -> None:
             prompt=prompt,
             model=args.model,
             aspect_ratio=args.aspect,
-            images=args.images or (),
+            inputs=args.inputs or (),
             number=args.number,
             temperature=args.temperature,
             output_format=args.format,
@@ -271,27 +286,26 @@ def main() -> None:
         )
         with _library_log_printed():
             saved_files = generate(request, args.output)
-    except ValueError as e:
+    except GenerationError as e:
+        print(f"Error generating image: {e}", file=sys.stderr)
+        if e.saved_files:
+            print(
+                f"The run stopped early; {len(e.saved_files)} file(s) were saved before the "
+                "failure:",
+                file=sys.stderr,
+            )
+            for saved_file in e.saved_files:
+                print(f"  {saved_file}", file=sys.stderr)
+        return 1
+    except ImagegenError as e:
         print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
-    except GenerationInterrupted as e:
-        print(f"Error generating image: {e}", file=sys.stderr)
-        print(
-            f"The run stopped early; {len(e.saved_files)} file(s) were saved before the failure:",
-            file=sys.stderr,
-        )
-        for saved_file in e.saved_files:
-            print(f"  {saved_file}", file=sys.stderr)
-        sys.exit(1)
-    except GENERATION_ERRORS as e:
-        print(f"Error generating image: {e}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+    except KeyboardInterrupt:
+        # Each file was reported as it was saved, so nothing more needs listing.
+        print("\nInterrupted.", file=sys.stderr)
+        return EXIT_INTERRUPTED
 
     if not saved_files:
-        sys.exit(1)
+        return 1
     print(f"\nSaved {len(saved_files)} file(s)")
-    sys.exit(0)
-
-
-if __name__ == "__main__":
-    main()
+    return 0

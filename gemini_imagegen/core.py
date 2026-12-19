@@ -2,8 +2,8 @@
 
 generate() sends an ImageRequest; generate_image() builds the request from
 keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
-request.py (ImageRequest and its checks), client.py (authentication) and
-output.py (saving results).
+request.py (ImageRequest and its checks), client.py (authentication),
+output.py (saving results) and errors.py (what all of them raise).
 
 Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
 """
@@ -16,26 +16,23 @@ from typing import Any
 from google.genai import types
 from PIL import Image
 
-from .client import GENERATION_ERRORS, create_client
+from .client import CLIENT_ERRORS, create_client
+from .errors import GenerationError
 from .output import OutputFiles
 from .request import ImageRequest, YouTubeVideo
 
-__all__ = ["GenerationInterrupted", "generate", "generate_image"]
+__all__ = ["generate", "generate_image"]
 
 log = logging.getLogger(__name__)
 
-
-class GenerationInterrupted(Exception):
-    """A run failed after some of its images were already saved.
-
-    saved_files lists what is on disk; __cause__ is the error that stopped
-    the run. A run that fails before saving anything raises that error as is.
-    """
-
-    def __init__(self, saved_files: list[Path], cause: BaseException) -> None:
-        super().__init__(str(cause))
-        self.saved_files = saved_files
-
+DEFAULT_OUTPUT_DIR = "output"
+# What can stop a run for reasons outside this program: the API, the network,
+# and reading or writing files (OSError also covers an undecodable image).
+_EXPECTED_FAILURES: tuple[type[Exception], ...] = (
+    *CLIENT_ERRORS,
+    OSError,
+    Image.DecompressionBombError,
+)
 
 # The Gemini Developer API (API key) only accepts ImageConfig.background,
 # ImageConfig.task and Part.image_metadata (mask editing) on this API version;
@@ -43,10 +40,10 @@ class GenerationInterrupted(Exception):
 # 2026). Vertex AI accepted background and task without an override when
 # --transparent and --svg were added; mask editing and upscaling have not
 # been tried on Vertex AI.
-_NEW_IMAGE_FIELDS_API_VERSION = "v1alpha"
+_PREVIEW_API_VERSION = "v1alpha"
 
 
-def generate(request: ImageRequest, output_dir: Path | str = "output") -> list[Path]:
+def generate(request: ImageRequest, output_dir: Path | str = DEFAULT_OUTPUT_DIR) -> list[Path]:
     """Send request and save the images it returns into output_dir.
 
     Returns:
@@ -54,16 +51,13 @@ def generate(request: ImageRequest, output_dir: Path | str = "output") -> list[P
         if the model returned no image.
 
     Raises:
-        ValueError: an input file is missing or unusable, or no credentials
-            were found; nothing was sent.
-        GenerationInterrupted: the run failed after saving some images; its
-            saved_files lists them and __cause__ is the failure.
+        RequestError: an input file is missing or unusable; nothing was sent.
+        CredentialsError: no credentials were found; nothing was sent.
+        GenerationError: the run failed; its saved_files lists any images
+            saved before that and __cause__ is the failure.
     """
     request.check_files()
     client = create_client()
-
-    directory = Path(output_dir)
-    directory.mkdir(parents=True, exist_ok=True)
 
     if request.spec.deprecated:
         log.warning(
@@ -71,11 +65,13 @@ def generate(request: ImageRequest, output_dir: Path | str = "output") -> list[P
         )
     log.info(_summary(request))
 
+    directory = Path(output_dir)
     files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
     config = _build_config(request, vertexai=bool(client.vertexai))
-    with ExitStack() as stack:
-        contents = _build_contents(request, stack)
-        try:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            contents = _build_contents(request, stack)
             for i in range(request.number):
                 if request.number > 1:
                     log.info("Generating image %d/%d...", i + 1, request.number)
@@ -83,22 +79,21 @@ def generate(request: ImageRequest, output_dir: Path | str = "output") -> list[P
                     model=request.model_id, contents=contents, config=config
                 )
                 files.save_parts(response.parts)
-        except GENERATION_ERRORS as e:
-            # Keep what was already saved reachable by the caller.
-            if not files.saved:
-                raise
-            raise GenerationInterrupted(files.saved, e) from e
+    except _EXPECTED_FAILURES as e:
+        raise GenerationError(str(e), files.saved) from e
 
     if not files.saved:
         log.warning("No images were generated. The model may have declined the request.")
-    return files.saved
+    return list(files.saved)
 
 
-def generate_image(prompt: str, *, output_dir: Path | str = "output", **options: Any) -> list[Path]:
+def generate_image(
+    prompt: str, *, output_dir: Path | str = DEFAULT_OUTPUT_DIR, **options: Any
+) -> list[Path]:
     """Generate images from a text prompt: generate(ImageRequest(prompt, **options), output_dir).
 
     options are the fields of ImageRequest, which documents them. Raises
-    ValueError if one is invalid for the model, and whatever generate() raises.
+    RequestError if one is invalid for the model, and whatever generate() raises.
     """
     return generate(ImageRequest(prompt=prompt, **options), output_dir)
 
@@ -106,7 +101,7 @@ def generate_image(prompt: str, *, output_dir: Path | str = "output", **options:
 def _summary(request: ImageRequest) -> str:
     """What is about to be sent, one option per line."""
     if request.upscale:
-        lines = [f"Upscaling {len(request.inputs)} image(s)..."]
+        lines = [f"Upscaling {len(request.parsed_inputs)} image(s)..."]
     else:
         prompt = request.prompt
         lines = [
@@ -130,8 +125,8 @@ def _summary(request: ImageRequest) -> str:
         lines.append("  Output: layered SVG with raster preview")
     if request.mask is not None:
         lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
-    if request.inputs:
-        lines.append(f"  Inputs: {len(request.inputs)}")
+    if request.parsed_inputs:
+        lines.append(f"  Inputs: {len(request.parsed_inputs)}")
     return "\n".join(lines)
 
 
@@ -152,11 +147,11 @@ def _build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateCon
         ),
         temperature=request.temperature,
     )
-    needs_new_fields = (
+    uses_preview_fields = (
         request.transparent or request.svg or request.upscale or request.mask is not None
     )
-    if needs_new_fields and not vertexai:
-        config.http_options = types.HttpOptions(api_version=_NEW_IMAGE_FIELDS_API_VERSION)
+    if uses_preview_fields and not vertexai:
+        config.http_options = types.HttpOptions(api_version=_PREVIEW_API_VERSION)
     if request.thinking_level is not None:
         config.thinking_config = types.ThinkingConfig(
             thinking_level=types.ThinkingLevel[request.thinking_level.upper()]
@@ -172,7 +167,7 @@ def _build_contents(request: ImageRequest, stack: ExitStack) -> list[types.PartU
     Reference images are opened on stack, which closes them when it exits.
     """
     contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
-    inputs = request.inputs
+    inputs = request.parsed_inputs
     if request.mask_edit is not None:
         contents.extend(_mask_edit_parts(*request.mask_edit))
         inputs = inputs[1:]

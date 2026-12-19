@@ -9,6 +9,7 @@ description = "Generate images using Google's Gemini Nano Banana models"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["gemini", "image-generation", "ai", "google"]
 dependencies = [
     "google-genai>=3.9.0",
@@ -24,7 +25,7 @@ gemini-imageinfo = "gemini_imagegen.info:main"
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0.0",
-    "ruff>=0.1.0",
+    "ruff>=0.16",
     "mypy>=1.10",
 ]
 
@@ -52,10 +53,12 @@ select = [
 ]
 ignore = [
     "ANN401",              # **options passed straight through are Any on purpose
-    "N818",                # GenerationInterrupted reads better without an Error suffix
 ]
 
 [tool.ruff.lint.per-file-ignores]
 "gemini_imagegen/cli.py" = ["T20"]
 "gemini_imagegen/info.py" = ["T20"]
 "tests/*" = ["ANN"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["gemini_imagegen", "helpers"]

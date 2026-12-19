@@ -2,9 +2,10 @@
 
 import io
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from google.genai import types
 from PIL import Image, UnidentifiedImageError
@@ -45,36 +46,53 @@ def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
     return buffer.getvalue()
 
 
-_Encoder = Callable[[Image.Image, Mapping[str, str]], bytes]
+class _Format(NamedTuple):
+    extension: str
+    encode: Callable[[Image.Image, Mapping[str, str]], bytes]
 
-# Output format -> (file extension, encoder). The one place to add a format;
-# only PNG carries the request's metadata.
+
+# The one place to add an output format; only PNG carries the request's metadata.
 # 'jpeg' is produced by converting the returned image locally: the SDK rejects
 # ImageConfig.image_output_options (native JPEG output) outside Gemini
 # Enterprise Agent Platform mode, so it is unavailable with an API key
 # (verified December 2026).
-_FORMATS: dict[str, tuple[str, _Encoder]] = {
-    "png": ("png", _encode_png),
-    "webp": ("webp", _encode_webp),
-    "jpeg": ("jpg", _encode_jpeg),
+_FORMATS = {
+    "png": _Format("png", _encode_png),
+    "webp": _Format("webp", _encode_webp),
+    "jpeg": _Format("jpg", _encode_jpeg),
 }
 OUTPUT_FORMATS = list(_FORMATS)
+DEFAULT_OUTPUT_FORMAT = "png"
 
 
 def encode_image(
     image: Image.Image, output_format: str, metadata: Mapping[str, str]
 ) -> tuple[str, bytes]:
     """Encode image as output_format (a key of OUTPUT_FORMATS): (file extension, bytes)."""
-    extension, encoder = _FORMATS[output_format]
-    return extension, encoder(image, metadata)
+    chosen = _FORMATS[output_format]
+    return chosen.extension, chosen.encode(image, metadata)
+
+
+def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
+    """(data, MIME type) of each image among a response's parts.
+
+    The model's thoughts are skipped, and anything it says is logged.
+    """
+    for part in parts or ():
+        if part.thought:
+            continue
+        if part.text:
+            log.info("Model response: %s", part.text)
+        elif part.inline_data is not None and part.inline_data.data is not None:
+            yield part.inline_data.data, part.inline_data.mime_type or ""
 
 
 class OutputFiles:
     """The files one run writes: it names them, numbers them and never overwrites one.
 
-    Files are named gemini_<start time>_<number>.<extension>. saved lists
-    each path as soon as it is written, so it stays accurate if a later
-    response fails.
+    Files are named gemini_<run>_<number>.<extension>, where <run> is the
+    time the run started. saved lists each path as soon as it is written, so
+    it stays accurate if a later response fails.
     """
 
     def __init__(
@@ -101,23 +119,13 @@ class OutputFiles:
         preview, and the pair shares one file number. A part that is not a
         readable image is skipped with a warning.
         """
-        svg_awaiting_preview = False
-        for part in parts or ():
-            if part.thought:
-                continue
-            if part.text is not None:
-                log.info("Model response: %s", part.text)
-                continue
-            if part.inline_data is None or part.inline_data.data is None:
-                continue
-            data = part.inline_data.data
-            mime_type = part.inline_data.mime_type or ""
+        svg_awaits_preview = False
+        for data, mime_type in _returned_images(parts):
             if mime_type.startswith(SVG_MIME_TYPE):
                 self._count += 1
-                log.info("Saved: %s", self._write(self._count, "svg", data))
-                svg_awaiting_preview = True
+                self._write("svg", data)
+                svg_awaits_preview = True
                 continue
-
             try:
                 extension, encoded = self._encode(data, mime_type)
             except UnidentifiedImageError:
@@ -125,20 +133,20 @@ class OutputFiles:
                     "Skipped a returned part of type '%s' that is not a readable image.", mime_type
                 )
                 continue
-            if svg_awaiting_preview:
-                svg_awaiting_preview = False
-                log.info("Saved: %s (SVG preview)", self._write(self._count, extension, encoded))
-                continue
-            if self._svg:
-                log.warning("The model returned no SVG for this image, only a raster image.")
-            self._count += 1
-            log.info("Saved: %s", self._write(self._count, extension, encoded))
+            if svg_awaits_preview:
+                svg_awaits_preview = False
+                self._write(extension, encoded, note=" (SVG preview)")
+            else:
+                if self._svg:
+                    log.warning("The model returned no SVG for this image, only a raster image.")
+                self._count += 1
+                self._write(extension, encoded)
 
     def _encode(self, data: bytes, mime_type: str) -> tuple[str, bytes]:
         """One returned raster image in the run's output format: (file extension, bytes)."""
         if self._format == "jpeg" and mime_type.startswith(JPEG_MIME_TYPE):
             # The model already returned JPEG: keep its bytes instead of re-encoding.
-            return _FORMATS["jpeg"][0], data
+            return _FORMATS["jpeg"].extension, data
         with Image.open(io.BytesIO(data)) as image:
             output_format = self._format
             if output_format == "webp" and max(image.size) > WEBP_MAX_DIMENSION:
@@ -151,21 +159,29 @@ class OutputFiles:
                 output_format = "png"
             return encode_image(image, output_format, self._metadata)
 
-    def _write(self, number: int, extension: str, data: bytes) -> Path:
-        """Write a new file and record it.
+    def _run(self) -> str:
+        return self._timestamp if self._attempt == 1 else f"{self._timestamp}-{self._attempt}"
 
-        The file is created exclusively. If the name is taken (another run
-        started in the same second), this run moves on to a suffixed start
-        time, gemini_<start time>-2_..., and tries again.
+    def _write(self, extension: str, data: bytes, note: str = "") -> None:
+        """Write the current number's file with this extension, and record it.
+
+        Before its first file, the run settles on a name no earlier run has
+        used: if one started in the same second, <run> gains a suffix, -2,
+        -3 and so on. Every file is then created exclusively, so a run that
+        takes the same name at the same moment still cannot overwrite this
+        one's files; the loser of that race moves on to the next suffix.
         """
+        if not self.saved:
+            while any(self._directory.glob(f"gemini_{self._run()}_*")):
+                self._attempt += 1
         while True:
-            run = self._timestamp if self._attempt == 1 else f"{self._timestamp}-{self._attempt}"
-            path = self._directory / f"gemini_{run}_{number}.{extension}"
+            path = self._directory / f"gemini_{self._run()}_{self._count}.{extension}"
             try:
                 with path.open("xb") as new_file:
                     new_file.write(data)
             except FileExistsError:
                 self._attempt += 1
                 continue
-            self.saved.append(path)
-            return path
+            break
+        self.saved.append(path)
+        log.info("Saved: %s%s", path, note)

@@ -1,54 +1,60 @@
-"""Tests for gemini-imagegen and gemini-imageinfo CLIs."""
+"""The gemini-imagegen and gemini-imageinfo command lines."""
 
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx2
 import pytest
-from google.genai import errors as genai_errors
-from helpers import fake_client
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-from gemini_imagegen import cli, core, info
-from gemini_imagegen.request import ImageRequest
+from gemini_imagegen import (
+    CredentialsError,
+    GenerationError,
+    ImageRequest,
+    RequestError,
+    __version__,
+    cli,
+    info,
+)
 
 
-def _run_cli(monkeypatch, argv):
-    monkeypatch.setattr("sys.argv", ["gemini-imagegen", *argv])
-    with pytest.raises(SystemExit) as exc:
-        cli.main()
-    return exc.value.code
+def run(argv):
+    """The exit status of gemini-imagegen argv, however it exits."""
+    try:
+        return cli.main(argv)
+    except SystemExit as exit_:
+        return exit_.code
 
 
-def test_cli_positional_prompt_forwards_arguments(monkeypatch, tmp_path):
-    out_file = tmp_path / "gemini_1.png"
-    with patch.object(cli, "generate", return_value=[out_file]) as mock_gen:
-        code = _run_cli(
-            monkeypatch,
-            [
-                "A mountain at dawn",
-                "--model",
-                "nb21",
-                "--aspect",
-                "16:9",
-                "--image-size",
-                "2K",
-                "-n",
-                "2",
-                "-t",
-                "1.1",
-                "--format",
-                "webp",
-                "--thinking",
-                "high",
-                "--search",
-                "-o",
-                str(tmp_path),
-            ],
-        )
+@pytest.fixture
+def generate(tmp_path):
+    """cli.generate replaced by a mock that reports one saved file."""
+    with patch.object(cli, "generate", return_value=[tmp_path / "gemini_1.png"]) as mock:
+        yield mock
 
-    assert code == 0
+
+def sent(generate):
+    """The request the CLI passed to generate()."""
+    generate.assert_called_once()
+    return generate.call_args.args[0]
+
+
+def test_options_become_a_request(generate, tmp_path):
+    argv = [
+        "A mountain at dawn",
+        *("--model", "nb21"),
+        *("--aspect", "16:9"),
+        *("--image-size", "2K"),
+        *("-n", "2"),
+        *("-t", "1.1"),
+        *("--format", "webp"),
+        *("--thinking", "HIGH"),
+        "--search",
+        *("-o", str(tmp_path)),
+    ]
+    assert run(argv) == 0
     request = ImageRequest(
         prompt="A mountain at dawn",
         model="nb21",
@@ -60,157 +66,123 @@ def test_cli_positional_prompt_forwards_arguments(monkeypatch, tmp_path):
         thinking_level="high",
         google_search=True,
     )
-    mock_gen.assert_called_once_with(request, str(tmp_path))
+    generate.assert_called_once_with(request, tmp_path)
 
 
-def test_cli_forwards_transparent_and_svg(monkeypatch, tmp_path):
-    with patch.object(cli, "generate", return_value=[tmp_path / "a.svg"]) as mock_gen:
-        code = _run_cli(monkeypatch, ["A logo", "--transparent", "--svg"])
-    assert code == 0
-    assert mock_gen.call_args.args[0].transparent is True
-    assert mock_gen.call_args.args[0].svg is True
+def test_defaults_match_the_librarys(generate):
+    assert run(["A cat"]) == 0
+    generate.assert_called_once_with(ImageRequest("A cat"), Path("output"))
 
 
-def test_cli_forwards_custom_dimensions_without_aspect(monkeypatch, tmp_path):
-    with patch.object(cli, "generate", return_value=[tmp_path / "a.png"]) as mock_gen:
-        code = _run_cli(monkeypatch, ["A thumbnail", "--image-size", "1280x720"])
-    assert code == 0
-    assert mock_gen.call_args.args[0].image_size == "1280x720"
-    assert mock_gen.call_args.args[0].aspect_ratio is None
+def test_transparent_and_svg(generate):
+    assert run(["A logo", "--transparent", "--svg"]) == 0
+    assert sent(generate).transparent is True
+    assert sent(generate).svg is True
 
 
-def test_cli_rejects_malformed_image_size(monkeypatch, capsys):
-    with patch.object(cli, "generate") as mock_gen:
-        code = _run_cli(monkeypatch, ["A cat", "--image-size", "1024X768"])
-    assert code == 2
+def test_custom_dimensions(generate):
+    assert run(["A thumbnail", "--image-size", "1280x720"]) == 0
+    assert sent(generate).image_size == "1280x720"
+    assert sent(generate).aspect_ratio is None
+
+
+def test_malformed_image_size_is_a_usage_error(generate, capsys):
+    assert run(["A cat", "--image-size", "1024X768"]) == 2
     assert "WIDTHxHEIGHT" in capsys.readouterr().err
-    mock_gen.assert_not_called()
+    generate.assert_not_called()
 
 
-def test_cli_forwards_jpeg_format(monkeypatch, tmp_path):
-    with patch.object(cli, "generate", return_value=[tmp_path / "a.jpg"]) as mock_gen:
-        code = _run_cli(monkeypatch, ["A cat", "--format", "jpeg"])
-    assert code == 0
-    assert mock_gen.call_args.args[0].output_format == "jpeg"
-
-
-def test_cli_forwards_mask_and_url_input(monkeypatch, tmp_path):
+@pytest.mark.parametrize("flag", ["--input", "--image", "-i"])
+def test_inputs_and_mask(generate, flag):
     url = "https://www.youtube.com/watch?v=abc123"
-    with patch.object(cli, "generate", return_value=[tmp_path / "a.png"]) as mock_gen:
-        code = _run_cli(
-            monkeypatch, ["Add a balloon", "-i", "photo.jpg", "-i", url, "--mask", "sky.png"]
-        )
-    assert code == 0
-    assert mock_gen.call_args.args[0].images == ("photo.jpg", url)
-    assert mock_gen.call_args.args[0].mask == Path("sky.png")
-    assert mock_gen.call_args.args[0].upscale is False
+    assert run(["Add a balloon", flag, "photo.jpg", flag, url, "--mask", "sky.png"]) == 0
+    assert sent(generate).inputs == ("photo.jpg", url)
+    assert sent(generate).mask == Path("sky.png")
 
 
-def test_cli_upscale_needs_no_prompt(monkeypatch, tmp_path):
-    with patch.object(cli, "generate", return_value=[tmp_path / "a.png"]) as mock_gen:
-        code = _run_cli(monkeypatch, ["--upscale", "-i", "photo.jpg", "--image-size", "4K"])
-    assert code == 0
-    assert mock_gen.call_args.args[0].prompt == ""
-    assert mock_gen.call_args.args[0].upscale is True
-    assert mock_gen.call_args.args[0].aspect_ratio is None
+def test_upscale_needs_no_prompt(generate):
+    assert run(["--upscale", "-i", "photo.jpg", "--image-size", "4K"]) == 0
+    assert sent(generate).prompt == ""
+    assert sent(generate).upscale is True
 
 
-def test_cli_upscale_rejects_prompt(monkeypatch, capsys):
-    with patch.object(cli, "generate") as mock_gen:
-        code = _run_cli(monkeypatch, ["--upscale", "-i", "photo.jpg", "Make it sharper"])
-    assert code == 2
+def test_upscale_with_a_prompt_is_a_usage_error(generate, capsys):
+    assert run(["--upscale", "-i", "photo.jpg", "Make it sharper"]) == 2
     assert "--upscale takes no prompt" in capsys.readouterr().err
-    mock_gen.assert_not_called()
+    generate.assert_not_called()
 
 
-def test_cli_reads_prompt_from_file(monkeypatch, tmp_path):
+# --- the prompt ---
+
+
+def test_prompt_is_read_from_a_file(generate, tmp_path):
     prompt_file = tmp_path / "prompt.txt"
-    prompt_file.write_text("  A serene garden  \n")
-
-    with patch.object(cli, "generate", return_value=[tmp_path / "out.png"]) as mock_gen:
-        code = _run_cli(monkeypatch, ["-f", str(prompt_file)])
-
-    assert code == 0
-    assert mock_gen.call_args.args[0].prompt == "A serene garden"
+    prompt_file.write_text("  Un jardin serein, à l'aube  \n", encoding="utf-8")
+    assert run(["-f", str(prompt_file)]) == 0
+    assert sent(generate).prompt == "Un jardin serein, à l'aube"
 
 
-def test_cli_rejects_both_prompt_and_file(monkeypatch, tmp_path, capsys):
+def test_prompt_and_file_together_are_a_usage_error(tmp_path, capsys):
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text("From file")
-
-    code = _run_cli(monkeypatch, ["-f", str(prompt_file), "Inline prompt"])
-
-    assert code == 2
+    assert run(["-f", str(prompt_file), "Inline prompt"]) == 2
     assert "Cannot specify both" in capsys.readouterr().err
 
 
-def test_cli_rejects_missing_prompt(monkeypatch, capsys):
-    code = _run_cli(monkeypatch, [])
-    assert code == 2
+@pytest.mark.parametrize("argv", [[], ["   "]])
+def test_missing_or_blank_prompt_is_a_usage_error(argv, capsys):
+    assert run(argv) == 2
     assert "Either provide a prompt" in capsys.readouterr().err
 
 
-def test_cli_rejects_whitespace_only_prompt(monkeypatch, capsys):
-    code = _run_cli(monkeypatch, ["   "])
-    assert code == 2
-    assert "Either provide a prompt" in capsys.readouterr().err
+def test_prompt_file_that_cannot_be_read_is_a_usage_error(tmp_path, capsys):
+    not_text = tmp_path / "binary.txt"
+    not_text.write_bytes(b"\xff\xfe\x00bad")
+    for unreadable in (tmp_path / "missing.txt", tmp_path, not_text):
+        assert run(["-f", str(unreadable)]) == 2
+        assert f"Cannot read --file {unreadable}" in capsys.readouterr().err
 
 
-def test_cli_missing_prompt_file_exits_nonzero(monkeypatch, tmp_path, capsys):
-    code = _run_cli(monkeypatch, ["-f", str(tmp_path / "missing.txt")])
-    assert code == 1
-    assert "File not found" in capsys.readouterr().err
-
-
-def test_cli_empty_prompt_file_exits_nonzero(monkeypatch, tmp_path, capsys):
+def test_empty_prompt_file_is_a_usage_error(tmp_path, capsys):
     empty = tmp_path / "empty.txt"
     empty.write_text("   \n")
-    code = _run_cli(monkeypatch, ["-f", str(empty)])
-    assert code == 1
-    assert "File is empty" in capsys.readouterr().err
+    assert run(["-f", str(empty)]) == 2
+    assert "is empty" in capsys.readouterr().err
 
 
-def test_cli_exits_1_when_no_images_saved(monkeypatch):
-    with patch.object(cli, "generate", return_value=[]):
-        code = _run_cli(monkeypatch, ["A cat"])
-    assert code == 1
+# --- outcomes ---
 
 
-def test_cli_exits_1_on_value_error(monkeypatch, capsys):
-    with patch.object(cli, "generate", side_effect=ValueError("bad arg")):
-        code = _run_cli(monkeypatch, ["A cat"])
-    assert code == 1
-    assert "Error: bad arg" in capsys.readouterr().err
+def test_exit_status_is_1_when_nothing_was_saved(generate):
+    generate.return_value = []
+    assert run(["A cat"]) == 1
+
+
+def test_invalid_option_is_reported_without_generating(generate, capsys):
+    assert run(["A cat", "--model", "flash", "--thinking", "high"]) == 1
+    assert "Error: Thinking levels are not supported" in capsys.readouterr().err
+    generate.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("error", "text"),
-    [
-        (
-            genai_errors.ClientError(
-                400, {"error": {"code": 400, "message": "bad thing", "status": "INVALID_ARGUMENT"}}
-            ),
-            "bad thing",
-        ),
-        (httpx2.ConnectError("connection refused"), "connection refused"),
-        (PermissionError("cannot write output"), "cannot write output"),
-    ],
+    "error", [RequestError("Image not found: x.png"), CredentialsError("No credentials found.")]
 )
-def test_cli_reports_expected_failures_in_one_line(monkeypatch, capsys, error, text):
-    with patch.object(cli, "generate", side_effect=error):
-        code = _run_cli(monkeypatch, ["A cat"])
-    assert code == 1
-    err = capsys.readouterr().err
-    assert err.startswith("Error generating image:")
-    assert text in err
+def test_errors_before_sending_are_reported_in_one_line(generate, capsys, error):
+    generate.side_effect = error
+    assert run(["A cat"]) == 1
+    assert capsys.readouterr().err == f"Error: {error}\n"
 
 
-def test_cli_lists_files_saved_before_a_failure(monkeypatch, tmp_path, capsys):
+def test_failed_run_is_reported_in_one_line(generate, capsys):
+    generate.side_effect = GenerationError("503 overloaded")
+    assert run(["A cat"]) == 1
+    assert capsys.readouterr().err == "Error generating image: 503 overloaded\n"
+
+
+def test_files_saved_before_a_failure_are_listed(generate, tmp_path, capsys):
     saved = [tmp_path / "gemini_1.png", tmp_path / "gemini_2.png"]
-    error = cli.GenerationInterrupted(saved, RuntimeError("503 overloaded"))
-    with patch.object(cli, "generate", side_effect=error):
-        code = _run_cli(monkeypatch, ["A cat", "-n", "3"])
-    assert code == 1
+    generate.side_effect = GenerationError("503 overloaded", saved)
+    assert run(["A cat", "-n", "3"]) == 1
     err = capsys.readouterr().err
     assert "Error generating image: 503 overloaded" in err
     assert "2 file(s) were saved before the failure" in err
@@ -218,20 +190,22 @@ def test_cli_lists_files_saved_before_a_failure(monkeypatch, tmp_path, capsys):
     assert str(saved[1]) in err
 
 
-def test_cli_lets_unexpected_errors_propagate(monkeypatch):
-    monkeypatch.setattr("sys.argv", ["gemini-imagegen", "A cat"])
-    with (
-        patch.object(cli, "generate", side_effect=RuntimeError("a bug")),
-        pytest.raises(RuntimeError, match="a bug"),
-    ):
-        cli.main()
+def test_interrupt_exits_130_without_a_traceback(generate, capsys):
+    generate.side_effect = KeyboardInterrupt
+    assert run(["A cat"]) == 130
+    assert "Interrupted." in capsys.readouterr().err
 
 
-def test_cli_prints_progress_and_sends_warnings_to_stderr(monkeypatch, tmp_path, capsys):
-    client, calls = fake_client()
-    with patch.object(core, "create_client", return_value=client):
-        code = _run_cli(monkeypatch, ["A cat", "--model", "flash", "-o", str(tmp_path)])
-    assert code == 0
+@pytest.mark.parametrize("bug", [RuntimeError("a bug"), ValueError("a bug")])
+def test_bugs_keep_their_traceback(generate, bug):
+    generate.side_effect = bug
+    with pytest.raises(type(bug), match="a bug"):
+        cli.main(["A cat"])
+
+
+def test_progress_goes_to_stdout_and_warnings_to_stderr(fake_api, tmp_path, capsys):
+    calls = fake_api()
+    assert run(["A cat", "--model", "flash", "-o", str(tmp_path)]) == 0
     assert calls[0]["contents"] == ["A cat"]
     captured = capsys.readouterr()
     assert "Generating 1 image(s)..." in captured.out
@@ -242,60 +216,44 @@ def test_cli_prints_progress_and_sends_warnings_to_stderr(monkeypatch, tmp_path,
     assert captured.err.count("\n") == 1
 
 
-def test_cli_reports_an_invalid_option_without_generating(monkeypatch, capsys):
-    with patch.object(cli, "generate") as mock_gen:
-        code = _run_cli(monkeypatch, ["A cat", "--model", "flash", "--thinking", "high"])
-    assert code == 1
-    assert "Error: --thinking is not supported" in capsys.readouterr().err
-    mock_gen.assert_not_called()
+def test_package_runs_as_a_module():
+    result = subprocess.run(
+        [sys.executable, "-m", "gemini_imagegen", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == f"gemini-imagegen {__version__}"
 
 
-# --- gemini-imageinfo CLI tests ---
+# --- gemini-imageinfo ---
 
 
-def test_info_prints_png_metadata(monkeypatch, tmp_path, capsys):
+def test_info_prints_the_embedded_options(tmp_path, capsys):
     img_path = tmp_path / "meta.png"
     meta = PngInfo()
     meta.add_text("prompt", "a teapot")
     meta.add_text("image_size", "4K")
-    Image.new("RGB", (4, 4), "white").save(img_path, pnginfo=meta)
+    Image.new("RGB", (4, 4), "white").save(img_path, pnginfo=meta, dpi=(72, 72))
 
-    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(img_path)])
-    info.main()
-
-    out = capsys.readouterr().out
-    assert "prompt: a teapot" in out
-    assert "image_size: 4K" in out
+    assert info.main([str(img_path)]) == 0
+    assert capsys.readouterr().out == "prompt: a teapot\nimage_size: 4K\n"
 
 
-def test_info_handles_image_without_metadata(monkeypatch, tmp_path, capsys):
-    img_path = tmp_path / "plain.png"
+def test_info_on_an_image_without_metadata(tmp_path, capsys):
+    img_path = tmp_path / "plain.jpg"
     Image.new("RGB", (4, 4), "white").save(img_path)
-
-    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(img_path)])
-    with pytest.raises(SystemExit) as exc:
-        info.main()
-
-    assert exc.value.code == 0
-    assert "No metadata found." in capsys.readouterr().out
+    assert info.main([str(img_path)]) == 0
+    assert capsys.readouterr().out == "No metadata found.\n"
 
 
-def test_info_missing_file_exits_1(monkeypatch, tmp_path, capsys):
-    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(Path(tmp_path) / "nope.png")])
-    with pytest.raises(SystemExit) as exc:
-        info.main()
-
-    assert exc.value.code == 1
+def test_info_missing_file(tmp_path, capsys):
+    assert info.main([str(tmp_path / "nope.png")]) == 1
     assert "File not found" in capsys.readouterr().err
 
 
-def test_info_invalid_image_exits_1(monkeypatch, tmp_path, capsys):
+def test_info_file_that_is_not_an_image(tmp_path, capsys):
     bad = tmp_path / "not_an_image.png"
     bad.write_text("garbage")
-
-    monkeypatch.setattr("sys.argv", ["gemini-imageinfo", str(bad)])
-    with pytest.raises(SystemExit) as exc:
-        info.main()
-
-    assert exc.value.code == 1
+    assert info.main([str(bad)]) == 1
     assert "Error opening image" in capsys.readouterr().err

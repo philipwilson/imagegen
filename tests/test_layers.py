@@ -1,6 +1,7 @@
 """The modules that hold the rules stay clear of the SDK, the network and each other's files."""
 
 import ast
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,19 +9,22 @@ import pytest
 import gemini_imagegen
 
 PACKAGE = Path(gemini_imagegen.__file__).parent
-# What each may import from this package; none of them may import the SDK.
-RULES = {
-    "errors": {"result"},
-    "result": set(),
-    "models": set(),
-    "inputs": {"errors"},
-    "formats": {"_images"},
-    "request": {"errors", "formats", "inputs", "models"},
+# What each may import from this package, and from outside the standard
+# library: only formats.py, for its encoders, imports anything from outside.
+RULES: dict[str, tuple[set[str], set[str]]] = {
+    "errors": ({"result"}, set()),
+    "result": (set(), set()),
+    "models": (set(), set()),
+    "inputs": ({"errors"}, set()),
+    "formats": (set(), {"PIL"}),
+    "request": ({"errors", "formats", "inputs", "models"}, set()),
 }
+# Reading, writing, the network and printing are for the other modules.
+OFF_LIMITS = {"logging", "os", "shutil", "tempfile", "socket", "urllib", "http", "subprocess"}
 
 
 def _imports(module):
-    """(this package's modules, other packages) that the module imports."""
+    """(this package's modules, other top-level modules) that the module imports."""
     own, others = set(), set()
     for node in ast.walk(ast.parse((PACKAGE / f"{module}.py").read_text(encoding="utf-8"))):
         if isinstance(node, ast.ImportFrom) and node.level:
@@ -35,5 +39,7 @@ def _imports(module):
 @pytest.mark.parametrize("module", RULES)
 def test_a_module_of_rules_imports_only_what_it_may(module):
     own, others = _imports(module)
-    assert own <= RULES[module]
-    assert "google" not in others
+    may_import, third_party = RULES[module]
+    assert own <= may_import
+    assert others - sys.stdlib_module_names <= third_party
+    assert not others & OFF_LIMITS

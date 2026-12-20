@@ -1,0 +1,7 @@
+# The actions in checks.yml are pinned to commits, which nothing else moves forward.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

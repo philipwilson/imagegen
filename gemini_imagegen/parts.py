@@ -59,13 +59,12 @@ def input_part(item: Input) -> types.Part:
             file_data = types.FileData(file_uri=url, mime_type=_YOUTUBE_MIME_TYPE)
             return types.Part(file_data=file_data)
         case ImageFile(path):
-            return types.Part(inline_data=_image_blob(path))
+            data, mime_type = _sent_image(path)
         case PdfFile(path):
-            blob = types.Blob(data=_read(path, "PDF"), mime_type=_PDF_MIME_TYPE)
-            return types.Part(inline_data=blob)
+            data, mime_type = _read(path, "PDF"), _PDF_MIME_TYPE
         case VideoFile(path, mime_type):
-            blob = types.Blob(data=_read(path, "video"), mime_type=mime_type)
-            return types.Part(inline_data=blob)
+            data = _read(path, "video")
+    return types.Part(inline_data=types.Blob(data=data, mime_type=mime_type))
 
 
 def mask_edit_parts(base_path: Path, mask_path: Path) -> tuple[types.Part, types.Part]:
@@ -73,39 +72,42 @@ def mask_edit_parts(base_path: Path, mask_path: Path) -> tuple[types.Part, types
 
     Raises RequestError if the pair breaks a rule the API enforces: the base
     image is opaque, and the mask is a PNG with the base image's pixel
-    dimensions and some white in it.
+    dimensions and some white in it. A HEIC or HEIF base image cannot be
+    opened here, so what the mask is checked against is left to the API.
     """
     base, base_size = _base_image_part(base_path)
     return base, _mask_part(mask_path, base_size)
 
 
-def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int]]:
-    """The image a mask edit changes, and its size as displayed, which its mask must have."""
-    data = _read(path, "image")
-    mime_type = _own_mime_type(data)
-    if mime_type in _HEIF_MIME_TYPES.values():
-        raise RequestError(
-            f"The base image of a mask edit cannot be a HEIC or HEIF file: {path}. Its size "
-            "cannot be read here to check the mask against; convert it to JPEG or PNG"
-        )
-    with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
-        has_alpha = "A" in image.getbands() or "transparency" in image.info
-        if has_alpha and _extrema(image.convert("RGBA").getchannel("A"))[0] < 255:
-            raise RequestError(
-                f"The base image has transparent pixels, which mask editing does not accept: {path}"
-            )
-        size = _displayed_size(image)
-        blob = types.Blob(data=data, mime_type=mime_type) if mime_type else _png_copy(image)
+def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int] | None]:
+    """The image a mask edit changes, and its size as displayed, which its mask must have.
+
+    The size is None for a HEIC or HEIF photo, which Pillow does not read: the
+    Gemini API took one as the base image (verified December 2026) and makes
+    the checks itself.
+    """
+    data, mime_type = _sent_image(path)
+    size = None
+    if mime_type not in _HEIF_MIME_TYPES.values():
+        with _decoded(data, path, "image") as image:
+            has_alpha = "A" in image.getbands() or "transparency" in image.info
+            if has_alpha and _extrema(image.convert("RGBA").getchannel("A"))[0] < 255:
+                raise RequestError(
+                    "The base image has transparent pixels, which mask editing does not "
+                    f"accept: {path}"
+                )
+            size = _displayed_size(image)
+    blob = types.Blob(data=data, mime_type=mime_type)
     return _labelled(blob, types.ImageReferenceType.BASE_IMAGE), size
 
 
-def _mask_part(path: Path, base_size: tuple[int, int]) -> types.Part:
-    """The mask of a mask edit on an image of base_size."""
+def _mask_part(path: Path, base_size: tuple[int, int] | None) -> types.Part:
+    """The mask of a mask edit on an image of base_size, if that is known."""
     data = _read(path, "mask")
     with _decoded(data, path, "mask") as mask:
         if mask.format != "PNG":
             raise RequestError(f"The mask must be a PNG file, got {mask.format}: {path}")
-        if mask.size != base_size:
+        if base_size is not None and mask.size != base_size:
             raise RequestError(
                 f"The mask is {mask.width}x{mask.height} but the base image is "
                 f"{base_size[0]}x{base_size[1]}; they must match exactly"
@@ -141,20 +143,26 @@ def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Ima
     try:
         with Image.open(io.BytesIO(data)) as image:
             yield image
+    except RequestError:
+        # Raised by the block itself, about an image that was read.
+        raise
     except UnidentifiedImageError as e:
         raise RequestError(f"Cannot read {noun} {path}: it is not an image.{hint}") from e
     except UNREADABLE_IMAGE as e:
         raise RequestError(f"Cannot read {noun} {path}: {e}") from e
 
 
-def _image_blob(path: Path) -> types.Blob:
-    """The file's own bytes, or a PNG copy if its format is not one sent as it is."""
+def _sent_image(path: Path) -> tuple[bytes, str]:
+    """(bytes, MIME type) an image file is sent as: its own, or a PNG copy's.
+
+    The copy is for a format that is not sent as it is.
+    """
     data = _read(path, "image")
     mime_type = _own_mime_type(data)
     if mime_type is not None:
-        return types.Blob(data=data, mime_type=mime_type)
+        return data, mime_type
     with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
-        return _png_copy(image)
+        return _png_copy(image), "image/png"
 
 
 def _own_mime_type(data: bytes) -> str | None:
@@ -177,21 +185,18 @@ def _displayed_size(image: Image.Image) -> tuple[int, int]:
     return image.size
 
 
-def _png_copy(image: Image.Image) -> types.Blob:
+def _png_copy(image: Image.Image) -> bytes:
     """image re-encoded as a PNG, for a format that is not sent as it is."""
     # The copy has no EXIF data, so it is turned the way the original is displayed.
-    copy = ImageOps.exif_transpose(image)
+    copy = ImageOps.exif_transpose(image) or image  # older Pillow declares it may give None
     if copy.mode not in _PNG_MODES:
         copy = copy.convert("RGBA" if "A" in copy.getbands() else "RGB")
     buffer = io.BytesIO()
     copy.save(buffer, format="PNG")
-    return types.Blob(data=buffer.getvalue(), mime_type="image/png")
+    return buffer.getvalue()
 
 
-def _extrema(band: Image.Image) -> tuple[float, float]:
-    """(lowest, highest) pixel value of a single-band image."""
-    lowest, highest = band.getextrema()
-    # Pillow returns a pair per band; with one band, the pair itself.
-    assert isinstance(lowest, (int, float))
-    assert isinstance(highest, (int, float))
-    return lowest, highest
+def _extrema(band: Image.Image) -> tuple[int, int]:
+    """(lowest, highest) pixel value of an 8-bit single-band image."""
+    present = [value for value, count in enumerate(band.histogram()) if count]
+    return present[0], present[-1]

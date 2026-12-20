@@ -72,9 +72,10 @@ def test_the_first_api_key_variable_that_is_set_wins(monkeypatch, variables, exp
     mock_client.assert_called_once_with(api_key=f"key-from-{expected}", http_options=ANY)
 
 
-def test_create_client_forces_vertex_when_env_set(monkeypatch):
+@pytest.mark.parametrize("yes", ["true", "TRUE", "1"])
+def test_create_client_forces_vertex_when_env_set(monkeypatch, yes):
     monkeypatch.setenv("GOOGLE_GENERATIVE_AI_API_KEY", "test-key")
-    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", yes)
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-proj")
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
     fake_creds = object()

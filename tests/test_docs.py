@@ -1,13 +1,19 @@
 """The README keeps up with the model table and the command line."""
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
+import gemini_imagegen
 from gemini_imagegen import cli, models
+from tests.helpers import fake_client
 
-README = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+ROOT = Path(__file__).parent.parent
+README = (ROOT / "README.md").read_text(encoding="utf-8")
+PYTHON_EXAMPLES = re.findall(r"^```python\n(.*?)^```", README, re.DOTALL | re.MULTILINE)
 
 
 def _capability_row(alias):
@@ -53,3 +59,29 @@ def test_readme_documents_every_option():
     assert len(options) > 10
     missing = [option for option in options if f"`{option}`" not in README]
     assert missing == []
+
+
+def test_the_changelog_has_a_section_for_the_version():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert re.search(
+        rf"^## {re.escape(project['version'])} \(\d{{4}}-\d\d-\d\d\)$", changelog, re.M
+    )
+
+
+@pytest.mark.parametrize("example", PYTHON_EXAMPLES, ids=lambda example: example.splitlines()[0])
+def test_the_readmes_python_examples_run(example, tmp_path, monkeypatch, fake_api):
+    """Each example runs as written, against a fake client and files of the names it uses."""
+    monkeypatch.chdir(tmp_path)
+    fake_api()
+    monkeypatch.setattr(gemini_imagegen, "create_client", lambda: fake_client()[0])
+    Image.new("RGB", (8, 8), "blue").save("photo.jpg")
+    Image.new("L", (8, 8), 255).save("sky.png")
+    Path("talk.mp4").write_bytes(b"a video")
+    Path("output").mkdir()
+    Image.new("RGB", (8, 8), "red").save("output/gemini_20261219_123456_1.png")
+    exec(compile(example, "README.md", "exec"), {})
+
+
+def test_the_readme_has_python_examples_to_run():
+    assert len(PYTHON_EXAMPLES) >= 3

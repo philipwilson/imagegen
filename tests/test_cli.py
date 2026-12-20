@@ -173,6 +173,22 @@ def test_a_prompt_of_several_lines_is_summarised_on_one(generate, capsys):
     assert sent(generate).prompt == "A cat\n  on a mat\n"
 
 
+@pytest.mark.usefixtures("generate")
+def test_a_long_prompt_is_cut_to_80_characters_in_the_summary(capsys):
+    assert run(["a" * 80]) == 0
+    assert f"  Prompt: {'a' * 80}\n" in capsys.readouterr().out
+    assert run(["a" * 81]) == 0
+    assert f"  Prompt: {'a' * 80}...\n" in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("generate")
+def test_the_summary_names_a_format_that_was_asked_for(capsys):
+    assert run(["A cat"]) == 0
+    assert "Format" not in capsys.readouterr().out
+    assert run(["A cat", "--format", "webp"]) == 0
+    assert "  Format: WEBP\n" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("option", "given", "stored"),
     [("--model", "NB21", "nb21"), ("--format", "PNG", "png"), ("--thinking", "High", "high")],

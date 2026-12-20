@@ -29,8 +29,9 @@ class GenerationResult:
     """What a run came to.
 
     Attributes:
-        responses: One outcome for each request sent (ImageRequest.number of
-            them), in order.
+        responses: One outcome for each response received, in order:
+            ImageRequest.number of them from a run that finished. A run that
+            failed has fewer; see GenerationError.
     """
 
     responses: tuple[ResponseOutcome, ...]

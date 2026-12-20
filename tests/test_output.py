@@ -114,6 +114,40 @@ def test_webp_falls_back_to_png_when_the_image_exceeds_webps_limit(tmp_path, cap
     assert "saving as PNG instead" in caplog.text
 
 
+def test_an_image_of_exactly_webps_limit_is_saved_as_webp(tmp_path):
+    files = OutputFiles(tmp_path, "webp", {})
+    files.save_parts([blob_part(png_bytes(size=(16383, 2)))])
+    assert numbered(files.saved) == ["1.webp"]
+
+
+def test_a_returned_image_is_kept_however_pillow_reports_that_it_cannot_convert_it(
+    tmp_path, monkeypatch, caplog
+):
+    # Pillow reports a broken PNG chunk as a SyntaxError, not an OSError.
+    def broken(*_args, **_kwargs):
+        raise SyntaxError("broken PNG file")
+
+    returned = image_part()
+    monkeypatch.setattr(Image.Image, "save", broken)
+    files = OutputFiles(tmp_path, "webp", {})
+    files.save_parts([returned])
+    assert numbered(files.saved) == ["1.png"]
+    assert files.saved[0].read_bytes() == returned.inline_data.data
+    assert "could not be converted (broken PNG file); saving it as it came" in caplog.text
+
+
+def test_jpeg_is_encoded_at_quality_90(tmp_path):
+    gradient = Image.linear_gradient("L").convert("RGB")
+    buffer = io.BytesIO()
+    gradient.save(buffer, format="PNG")
+    files = OutputFiles(tmp_path, "jpeg", {})
+    files.save_parts([blob_part(buffer.getvalue())])
+    expected = io.BytesIO()
+    gradient.save(expected, format="JPEG", quality=90)
+    with Image.open(files.saved[0]) as img, Image.open(expected) as reference:
+        assert img.quantization == reference.quantization
+
+
 def test_jpeg_shows_what_is_transparent_on_white(tmp_path):
     files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([blob_part(png_bytes((0, 0, 0, 0), mode="RGBA"))])
@@ -277,7 +311,10 @@ def test_the_directory_is_created_and_checked_when_the_files_are_set_up(tmp_path
         OutputFiles(blocker / "out", None, {})
 
 
-def test_a_file_that_cannot_be_written_in_full_is_not_left_behind(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "failure", [OSError(28, "No space left on device"), KeyboardInterrupt("No space left")]
+)
+def test_a_file_that_is_not_written_in_full_is_not_left_behind(tmp_path, monkeypatch, failure):
     files = OutputFiles(tmp_path, None, {})
     real_open = Path.open
 
@@ -287,13 +324,13 @@ def test_a_file_that_cannot_be_written_in_full_is_not_left_behind(tmp_path, monk
 
             def write(data):
                 type(opened).write(opened, data[:3])
-                raise OSError(28, "No space left on device")
+                raise failure
 
             monkeypatch.setattr(opened, "write", write, raising=False)
         return opened
 
     monkeypatch.setattr(Path, "open", open_a_file_that_fills_the_disk)
-    with pytest.raises(OSError, match="No space left"):
+    with pytest.raises(type(failure), match="No space left"):
         files.save_parts([jpeg_part()])
     assert files.saved == ()
     assert list(tmp_path.iterdir()) == []

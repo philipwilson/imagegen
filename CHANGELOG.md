@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A HEIC or HEIF photo can be the base image of a mask edit. It is sent as it is, and whether the mask fits it is left to the API, since its size cannot be read here.
+- The summary `gemini-imagegen` prints names the format asked for with `--format`.
+
+### Fixed
+
+- A damaged input image is reported as an error about that file (a `RequestError`) however the image library reports it; some gave a traceback.
+- A returned image that cannot be converted is saved as it came in those cases too, as promised, where the run used to stop with a traceback.
+- A file whose writing is interrupted (Ctrl-C) is removed, like one whose writing fails, so no partial image is left behind.
+- An unfinished response in `GenerationError.result` keeps what the model said.
+- An empty string as an input is refused; it was taken for the working directory.
+
 ## 0.2.0 (2026-12-20)
 
 What changed since 0.1.0.

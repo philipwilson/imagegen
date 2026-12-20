@@ -31,7 +31,7 @@ class GenerationError(ImagegenError):
     would have returned it: its files are the images saved, often none, and
     its responses the ones received. If the failure came while a response was
     being saved, the files that response did give are a last outcome of their
-    own. __cause__ is the underlying error.
+    own, with what the model said. __cause__ is the underlying error.
     """
 
     def __init__(self, message: str, result: GenerationResult = _NOTHING) -> None:

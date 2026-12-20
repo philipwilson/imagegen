@@ -607,10 +607,11 @@ def _load_api_key_file() -> None:
     except (OSError, UnicodeDecodeError) as e:
         raise RequestError(f"Cannot read {path}: {e}") from e
     for name, value in found.items():
-        if name in _ENV_FILE_VARIABLES and value:
+        # One the environment sets is not looked at: it would not be used.
+        if name in _ENV_FILE_VARIABLES and value and name not in os.environ:
             if "\0" in value:  # which the environment cannot hold; the key itself is not shown
                 raise RequestError(f"Cannot use {name} from {path}: it has a null character in it")
-            os.environ.setdefault(name, value)
+            os.environ[name] = value
 
 
 def _document(outcomes: Sequence[_RunOutcome], stopped: str | None) -> dict[str, object]:

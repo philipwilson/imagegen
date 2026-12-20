@@ -592,3 +592,17 @@ def test_a_stop_after_a_response_is_saved_still_reports_its_files(
     assert [path.name for path in result.sidecars] == ["icon_1.json", "icon_2.json"]
     on_disk = sorted(path.name for path in tmp_path.iterdir() if not path.name.startswith("."))
     assert on_disk == sorted(path.name for path in (*result.files, *result.sidecars))
+
+
+def test_a_stop_during_the_warning_keeps_why_a_response_held_no_image(
+    tmp_path, fake_api, interrupted_at
+):
+    fake_api([response(types.Part(text="No."))])
+    interrupted_at("Response held no image")
+    with pytest.raises(GenerationInterrupted) as exc:
+        generate(ImageRequest("a cat"), tmp_path)
+    (outcome,) = exc.value.result.responses
+    assert (outcome.text, outcome.no_image_reason) == (
+        ("No.",),
+        "the model answered in words alone",
+    )

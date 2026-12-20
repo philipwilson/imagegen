@@ -201,6 +201,15 @@ class OutputFiles:
             return run, claim
 
     @property
+    def count(self) -> int:
+        """How many images have been saved so far."""
+        return len(self._images)
+
+    def saved_since(self, count: int) -> tuple[SavedImage, ...]:
+        """The images saved since there were count of them: see images."""
+        return tuple(self._images[count:])
+
+    @property
     def images(self) -> tuple[SavedImage, ...]:
         """Every image saved so far, in order, the last of them perhaps in part.
 

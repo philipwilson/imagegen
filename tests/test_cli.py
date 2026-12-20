@@ -1086,6 +1086,16 @@ def test_an_api_key_the_environment_cannot_hold_is_a_usage_error(
     generate.assert_not_called()
 
 
+@pytest.mark.usefixtures("generate")
+def test_a_key_in_the_file_that_would_not_be_used_is_not_looked_at(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"GEMINI_API_KEY=broken\0key\n")
+    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
+    monkeypatch.setenv("GEMINI_API_KEY", "from-the-environment")
+    assert run(["A cat"]) == 0
+    assert os.environ["GEMINI_API_KEY"] == "from-the-environment"
+
+
 def test_json_prints_a_document_when_reading_the_prompt_is_interrupted(monkeypatch, capsys):
     def interrupted():
         raise KeyboardInterrupt

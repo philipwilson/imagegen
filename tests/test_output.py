@@ -285,7 +285,9 @@ def test_images_are_every_image_saved_so_far(tmp_path):
     files.save_parts([image_part()])
     # Asking does not use them up.
     assert numbered(image.path for image in files.images) == ["1.png", "2.png", "3.png"]
-    assert len(files.images) == 3
+    assert files.count == 3
+    assert numbered(image.path for image in files.saved_since(2)) == ["3.png"]
+    assert files.saved_since(3) == ()
 
 
 def test_each_image_file_is_announced_as_it_is_saved(tmp_path):

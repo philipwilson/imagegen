@@ -1071,6 +1071,21 @@ def test_an_env_file_that_cannot_be_read_is_a_usage_error(tmp_path, monkeypatch,
     generate.assert_not_called()
 
 
+def test_an_api_key_the_environment_cannot_hold_is_a_usage_error(
+    tmp_path, monkeypatch, generate, capsys
+):
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"GEMINI_API_KEY=secret\0key\n")
+    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert run(["A cat", "--json"]) == cli.EXIT_USAGE
+    out, err = capsys.readouterr()
+    assert "GEMINI_API_KEY" in json.loads(out)["error"]
+    assert "null character" in err
+    assert "secret" not in out + err
+    generate.assert_not_called()
+
+
 def test_json_prints_a_document_when_reading_the_prompt_is_interrupted(monkeypatch, capsys):
     def interrupted():
         raise KeyboardInterrupt

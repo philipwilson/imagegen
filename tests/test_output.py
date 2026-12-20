@@ -10,8 +10,9 @@ from google.genai import types
 from PIL import Image, ImageCms
 from PIL.JpegImagePlugin import JpegImageFile
 
-from gemini_imagegen import formats
+from gemini_imagegen import ImageRequest, formats
 from gemini_imagegen.output import OutputFiles
+from gemini_imagegen.records import read_record, record_of
 from tests.helpers import blob_part, image_part, jpeg_part, numbered, png_bytes, svg_part
 
 # The second in which the runs of the naming tests all start.
@@ -275,16 +276,16 @@ def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, c
     assert "(SVG preview)" not in caplog.text
 
 
-def test_taken_gives_the_images_saved_since_it_was_last_asked(tmp_path):
+def test_images_are_every_image_saved_so_far(tmp_path):
     files = OutputFiles(tmp_path, "png", {})
     files.save_parts([image_part(), image_part()])
-    assert numbered(image.path for image in files.taken()) == ["1.png", "2.png"]
+    assert numbered(image.path for image in files.images) == ["1.png", "2.png"]
     files.save_parts([types.Part(text="No.")])
     files.save_parts(None)
-    assert files.taken() == ()
     files.save_parts([image_part()])
-    assert numbered(image.path for image in files.taken()) == ["3.png"]
-    assert numbered(saved(files)) == ["1.png", "2.png", "3.png"]
+    # Asking does not use them up.
+    assert numbered(image.path for image in files.images) == ["1.png", "2.png", "3.png"]
+    assert len(files.images) == 3
 
 
 def test_each_image_file_is_announced_as_it_is_saved(tmp_path):
@@ -352,7 +353,7 @@ def test_an_image_whose_sidecar_could_not_be_written_names_none(tmp_path):
     (tmp_path / "tabby_1.json").mkdir()
     with pytest.raises(FileExistsError):
         files.save_parts([jpeg_part()])
-    (image,) = files.taken()
+    (image,) = files.images
     assert (image.path, image.sidecar) == (tmp_path / "tabby_1.jpg", None)
 
 
@@ -531,3 +532,31 @@ def test_an_empty_preview_is_still_the_svgs_preview(tmp_path, caplog):
     assert numbered(saved(files)) == ["1.svg", "2.png"]
     assert files.images[0].preview is None
     assert "(SVG preview)" not in caplog.text
+
+
+def test_two_spellings_of_one_name_do_not_share_a_sidecar(tmp_path):
+    # The e with its accent as one code point and as two: one name to the disk of a Mac.
+    composed = "Caf\N{LATIN SMALL LETTER E WITH ACUTE}"
+    decomposed = "Cafe\N{COMBINING ACUTE ACCENT}"
+    record = record_of(ImageRequest("first"))
+    with OutputFiles(tmp_path, None, {}, name=composed, record=record) as first:
+        first.save_parts([jpeg_part()])
+    second_request = ImageRequest("second", output_format="png")
+    with OutputFiles(tmp_path, "png", second_request.metadata(), name=decomposed) as second:
+        second.save_parts([image_part()])
+    (image,) = second.images
+    # Its own spelling, and its own name.
+    assert image.path.name == f"{decomposed}-2_1.png"
+    assert read_record(image.path).options["prompt"] == "second"
+    assert read_record(first.images[0].path).options["prompt"] == "first"
+
+
+def test_names_that_differ_only_in_case_cannot_both_be_claimed(tmp_path):
+    # Also where the disk tells them apart: the claim is made under one spelling.
+    with (
+        OutputFiles(tmp_path, None, {}, name="Sun") as first,
+        OutputFiles(tmp_path, None, {}, name="sun") as second,
+    ):
+        first.save_parts([jpeg_part()])
+        second.save_parts([jpeg_part()])
+    assert left_in(tmp_path) == ["Sun_1.jpg", "sun-2_1.jpg"]

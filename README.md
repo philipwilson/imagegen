@@ -249,7 +249,7 @@ only when the viewer can load it. The options cannot be recorded in an
 
 ## Output files
 
-Files are named `gemini_<date>_<time>_<number>`, or `<name>_<number>` with `--name`, and a run never overwrites one: if files of that name are there already, the run's name gains a suffix (`sunset-2_1.jpg`). Names that differ only in the case of their letters count as one, since on many disks they are (`Sunset` after `sunset` becomes `Sunset-2`). While it is going, a run holds its name with an empty file, `.sunset.claimed`, so that two runs started at the same moment cannot share one and mix their files; it is removed when the run ends. A file that cannot be written in full, on a full disk for one, is removed again.
+Files are named `gemini_<date>_<time>_<number>`, or `<name>_<number>` with `--name`, and a run never overwrites one: if files of that name are there already, the run's name gains a suffix (`sunset-2_1.jpg`). Names that differ only in the case of their letters, or in how Unicode writes an accented one, count as one, since on many disks they are (`Sunset` after `sunset` becomes `Sunset-2`). While it is going, a run holds its name with an empty file, `.sunset.claimed`, so that two runs started at the same moment cannot share one and mix their files; it is removed when the run ends. A file that cannot be written in full, on a full disk for one, is removed again.
 
 Without `--format`, each image is saved byte for byte as the model returned it. Every model returns a JPEG, and `nb3` a PNG with `--transparent`. Those files carry Google's Content Credentials, a signed C2PA record saying that the image was made by Google's AI, which tools such as [Content Credentials Verify](https://contentcredentials.org/verify) can read.
 

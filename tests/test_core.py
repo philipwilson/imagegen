@@ -493,26 +493,27 @@ def test_an_input_whose_path_no_file_can_have_is_a_request_error(tmp_path, fake_
 
 
 class _InterruptedAt(logging.Filter):
-    """Raise KeyboardInterrupt when a log message starts with the words given."""
+    """Raise stop when a log message starts with the words given."""
 
-    def __init__(self, words: str) -> None:
+    def __init__(self, words: str, stop: BaseException) -> None:
         super().__init__()
         self._words = words
+        self._stop = stop
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.getMessage().startswith(self._words):
-            raise KeyboardInterrupt
+            raise self._stop
         return True
 
 
 @pytest.fixture
 def interrupted_at():
-    """Interrupt the run where core.py logs a message that starts with the words given."""
+    """Stop the run where core.py logs a message that starts with the words given."""
     logger = logging.getLogger("gemini_imagegen.core")
     added = []
 
-    def interrupt_at(words):
-        added.append(_InterruptedAt(words))
+    def interrupt_at(words, stop=None):
+        added.append(_InterruptedAt(words, stop or KeyboardInterrupt()))
         logger.addFilter(added[-1])
 
     yield interrupt_at
@@ -568,3 +569,26 @@ def test_a_claim_that_cannot_be_removed_does_not_hide_why_the_run_stopped(
     with pytest.raises(raised) as exc:
         generate(ImageRequest("two cats", number=2), tmp_path)
     assert len(exc.value.result.files) == 1
+
+
+@pytest.mark.parametrize(
+    ("stop", "raised"),
+    [(KeyboardInterrupt(), GenerationInterrupted), (OSError("log is full"), GenerationError)],
+)
+def test_a_stop_after_a_response_is_saved_still_reports_its_files(
+    tmp_path, fake_api, interrupted_at, stop, raised
+):
+    fake_api([response(svg_part(), image_part()), response(image_part())])
+    interrupted_at("Response 2/2 held no SVG", stop)
+    request = ImageRequest("An icon", svg=True, number=2)
+    with pytest.raises(raised) as exc:
+        generate(request, tmp_path, name="icon", sidecar=True)
+    result = exc.value.result
+    # Both responses, and each of the five files, once.
+    assert [[path.name for path in outcome.files] for outcome in result.responses] == [
+        ["icon_1.svg", "icon_1.png"],
+        ["icon_2.png"],
+    ]
+    assert [path.name for path in result.sidecars] == ["icon_1.json", "icon_2.json"]
+    on_disk = sorted(path.name for path in tmp_path.iterdir() if not path.name.startswith("."))
+    assert on_disk == sorted(path.name for path in (*result.files, *result.sidecars))

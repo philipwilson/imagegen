@@ -2,6 +2,7 @@
 
 import io
 import logging
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -96,6 +97,18 @@ def timed_name(started: datetime | None = None) -> str:
     return f"gemini_{(started or datetime.now()).strftime('%Y%m%d_%H%M%S')}"
 
 
+def _as_compared(name: str) -> str:
+    """name as a disk that ignores case and Unicode composition compares it.
+
+    'Sun' and 'sun' come out the same, and so do the two ways of writing
+    'Café', with one code point for the é or with two. The files themselves
+    keep the spelling they were given.
+    """
+    decomposed = unicodedata.normalize("NFD", name).casefold()
+    # Again: folding the case of some letters gives ones that decompose.
+    return unicodedata.normalize("NFD", decomposed)
+
+
 class OutputFiles:
     """The files one run writes, under a name that is the run's alone.
 
@@ -138,7 +151,6 @@ class OutputFiles:
         self._sidecar = None if record is None else sidecar_bytes(record)
         self._on_saved = on_saved
         self._images: list[SavedImage] = []
-        self._reported = 0
         self._count = 0
         self._name, self._claim = self._claimed(timed_name(started) if name is None else name)
 
@@ -169,39 +181,37 @@ class OutputFiles:
         attempt = 1
         while True:
             run = name if attempt == 1 else f"{name}-{attempt}"
-            claim = self._directory / f".{run}.claimed"
+            # Under the name as a disk may compare it, so that Sun and sun
+            # cannot both be claimed where the disk tells them apart.
+            claim = self._directory / f".{_as_compared(run)}.claimed"
             attempt += 1
             try:
                 claim.open("x").close()
             except FileExistsError:
                 continue
-            # Whatever the letters' case: on a volume that ignores it, Sun_1.json
-            # is the sidecar of sun_1.png too. Where case counts this costs a
+            # On a volume that takes two spellings for one name, Sun_1.json is
+            # the sidecar of sun_1.png too. Where it does not, this costs a
             # suffix that was not needed, and nothing else.
-            prefix = f"{run}_".casefold()
-            if any(file.name.casefold().startswith(prefix) for file in self._directory.iterdir()):
+            prefix = _as_compared(f"{run}_")
+            if any(
+                _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
+            ):
                 claim.unlink()
                 continue
             return run, claim
 
-    def taken(self) -> tuple[SavedImage, ...]:
-        """The images saved since this was last called, the last of them perhaps in part.
+    @property
+    def images(self) -> tuple[SavedImage, ...]:
+        """Every image saved so far, in order, the last of them perhaps in part.
 
         Each has the files that were written for it: after a failure or an
         interrupt, an image can be without the preview or the sidecar it
         would have had.
         """
-        images = tuple(self._images[self._reported :])
-        self._reported = len(self._images)
-        return images
-
-    @property
-    def images(self) -> tuple[SavedImage, ...]:
-        """Every image saved so far, in order."""
         return tuple(self._images)
 
     def save_parts(self, parts: Iterable[types.Part] | None) -> None:
-        """Save every image in one response's parts; taken() then returns them.
+        """Save every image in one response's parts, adding them to images.
 
         A response asked for as SVG holds the SVG followed by a flattened
         raster preview, and the pair shares one file number.

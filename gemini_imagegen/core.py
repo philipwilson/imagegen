@@ -17,7 +17,7 @@ What a run did is in what generate() returns or raises, never only in the log.
 """
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from pathlib import Path
 from time import sleep
@@ -33,7 +33,7 @@ from .output import SVG_SUFFIX, OutputFiles
 from .parts import input_part, mask_edit_parts
 from .records import record_of
 from .request import ImageOptions, ImageRequest
-from .result import GenerationResult, ResponseOutcome
+from .result import GenerationResult, ResponseOutcome, SavedImage
 
 __all__ = ["DEFAULT_OUTPUT_DIR", "check_name", "generate", "generate_image"]
 
@@ -196,10 +196,12 @@ def _send(
     """
     config = _build_config(request, vertexai=bool(client.vertexai))
     outcomes: list[ResponseOutcome] = []
-    # What the model said in the response in hand; None between responses.
+    # What the model said in response i; None until that response is in hand.
+    i = 0
     said: tuple[str, ...] | None = None
     try:
         for i in range(request.number):
+            said = None
             which = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", which)
             response = _response(client, request.model_id, contents, config, which)
@@ -207,24 +209,32 @@ def _send(
             for text in said:
                 log.info("Model response: %s", text)
             files.save_parts(response.parts)
-            images = files.taken()
+            images = _not_yet_reported(files, outcomes)
             if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
                 log.warning("Response%s held no SVG, only a raster image.", which)
             reason = None if images else _no_image_reason(response, said)
             if reason is not None:
                 log.warning("Response%s held no image: %s.", which, reason)
-            # One statement, so that a response is never reported twice or not at all.
-            outcomes, said = [*outcomes, ResponseOutcome(images, said, reason)], None
+            outcomes.append(ResponseOutcome(images, said, reason))
     except _STOPS as e:
-        # A response that was received is reported with whatever of it was saved.
-        if said is not None:
-            outcomes.append(ResponseOutcome(files.taken(), said))
+        # A response that was received and is not among the outcomes yet is
+        # reported with whatever of it was saved. Both are read off what is
+        # there, not kept count of, so a stop at any point reports it once.
+        if said is not None and len(outcomes) == i:
+            outcomes.append(ResponseOutcome(_not_yet_reported(files, outcomes), said))
         result = GenerationResult(tuple(outcomes))
         if isinstance(e, KeyboardInterrupt):
             raise GenerationInterrupted(result) from e
         # Some failures, a network timeout among them, carry no message.
         raise GenerationError(str(e) or type(e).__name__, result) from e
     return GenerationResult(tuple(outcomes))
+
+
+def _not_yet_reported(
+    files: OutputFiles, outcomes: Sequence[ResponseOutcome]
+) -> tuple[SavedImage, ...]:
+    """The images saved that no outcome has: those of the response in hand."""
+    return files.images[sum(len(outcome.images) for outcome in outcomes) :]
 
 
 def _response(

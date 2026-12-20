@@ -608,6 +608,8 @@ def _load_api_key_file() -> None:
         raise RequestError(f"Cannot read {path}: {e}") from e
     for name, value in found.items():
         if name in _ENV_FILE_VARIABLES and value:
+            if "\0" in value:  # which the environment cannot hold; the key itself is not shown
+                raise RequestError(f"Cannot use {name} from {path}: it has a null character in it")
             os.environ.setdefault(name, value)
 
 

@@ -26,6 +26,8 @@ def _no_real_credentials(monkeypatch):
     # Looking for Application Default Credentials can ask the network who it is.
     monkeypatch.setattr(google.auth, "default", _blocked)
     monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: "")
+    # Whoever runs the tests may have it set; a test that wants it sets it.
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
 
 
 @pytest.fixture(autouse=True)

@@ -9,7 +9,7 @@ from PIL import Image
 
 from gemini_imagegen import RequestError, models
 from gemini_imagegen.inputs import ImageFile, PdfFile, VideoFile, YouTubeVideo
-from gemini_imagegen.request import METADATA_KEYS, ImageOptions, ImageRequest
+from gemini_imagegen.request import METADATA_KEYS, ImageOptions, ImageRequest, giving_way
 from tests.helpers import mask_files
 
 
@@ -488,3 +488,50 @@ def test_metadata_is_written_under_the_listed_keys(tmp_path):
     ]
     written = [key for request in requests for key in request.metadata()]
     assert set(written) == set(METADATA_KEYS)
+
+
+# --- standing choices under a request ---
+
+
+@pytest.mark.parametrize(
+    ("defaults", "asked", "kept"),
+    [
+        ({"aspect_ratio": "16:9", "number": 3}, {"upscale": True}, {}),
+        (
+            {"aspect_ratio": "16:9"},
+            {"upscale": True, "aspect_ratio": "4:3"},
+            {"aspect_ratio": "16:9"},
+        ),
+        ({"aspect_ratio": "16:9"}, {"image_size": "1280X720"}, {}),
+        ({"image_size": "1280x720"}, {"aspect_ratio": "16:9"}, {}),
+        ({"image_size": "4K"}, {"aspect_ratio": "16:9"}, {"image_size": "4K"}),
+        ({"output_format": "JPEG"}, {"transparent": True}, {}),
+        ({"output_format": "webp"}, {"transparent": True}, {"output_format": "webp"}),
+        ({"output_format": "nope"}, {"transparent": True}, {"output_format": "nope"}),
+        (
+            {"output_format": "jpeg", "model": "pro"},
+            {"svg": True},
+            {"output_format": "jpeg", "model": "pro"},
+        ),
+    ],
+)
+def test_a_default_gives_way_only_to_what_leaves_it_no_room(defaults, asked, kept):
+    assert giving_way(defaults, asked) == kept
+
+
+@pytest.mark.parametrize(
+    ("defaults", "asked"),
+    [
+        (
+            {"aspect_ratio": "16:9", "number": 3},
+            {"upscale": True, "inputs": ["a.png"], "image_size": "4K"},
+        ),
+        ({"aspect_ratio": "16:9"}, {"prompt": "A cat", "image_size": "1280x720"}),
+        ({"image_size": "1280x720"}, {"prompt": "A cat", "aspect_ratio": "16:9"}),
+        ({"output_format": "jpeg"}, {"prompt": "A cat", "transparent": True}),
+    ],
+)
+def test_what_gives_way_is_what_the_request_would_refuse(defaults, asked):
+    with pytest.raises(RequestError):
+        ImageRequest(**{**defaults, **asked})
+    assert ImageRequest(**{**giving_way(defaults, asked), **asked})

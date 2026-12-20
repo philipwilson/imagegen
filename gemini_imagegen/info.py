@@ -37,12 +37,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     except RequestError as e:
         return _unusable(str(e))
 
-    if not record:
+    if not record.entries:
         print("No recorded options found.")
-    for key, value in record.items():
-        shown = ", ".join(map(str, value)) if isinstance(value, list) else value
-        print(f"{key}: {shown}")
+    for key, value in record.entries.items():
+        print(f"{key}: {_shown(value)}")
     return 0
+
+
+def _shown(value: object) -> str:
+    """A recorded value on one line: a list's items side by side, a flag as JSON spells it."""
+    if isinstance(value, list):
+        return ", ".join(map(_shown, value))
+    return str(value).lower() if isinstance(value, bool) else str(value)
 
 
 def _unusable(message: str) -> int:

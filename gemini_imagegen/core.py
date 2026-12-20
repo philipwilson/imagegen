@@ -6,13 +6,14 @@ request.py (ImageRequest and its checks), inputs.py (the inputs, classified
 by name), formats.py (the output formats and their encoders), parts.py
 (reading the input files), client.py (authentication), output.py (saving the
 images), records.py (the record of a request kept with its images), result.py
-(what a run returns) and errors.py (what all of them raise).
+(what a run returns) and errors.py (what all of them raise). cli.py is the
+command line, and settings.py where its options get their values.
 
 The first four know the rules and touch neither a file nor the network; the
 package's __init__ is its public interface.
 
-Progress and warnings go to the 'gemini_imagegen' logger, one line a record;
-nothing is printed.
+Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
+The record that announces a saved image carries its path (see output.SAVED_FILE).
 """
 
 import logging
@@ -30,10 +31,11 @@ from .client import CLIENT_ERRORS, create_client
 from .errors import GenerationError, RequestError
 from .output import SVG_SUFFIX, OutputFiles
 from .parts import input_part, mask_edit_parts
+from .records import record_of
 from .request import ImageOptions, ImageRequest
 from .result import GenerationResult, ResponseOutcome
 
-__all__ = ["DEFAULT_OUTPUT_DIR", "generate", "generate_image"]
+__all__ = ["DEFAULT_OUTPUT_DIR", "check_name", "generate", "generate_image"]
 
 log = logging.getLogger(__name__)
 
@@ -73,11 +75,11 @@ def generate(
     the time the run started. No file is overwritten either way: a name that
     is taken gains a suffix (sunset-2_1.jpg).
 
-    With sidecar, request.record() is written beside each image as a JSON
-    file of the same name (sunset_1.json): the prompt and options, and the
-    names of the inputs. It is how an image saved as the model returned it
-    keeps a record of what made it. The sidecars are not among the result's
-    files.
+    With sidecar, a record of the request is written beside each image as a
+    JSON file of the same name (sunset_1.json): the prompt, the options and
+    the paths of the inputs (see records.py). It is how an image saved as the
+    model returned it keeps a record of what made it. The sidecars are not
+    among the result's files.
 
     client is the genai client to send it with, for a caller that has one or
     sends many requests. Left out, one is created from the environment (see
@@ -97,12 +99,12 @@ def generate(
         GenerationError: the run failed; its result is what the run came to
             before that, any images saved among it, and __cause__ is the failure.
     """
-    _check_name(name)
+    check_name(name)
     contents = _build_contents(request)
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closing(create_client()))
-        record = request.record() if sidecar else None
+        record = record_of(request) if sidecar else None
         files = _output_files(request, Path(output_dir), name, record)
         return _send(request, contents, client, files)
 
@@ -126,7 +128,7 @@ def generate_image(
     return generate(request, output_dir, name=name, sidecar=sidecar, client=client)
 
 
-def _check_name(name: object) -> None:
+def check_name(name: object) -> None:
     """Raise RequestError unless name can start a file name inside the output directory."""
     if name is None:
         return

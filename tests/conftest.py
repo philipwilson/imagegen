@@ -5,7 +5,7 @@ import logging
 import pytest
 from google import genai
 
-from gemini_imagegen import cli, core
+from gemini_imagegen import cli, core, settings
 from tests.helpers import fake_client
 
 
@@ -30,7 +30,7 @@ def config_home(monkeypatch, tmp_path_factory):
     """Keep the developer's own config file out of the tests; returns where one would go."""
     home = tmp_path_factory.mktemp("config")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
-    monkeypatch.delenv(cli.CONFIG_VARIABLE, raising=False)
+    monkeypatch.delenv(settings.CONFIG_VARIABLE, raising=False)
     return home / "gemini-imagegen" / "config.toml"
 
 

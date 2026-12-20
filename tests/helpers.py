@@ -49,7 +49,7 @@ def numbered(paths):
 def fake_client(responses=None, vertexai=False):
     """Build a fake genai client recording generate_content calls.
 
-    responses are returned in order (an exception is raised instead); with
+    responses are returned in order (an exception, or an interrupt, is raised instead); with
     none given, every call returns one red JPEG, the format every model
     returns an image in. client.closed counts the calls of close().
     """
@@ -60,7 +60,7 @@ def fake_client(responses=None, vertexai=False):
         calls.append({"model": model, "contents": contents, "config": config})
         if response_iter is not None:
             result = next(response_iter)
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
                 raise result
             return result
         return response(jpeg_part())

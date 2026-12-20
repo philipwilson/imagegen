@@ -15,11 +15,14 @@ from ._images import UNREADABLE_IMAGE
 from .formats import FALLBACK_FORMAT, Format, format_named, format_of, media_type
 from .records import SIDECAR_SUFFIX, sidecar_bytes
 
-__all__ = ["SVG_SUFFIX", "OutputFiles", "timed_name"]
+__all__ = ["SAVED_FILE", "SVG_SUFFIX", "OutputFiles", "timed_name"]
 
 log = logging.getLogger(__name__)
 
 _SVG_MIME_TYPE = "image/svg+xml"
+# The log record that announces a saved image has its path as this attribute,
+# for a handler that wants the path and not the sentence.
+SAVED_FILE = "saved_file"
 # What an SVG is saved under, by which a saved file is known to be one.
 SVG_SUFFIX = ".svg"
 
@@ -174,7 +177,7 @@ class OutputFiles:
         """Write the current number's image with this suffix, and count it as saved."""
         path = self._create(suffix, data)
         self._saved.append(path)
-        log.info("Saved: %s%s", path, note)
+        log.info("Saved: %s%s", path, note, extra={SAVED_FILE: path})
 
     def _create(self, suffix: str, data: bytes) -> Path:
         """Write the current number's file with this suffix; returns its path.

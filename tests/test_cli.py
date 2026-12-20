@@ -1216,3 +1216,30 @@ def test_a_sweep_without_credentials_sends_nothing(generate, capsys):
     assert run(["A cat", "--sweep", "temperature=0.5,1.5"]) == cli.EXIT_FAILED
     assert "Error: No credentials found." in capsys.readouterr().err
     generate.assert_not_called()
+
+
+def test_a_failed_run_is_kept_when_reporting_it_is_interrupted(
+    fake_api, tmp_path, capsys, monkeypatch
+):
+    fake_api([response(types.Part(text="One."), image_part()), OSError("request failed")])
+
+    class Stopped(io.StringIO):
+        def write(self, text: str) -> int:
+            if text.startswith("Error generating image"):
+                raise KeyboardInterrupt
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stderr", Stopped())
+    argv = ["A cat", "--json", "--sidecar", "-n", "2", "--sweep", "temperature=0.5,1"]
+    assert run([*argv, "--name", "cat", "-o", str(tmp_path)]) == cli.EXIT_INTERRUPTED
+    document = json.loads(capsys.readouterr().out)
+    (failed,) = document["runs"]
+    image, sidecar = tmp_path / "cat_0.5_1.png", tmp_path / "cat_0.5_1.json"
+    assert failed["error"] == "request failed"
+    assert failed["files"] == [str(image)]
+    assert [said["text"] for said in failed["responses"]] == [["One."]]
+    assert document["files"] == [str(image)]
+    assert failed["sidecars"] == [str(sidecar)]
+    assert document["error"] == "request failed"
+    assert image.exists()
+    assert sidecar.exists()

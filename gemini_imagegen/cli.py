@@ -722,10 +722,14 @@ def _run(arguments: Sequence[str]) -> int:
                         _say(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
                     _say(_summary(run.request))
                 try:
-                    outcomes.append(_execute(run, plan, client, _say if quiet else None, progress))
+                    outcome = _execute(run, plan, client, _say if quiet else None)
                 except GenerationInterrupted as e:
                     outcomes.append(_RunOutcome(run, e.result, "Interrupted"))
                     raise
+                # Kept before it is reported: a stop during the report does not lose it.
+                outcomes.append(outcome)
+                if outcome.error is not None:
+                    _report_failure(outcome, progress)
     except ImagegenError as e:
         # Nothing a later run could do better: a mistake in the command, or no credentials.
         if as_json:
@@ -759,9 +763,8 @@ def _execute(
     plan: Plan,
     client: genai.Client | None,
     on_saved: Callable[[Path], None] | None,
-    progress: bool,
 ) -> _RunOutcome:
-    """Send run's request; returns what it came to, having reported it if it failed.
+    """Send run's request; returns what it came to, a failure included.
 
     A run that fails is not the end of the command: the next one may fare
     better. What generate() raises before anything is sent is raised here
@@ -777,14 +780,18 @@ def _execute(
             on_saved=on_saved,
         )
     except GenerationError as e:
-        where = f" ({run.sweep})" if run.swept else ""
-        print(f"Error generating image{where}: {e}", file=sys.stderr)
-        if progress and e.result.files:
-            print(
-                f"The run stopped early, after saving {_counted(len(e.result.files), 'file')}:",
-                file=sys.stderr,
-            )
-            for saved_file in e.result.files:
-                print(f"  {saved_file}", file=sys.stderr)
         return _RunOutcome(run, e.result, str(e))
     return _RunOutcome(run, result)
+
+
+def _report_failure(outcome: _RunOutcome, progress: bool) -> None:
+    """Say on standard error that outcome's run failed, and what it had saved by then."""
+    where = f" ({outcome.run.sweep})" if outcome.run.swept else ""
+    print(f"Error generating image{where}: {outcome.error}", file=sys.stderr)
+    files = outcome.result.files
+    if progress and files:
+        print(
+            f"The run stopped early, after saving {_counted(len(files), 'file')}:", file=sys.stderr
+        )
+        for saved_file in files:
+            print(f"  {saved_file}", file=sys.stderr)

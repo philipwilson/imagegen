@@ -70,8 +70,10 @@ def response_text(response: types.GenerateContentResponse) -> tuple[str, ...]:
     return tuple(part.text for part in response.parts or () if part.text and not part.thought)
 
 
-def no_image_reason(response: types.GenerateContentResponse) -> str:
+def no_image_reason(response: types.GenerateContentResponse, said: tuple[str, ...]) -> str:
     """Why a response gave no image to save, as far as the response says.
+
+    said is its response_text(), which the caller has already.
 
     A blocked prompt names its reason in prompt_feedback, and a model that
     stopped early in the candidate's finish_reason. A model that answers in
@@ -89,7 +91,7 @@ def no_image_reason(response: types.GenerateContentResponse) -> str:
         )
     if any(part.inline_data is not None and not part.thought for part in response.parts or ()):
         return "what the model returned could not be read as an image"
-    if response_text(response):
+    if said:
         return "the model answered in words alone"
     return "the model gave no reason"
 

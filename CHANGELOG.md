@@ -38,7 +38,7 @@
 - An option given on the command line is no longer dropped without a word when a swept one cannot be combined with it (`--aspect 16:9 --sweep image-size=1280x720,4K`); it is an error, as it is without the sweep.
 - `--json` prints its document for a command line that cannot be parsed and for a prompt that cannot be read; it used to print nothing. The document names only the sidecars that were written, keeps the responses of a run that was interrupted, and its `error` is the first error, as documented.
 - A response that was received is in the result even when its first image could not be saved, with what the model said, and so is every finished response wherever in the run an interrupt lands.
-- An answer from the API that is not JSON, such as a proxy's error page, ends the run with an error like any other failure; it gave a traceback.
+- An answer from the API that is not JSON, such as a proxy's error page, or that holds an image which is not valid base64, ends the run with an error like any other failure; it gave a traceback.
 - A file that fails as it is closed, when the last of it is written to a full disk, is removed like one that fails sooner.
 - `gemini-imageinfo` shows a recorded temperature of 0.
 - An image the model returned empty is skipped with a warning, where an empty file used to be saved.

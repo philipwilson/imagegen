@@ -28,6 +28,7 @@ from typing import Unpack
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+from pydantic import ValidationError
 
 from .client import CLIENT_ERRORS, create_client
 from .errors import (
@@ -202,7 +203,7 @@ def _send(
     config = build_config(request, vertexai=bool(client.vertexai))
     outcomes: list[ResponseOutcome] = []
     # Response i: how many images were saved before it, and what the model
-    # said in it, label is None until the response is in hand.
+    # said in it, which is None until the response is in hand.
     i = saved_before = 0
     said: tuple[str, ...] | None = None
     try:
@@ -216,7 +217,7 @@ def _send(
                 log.info("Model response: %s", text)
             files.save_parts(response.parts)
             images = files.saved_since(saved_before)
-            reason = None if images else no_image_reason(response)
+            reason = None if images else no_image_reason(response, said)
             # Reported before it is warned about: a stop during the warning keeps it whole.
             outcomes.append(ResponseOutcome(images, said, reason))
             if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
@@ -243,7 +244,7 @@ def _response(
     config: types.GenerateContentConfig,
     label: str,
 ) -> types.GenerateContentResponse:
-    """The model's response to one request, label is sent again if the API is too busy for it.
+    """The model's response to one request, which is sent again if the API is too busy for it.
 
     label names the request in the warning that announces each wait. Raises
     what the client does, the last refusal included.
@@ -257,6 +258,17 @@ def _response(
             # proxy's error page is (seen against a local transport, December
             # 2026). Caught here and nowhere wider: elsewhere it would be a bug.
             raise UnreadableResponseError(f"The API's answer was not JSON: {e}") from e
+        except ValidationError as e:
+            # So does this, when the JSON is not what a response holds: an
+            # image that is not base64, say (seen the same way, December 2026).
+            # Only the response's own failure; of anything else it is a bug.
+            if e.title != types.GenerateContentResponse.__name__:
+                raise
+            first = e.errors()[0]
+            where = ".".join(str(step) for step in first["loc"])
+            raise UnreadableResponseError(
+                f"The API's answer could not be read: {first['msg']} (at {where})"
+            ) from e
         except genai_errors.APIError as e:
             wait = next(waits, None)
             if wait is None or e.code not in _RETRIED_STATUSES:

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from google.genai import errors, types
 from PIL import Image
+from pydantic import ValidationError
 
 from gemini_imagegen import (
     CredentialsError,
@@ -606,3 +607,11 @@ def test_a_stop_during_the_warning_keeps_why_a_response_held_no_image(
         ("No.",),
         "the model answered in words alone",
     )
+
+
+def test_a_validation_error_that_is_not_the_responses_keeps_its_traceback(fake_api, tmp_path):
+    with pytest.raises(ValidationError) as raised:
+        types.Part.model_validate({"text": 5})
+    fake_api([raised.value])
+    with pytest.raises(ValidationError):
+        generate(ImageRequest("A cat"), tmp_path)

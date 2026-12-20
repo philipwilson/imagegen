@@ -14,6 +14,7 @@ from google.genai import types
 
 # The class itself: conftest.py blocks the name the package looks it up by.
 from google.genai.client import Client
+from pydantic import ValidationError
 
 from gemini_imagegen import GenerationError, ImageRequest, generate
 from tests.helpers import mask_files, png_bytes
@@ -61,6 +62,7 @@ def api():
     body, bytes for a body that is not JSON, or an exception to raise.
     """
     seen: list[tuple[str, dict[str, Any]]] = []
+    clients: list[Client] = []
 
     def connect(*answers: Any) -> Client:
         waiting = iter(answers)
@@ -76,9 +78,13 @@ def api():
             return httpx.Response(status, json=body)
 
         options = types.HttpOptions(client_args={"transport": httpx.MockTransport(handler)})
-        return Client(api_key="not-a-key", http_options=options)
+        # vertexai is said outright: the SDK would otherwise take it from the environment.
+        clients.append(Client(api_key="not-a-key", vertexai=False, http_options=options))
+        return clients[-1]
 
-    return connect, seen
+    yield connect, seen
+    for client in clients:
+        client.close()
 
 
 def refusal(status: int, message: str) -> tuple[int, dict[str, Any]]:
@@ -138,6 +144,25 @@ def test_an_answer_that_is_not_json_is_a_generation_error(api, tmp_path):
     cause = exc.value.__cause__
     assert cause is not None
     assert isinstance(cause.__cause__, json.JSONDecodeError)
+
+
+def test_an_image_that_is_not_base64_is_a_generation_error_that_keeps_what_was_saved(api, tmp_path):
+    connect, _ = api
+    broken = {"inlineData": {"mimeType": "image/png", "data": "a"}}
+    client = connect((200, answer(IMAGE)), (200, answer(broken)))
+    with pytest.raises(GenerationError, match="The API's answer could not be read") as exc:
+        generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
+    assert exc.value.result.files == (tmp_path / "cat_1.png",)
+    cause = exc.value.__cause__
+    assert cause is not None
+    assert isinstance(cause.__cause__, ValidationError)
+
+
+def test_the_environment_does_not_choose_vertex_ai_for_these_tests(api, tmp_path, monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    connect, seen = api
+    generate(ImageRequest("A cat"), tmp_path, client=connect((200, answer(IMAGE))))
+    assert "generativelanguage.googleapis.com" in seen[0][0]
 
 
 def test_a_connection_that_fails_is_a_generation_error(api, tmp_path):

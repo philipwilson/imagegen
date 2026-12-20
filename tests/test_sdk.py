@@ -187,3 +187,22 @@ def test_an_answer_with_nothing_in_it_is_told_from_a_model_that_gave_no_reason(a
     (outcome,) = result.responses
     assert outcome.no_image_kind is NoImageKind.EMPTY
     assert outcome.no_image_reason == "the API's answer held nothing"
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        {"mimeType": "image/png"},
+        {"mimeType": "image/png", "data": None},
+        {"mimeType": "image/png", "data": ""},
+    ],
+)
+@pytest.mark.parametrize("words", [[], [{"text": "Here you go."}]])
+def test_an_image_that_came_without_its_data_is_unreadable_whatever_was_said(
+    api, tmp_path, image, words
+):
+    connect, _ = api
+    client = connect((200, answer({"inlineData": image}, *words)))
+    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=client).responses
+    assert outcome.no_image_kind is NoImageKind.UNREADABLE
+    assert outcome.text == tuple(part["text"] for part in words)

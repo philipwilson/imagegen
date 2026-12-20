@@ -100,8 +100,12 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
     """response as a ModelResponse: the one place the SDK's response is taken apart."""
     parts = [part for part in response.parts or () if not part.thought]
     text = tuple(part.text for part in parts if part.text)
-    images = returned_images(parts)
-    return ModelResponse(text, images, _no_image(response, bool(text), bool(images)))
+    # Before the payloads are looked at: an image that came without its data
+    # was still an image the model returned, not an answer in words alone.
+    has_inline_data = any(part.inline_data is not None for part in parts)
+    return ModelResponse(
+        text, returned_images(parts), _no_image(response, bool(text), has_inline_data)
+    )
 
 
 def returned_images(parts: Iterable[types.Part]) -> tuple[ReturnedImage, ...]:
@@ -114,7 +118,7 @@ def returned_images(parts: Iterable[types.Part]) -> tuple[ReturnedImage, ...]:
 
 
 def _no_image(
-    response: types.GenerateContentResponse, has_text: bool, has_images: bool
+    response: types.GenerateContentResponse, has_text: bool, has_inline_data: bool
 ) -> tuple[NoImageKind, str]:
     """Why a response gave no image to save, as far as the response says.
 
@@ -134,7 +138,7 @@ def _no_image(
     if candidate.finish_reason not in (None, types.FinishReason.STOP):
         reason = f"the model stopped ({candidate.finish_reason.name})"
         return NoImageKind.STOPPED, _with_message(reason, candidate.finish_message)
-    if has_images:
+    if has_inline_data:
         return NoImageKind.UNREADABLE, "what the model returned could not be read as an image"
     if has_text:
         return NoImageKind.TEXT_ONLY, "the model answered in words alone"

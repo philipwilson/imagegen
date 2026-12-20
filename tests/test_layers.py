@@ -64,5 +64,30 @@ def test_the_names_that_need_the_sdk_are_still_the_packages():
     for name in gemini_imagegen._NEEDS_THE_SDK:
         assert name in gemini_imagegen.__all__
         assert getattr(gemini_imagegen, name) is not None
+    missing = "nothing_here"
     with pytest.raises(AttributeError, match="no attribute 'nothing_here'"):
-        _ = gemini_imagegen.nothing_here
+        getattr(gemini_imagegen, missing)
+    assert set(gemini_imagegen._NEEDS_THE_SDK) <= set(dir(gemini_imagegen))
+
+
+def test_the_package_lists_the_names_it_has_not_loaded_yet():
+    listed = "import gemini_imagegen as g; names = dir(g)"
+    check = f"import sys; {listed}; sys.exit(not set(g._NEEDS_THE_SDK) <= set(names))"
+    assert subprocess.run([sys.executable, "-c", check], check=False).returncode == 0
+
+
+def test_a_type_checker_is_not_told_the_package_has_every_name(tmp_path):
+    consumer = tmp_path / "consumer.py"
+    consumer.write_text(
+        "import gemini_imagegen as gg\nprint(gg.DEFAULT_MODLE)\nprint(gg.generate)\n",
+        encoding="utf-8",
+    )
+    checked = subprocess.run(
+        [sys.executable, "-m", "mypy", "--no-incremental", str(consumer)],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+    )
+    assert 'has no attribute "DEFAULT_MODLE"' in checked.stdout
+    assert checked.stdout.count("error:") == 1

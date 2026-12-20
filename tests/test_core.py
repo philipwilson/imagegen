@@ -799,3 +799,32 @@ def test_each_reason_for_no_image_has_its_kind(tmp_path, fake_api, answer, kind)
     fake_api([types.GenerateContentResponse.model_validate(answer)])
     (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
     assert outcome.no_image_kind is kind
+
+
+def test_a_prepared_run_cannot_be_sent_once_its_block_has_ended(tmp_path, fake_api):
+    calls = fake_api()
+    with execution.prepared([(ImageRequest("a cat"), "cat")], tmp_path) as (run,):
+        pass
+    with pytest.raises(RuntimeError, match="has ended"):
+        run.send()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("parts", "kind"),
+    [
+        ([types.Part(text="No.")], NoImageKind.TEXT_ONLY),
+        ([types.Part(text="Here."), image_part()], None),
+    ],
+)
+def test_a_stop_while_the_models_words_are_logged_keeps_why_there_was_no_image(
+    tmp_path, fake_api, interrupted_at, parts, kind
+):
+    fake_api([response(*parts)])
+    interrupted_at("Model response")
+    with pytest.raises(GenerationInterrupted) as exc:
+        generate(ImageRequest("a cat"), tmp_path)
+    (outcome,) = exc.value.result.responses
+    # An image that was returned and not yet saved is not a response without one.
+    assert (outcome.images, outcome.no_image_kind) == ((), kind)
+    assert (outcome.no_image_reason is None) == (kind is None)

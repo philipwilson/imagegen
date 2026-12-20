@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -637,13 +638,18 @@ def test_an_image_whose_sidecar_could_not_be_written_is_not_announced(tmp_path):
 
 
 def test_a_claim_is_given_up_if_the_directory_cannot_be_looked_through(tmp_path, monkeypatch):
-    def unreadable(_self: Path) -> None:
+    claimed: list[str] = []
+
+    def unreadable(self: Path) -> None:
+        claimed.extend(path.name for path in os.scandir(self))
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(Path, "iterdir", unreadable)
     with pytest.raises(PermissionError):
         OutputFiles(tmp_path, None, {}, name="tabby")
     monkeypatch.undo()
+    # The name was claimed when the directory was looked through, and is not any more.
+    assert claimed == [".tabby.claimed"]
     assert list(tmp_path.iterdir()) == []
 
 
@@ -688,8 +694,22 @@ def test_names_that_are_taken_cost_no_listing_of_the_directory_each(tmp_path, mo
     with OutputFiles(tmp_path, None, {}, name="tabby") as files:
         files.save_images(returned_images([jpeg_part()]))
     assert saved(files) == (tmp_path / "tabby-40_1.jpg",)
-    # One before claiming, and one under the claim.
-    assert len(listings) == 2
+    # Under the first claim, for every name with files, and under the claim that holds.
+    assert len(listings) == 3
+
+
+def test_a_free_name_costs_one_listing_of_the_directory(tmp_path, monkeypatch):
+    listings = []
+    iterdir = Path.iterdir
+
+    def counted(self: Path) -> object:
+        listings.append(self)
+        return iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", counted)
+    with OutputFiles(tmp_path, None, {}, name="tabby"):
+        pass
+    assert len(listings) == 1
 
 
 def test_a_file_that_appears_as_a_name_is_claimed_still_costs_the_name(tmp_path, monkeypatch):

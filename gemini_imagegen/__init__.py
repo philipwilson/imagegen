@@ -59,12 +59,20 @@ _NEEDS_THE_SDK = {
 }
 
 
-def __getattr__(name: str) -> object:
-    if name not in _NEEDS_THE_SDK:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(import_module(f".{_NEEDS_THE_SDK[name]}", __name__), name)
-    globals()[name] = value
-    return value
+# Hidden from a type checker, which would take it to mean that the package
+# has every name: the imports above tell it which ones there are.
+if not TYPE_CHECKING:  # pragma: no branch
+
+    def __getattr__(name: str) -> object:
+        if name not in _NEEDS_THE_SDK:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        value = getattr(import_module(f".{_NEEDS_THE_SDK[name]}", __name__), name)
+        globals()[name] = value
+        return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_NEEDS_THE_SDK))
 
 
 __all__ = [

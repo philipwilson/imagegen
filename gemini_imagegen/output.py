@@ -203,14 +203,16 @@ class OutputFiles:
         the same moment only one gets it. A name with files under it is
         taken too, by a run that has finished.
         """
-        # Names that had files when the claiming began are passed over without
-        # being claimed and looked for one at a time, which took a listing of
-        # the directory for each. The listing made under a claim still decides.
-        had_files = self._names_with_files()
+        # Once one name has turned out to have files, the others that do are
+        # passed over without being claimed and looked for one at a time,
+        # which took a listing of the directory for each. A name that is free
+        # the first time costs no such listing, and the one made under a
+        # claim still decides.
+        had_files: set[str] | None = None
         attempt = 1
         while True:
             run = name if attempt == 1 else f"{name}-{attempt}"
-            if _normalised_name(f"{run}_") in had_files:
+            if had_files is not None and _normalised_name(f"{run}_") in had_files:
                 attempt += 1
                 continue
             # Under the name as a disk may compare it, so that Sun and sun
@@ -239,6 +241,7 @@ class OutputFiles:
                 raise
             if taken:
                 claim.unlink()
+                had_files = had_files or self._names_with_files()
                 continue
             return run, claim
 

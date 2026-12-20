@@ -31,7 +31,7 @@ from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageRequest
 from .result import GenerationResult, ResponseOutcome
-from .translation import build_config, build_contents, read_response
+from .translation import ModelResponse, build_config, build_contents, read_response
 
 __all__ = ["PreparedRun", "prepared"]
 
@@ -61,7 +61,8 @@ class PreparedRun:
     """A request that is ready to send: its inputs read and its files' name claimed.
 
     send() sends it and returns or raises what generate() does. It is good
-    for the block of the prepared() that made it.
+    for the block of the prepared() that made it, and raises RuntimeError
+    after it: by then the name may be another run's.
     """
 
     request: ImageRequest
@@ -106,11 +107,23 @@ def prepared(
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closed_afterwards(create_client()))
+        ended = False
+
+        def send(
+            request: ImageRequest, content: list[types.PartUnionDict], files: OutputFiles
+        ) -> GenerationResult:
+            if ended:
+                raise RuntimeError("This run's prepared() block has ended; nothing was sent")
+            return _send(request, content, client, files)
+
         runs = []
         for (request, name), content in zip(requests, contents, strict=True):
             files = stack.enter_context(_output_files(request, directory, name, sidecar, on_saved))
-            runs.append(PreparedRun(request, partial(_send, request, content, client, files)))
-        yield tuple(runs)
+            runs.append(PreparedRun(request, partial(send, request, content, files)))
+        try:
+            yield tuple(runs)
+        finally:
+            ended = True
 
 
 def _output_files(
@@ -159,24 +172,23 @@ def _send(
     """
     config = build_config(request, vertexai=bool(client.vertexai))
     outcomes: list[ResponseOutcome] = []
-    # Response i: how many images were saved before it, and what the model
-    # said in it, which is None until the response is in hand.
+    # Response i: how many images were saved before it, and what it held,
+    # which is None until the response is in hand.
     i = saved_before = 0
-    said: tuple[str, ...] | None = None
+    answer: ModelResponse | None = None
     try:
         for i in range(request.number):
-            saved_before, said = files.count, None
+            saved_before, answer = files.count, None
             label = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", label)
             answer = read_response(_response(client, request.model_id, contents, config, label))
-            said = answer.text
-            for text in said:
+            for text in answer.text:
                 log.info("Model response: %s", text)
             files.save_images(answer.images)
             images = files.saved_since(saved_before)
             kind, reason = (None, None) if images else answer.no_image
             # Reported before it is warned about: a stop during the warning keeps it whole.
-            outcomes.append(ResponseOutcome(images, said, reason, kind))
+            outcomes.append(ResponseOutcome(images, answer.text, reason, kind))
             if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
                 log.warning("Response%s held no SVG, only a raster image.", label)
             if reason is not None:
@@ -184,8 +196,13 @@ def _send(
     except _STOPS as e:
         # A response that was received and is not among the outcomes yet is
         # reported with whatever of it was saved.
-        if said is not None and len(outcomes) == i:
-            outcomes.append(ResponseOutcome(files.saved_since(saved_before), said))
+        if answer is not None and len(outcomes) == i:
+            # Why it held no image is known if it returned none. If it returned
+            # some and none was saved yet, that is the stop's doing, not the response's.
+            kind, reason = (None, None) if answer.images else answer.no_image
+            outcomes.append(
+                ResponseOutcome(files.saved_since(saved_before), answer.text, reason, kind)
+            )
         result = GenerationResult(tuple(outcomes))
         if isinstance(e, KeyboardInterrupt):
             raise GenerationInterrupted(result) from e

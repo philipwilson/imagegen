@@ -29,12 +29,16 @@
 - A run holds its name with an empty `.NAME.claimed` file while it is going. Two runs started at the same moment could share a name when they saved different kinds of file, and one's sidecar could end up beside the other's image. Names that differ only in case, or in how an accented letter is written (as one code point or as two), count as one name.
 - A PNG's text also says how many inputs the request had (`inputs`). Only a PNG that `--format png` asked for holds the prompt: an image that fell back to PNG, because WebP could not hold it or its format was not known, no longer does.
 - The summary lists each input by its path, where it gave a count.
+- **Python: a keyword that `ImageRequest` or `generate_image()` does not take is a `TypeError`**, as for any function; it was a `RequestError`. `ImageRequest` now has an ordinary signature, which an editor can show.
+- A sweep says how many runs and requests it will make before it sends the first, and its runs share one client.
+- `--help` lists the options under four headings.
 
 ### Fixed
 
 - An option given on the command line is no longer dropped without a word when a swept one cannot be combined with it (`--aspect 16:9 --sweep image-size=1280x720,4K`); it is an error, as it is without the sweep.
 - `--json` prints its document for a command line that cannot be parsed and for a prompt that cannot be read; it used to print nothing. The document names only the sidecars that were written, keeps the responses of a run that was interrupted, and its `error` is the first error, as documented.
 - A response that was received is in the result even when its first image could not be saved, with what the model said, and so is every finished response wherever in the run an interrupt lands.
+- An answer from the API that is not JSON, such as a proxy's error page, ends the run with an error like any other failure; it gave a traceback.
 - A file that fails as it is closed, when the last of it is written to a full disk, is removed like one that fails sooner.
 - `gemini-imageinfo` shows a recorded temperature of 0.
 - An image the model returned empty is skipped with a warning, where an empty file used to be saved.

@@ -11,6 +11,7 @@ __all__ = [
     "GenerationInterrupted",
     "ImagegenError",
     "RequestError",
+    "UnreadableResponseError",
 ]
 
 
@@ -60,3 +61,11 @@ class GenerationInterrupted(KeyboardInterrupt):
     def __init__(self, result: GenerationResult) -> None:
         super().__init__()
         self.result = result
+
+
+class UnreadableResponseError(Exception):
+    """The API answered with something that is not a response.
+
+    Not an ImagegenError: generate() never lets it out by itself. It is the
+    __cause__ of the GenerationError that the run ends with.
+    """

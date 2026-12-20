@@ -1,0 +1,153 @@
+"""generate() through the real SDK, over a transport that answers from here.
+
+The fake client of the other tests stands in for the SDK. These go through
+it: what the SDK makes of a config, and what it makes of an answer.
+"""
+
+import base64
+import importlib
+import json
+from typing import Any
+
+import pytest
+from google.genai import types
+
+# The class itself: conftest.py blocks the name the package looks it up by.
+from google.genai.client import Client
+
+from gemini_imagegen import GenerationError, ImageRequest, generate
+from tests.helpers import mask_files, png_bytes
+
+
+def _http_library() -> Any:
+    """The HTTP library the SDK uses: httpx2, or httpx with older releases."""
+    for name in ("httpx2", "httpx"):
+        try:
+            return importlib.import_module(name)
+        except ImportError:
+            continue
+    raise AssertionError("the SDK has no HTTP library installed")
+
+
+httpx = _http_library()
+IMAGE = {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png_bytes()).decode()}}
+
+
+def _spelt_one_way(sent: Any) -> Any:
+    """sent with every key in camelCase: the SDK sends some in snake_case, which the API takes."""
+    if isinstance(sent, list):
+        return [_spelt_one_way(item) for item in sent]
+    if not isinstance(sent, dict):
+        return sent
+    return {
+        "".join((word.capitalize() if i else word) for i, word in enumerate(key.split("_"))): (
+            _spelt_one_way(value)
+        )
+        for key, value in sent.items()
+    }
+
+
+def answer(*parts: dict[str, Any], **rest: Any) -> dict[str, Any]:
+    """The JSON of a response holding parts."""
+    candidate = {"content": {"role": "model", "parts": list(parts)}, "finishReason": "STOP"}
+    return {"candidates": [candidate], **rest}
+
+
+@pytest.fixture
+def api():
+    """A client whose requests are answered here; returns (connect, requests seen).
+
+    connect(*answers) gives the client. Each answer is a status and a JSON
+    body, bytes for a body that is not JSON, or an exception to raise.
+    """
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def connect(*answers: Any) -> Client:
+        waiting = iter(answers)
+
+        def handler(request: Any) -> Any:
+            seen.append((str(request.url), _spelt_one_way(json.loads(request.content))))
+            reply = next(waiting)
+            if isinstance(reply, Exception):
+                raise reply
+            if isinstance(reply, bytes):
+                return httpx.Response(200, content=reply, headers={"content-type": "text/html"})
+            status, body = reply
+            return httpx.Response(status, json=body)
+
+        options = types.HttpOptions(client_args={"transport": httpx.MockTransport(handler)})
+        return Client(api_key="not-a-key", http_options=options)
+
+    return connect, seen
+
+
+def refusal(status: int, message: str) -> tuple[int, dict[str, Any]]:
+    return status, {"error": {"code": status, "message": message, "status": "REFUSED"}}
+
+
+def test_a_request_is_sent_as_the_api_takes_it_and_its_image_is_saved(api, tmp_path):
+    connect, seen = api
+    request = ImageRequest("A cat", aspect_ratio="16:9", temperature=0.5, thinking_level="high")
+    result = generate(request, tmp_path, client=connect((200, answer({"text": "Here."}, IMAGE))))
+    (url, body), (outcome,) = seen[0], result.responses
+    assert url.endswith(f"/models/{request.model_id}:generateContent")
+    assert "/v1alpha/" not in url
+    assert body["contents"] == [{"parts": [{"text": "A cat"}], "role": "user"}]
+    assert body["generationConfig"]["imageConfig"] == {"aspectRatio": "16:9"}
+    assert body["generationConfig"]["temperature"] == 0.5
+    assert body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+    assert outcome.text == ("Here.",)
+    assert outcome.images[0].path.read_bytes() == png_bytes()
+
+
+def test_a_mask_edit_goes_to_the_preview_version_with_its_files_inline(api, tmp_path):
+    connect, seen = api
+    base, mask = mask_files(tmp_path)
+    request = ImageRequest("Add a balloon", inputs=[base], mask=mask, transparent=True)
+    generate(request, tmp_path / "out", client=connect((200, answer(IMAGE))))
+    url, body = seen[0]
+    assert "/v1alpha/" in url
+    assert body["generationConfig"]["imageConfig"]["background"] == "TRANSPARENT"
+    text, *files = body["contents"][0]["parts"]
+    assert text == {"text": "Add a balloon"}
+    assert [part["inlineData"]["mimeType"] for part in files] == ["image/jpeg", "image/png"]
+    # The SDK sends bytes in the URL-safe alphabet, without padding.
+    sent = files[0]["inlineData"]["data"]
+    assert base64.urlsafe_b64decode(sent + "=" * (-len(sent) % 4)) == base.read_bytes()
+
+
+def test_a_busy_api_is_asked_again(api, tmp_path, waits):
+    connect, seen = api
+    busy = refusal(503, "The model is overloaded")
+    result = generate(
+        ImageRequest("A cat"), tmp_path, client=connect(busy, busy, (200, answer(IMAGE)))
+    )
+    assert (len(seen), waits, len(result.files)) == (3, [2, 8], 1)
+
+
+def test_a_refusal_is_a_generation_error_with_the_apis_words(api, tmp_path):
+    connect, _ = api
+    with pytest.raises(GenerationError, match="Unknown name"):
+        generate(ImageRequest("A cat"), tmp_path, client=connect(refusal(400, "Unknown name")))
+
+
+def test_an_answer_that_is_not_json_is_a_generation_error(api, tmp_path):
+    connect, _ = api
+    with pytest.raises(GenerationError, match="The API's answer was not JSON") as exc:
+        generate(ImageRequest("A cat"), tmp_path, client=connect(b"<html>Bad gateway</html>"))
+    cause = exc.value.__cause__
+    assert cause is not None
+    assert isinstance(cause.__cause__, json.JSONDecodeError)
+
+
+def test_a_connection_that_fails_is_a_generation_error(api, tmp_path):
+    connect, _ = api
+    with pytest.raises(GenerationError, match="no route"):
+        generate(ImageRequest("A cat"), tmp_path, client=connect(httpx.ConnectError("no route")))
+
+
+def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
+    connect, _ = api
+    blocked = {"promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "Not that."}}
+    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, blocked)))
+    assert result.responses[0].no_image_reason == "the prompt was blocked (SAFETY): Not that"

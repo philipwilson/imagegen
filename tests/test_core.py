@@ -352,8 +352,8 @@ def test_each_response_without_an_image_is_warned_about(tmp_path, fake_api, capl
 
 
 def test_generate_image_rejects_an_option_that_is_not_a_field():
-    # Untyped callers get the same answer that mypy gives typed ones.
-    with pytest.raises(RequestError, match=r"Unknown option 'aspect'\. Choose from: model, aspect"):
+    # Untyped callers get at run time the answer that mypy gives typed ones.
+    with pytest.raises(TypeError, match="unexpected keyword argument 'aspect'"):
         generate_image("a cat", aspect="16:9")  # type: ignore[call-arg]
 
 

@@ -85,7 +85,8 @@ class ModelResponse:
     Attributes:
         text: What the model said in words, its thoughts aside.
         images: The images it returned, in order, its thoughts aside. One
-            that came empty is among them: it still has a place in their order.
+            that came empty, or without its data, is among them: it still
+            has a place in their order.
         no_image: Why no image came of it, as far as the response says, as a
             kind and a sentence. It is what to report if none of images is
             saved, and says so whether or not there are any.
@@ -100,20 +101,20 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
     """response as a ModelResponse: the one place the SDK's response is taken apart."""
     parts = [part for part in response.parts or () if not part.thought]
     text = tuple(part.text for part in parts if part.text)
-    # Before the payloads are looked at: an image that came without its data
-    # was still an image the model returned, not an answer in words alone.
-    has_inline_data = any(part.inline_data is not None for part in parts)
-    return ModelResponse(
-        text, returned_images(parts), _no_image(response, bool(text), has_inline_data)
-    )
+    images = returned_images(parts)
+    return ModelResponse(text, images, _no_image(response, bool(text), bool(images)))
 
 
 def returned_images(parts: Iterable[types.Part]) -> tuple[ReturnedImage, ...]:
-    """The images among a response's parts, the model's thoughts aside."""
+    """The images among a response's parts, the model's thoughts aside.
+
+    One that came without its data is among them, empty: it was still an
+    image the model returned, and has its place in their order.
+    """
     return tuple(
-        ReturnedImage(part.inline_data.data, part.inline_data.mime_type or "")
+        ReturnedImage(part.inline_data.data or b"", part.inline_data.mime_type or "")
         for part in parts
-        if not part.thought and part.inline_data is not None and part.inline_data.data is not None
+        if not part.thought and part.inline_data is not None
     )
 
 

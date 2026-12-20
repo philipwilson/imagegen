@@ -206,3 +206,31 @@ def test_an_image_that_came_without_its_data_is_unreadable_whatever_was_said(
     (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=client).responses
     assert outcome.no_image_kind is NoImageKind.UNREADABLE
     assert outcome.text == tuple(part["text"] for part in words)
+
+
+@pytest.mark.parametrize(
+    "preview",
+    [
+        {"mimeType": "image/png"},
+        {"mimeType": "image/png", "data": None},
+        {"mimeType": "image/png", "data": ""},
+    ],
+)
+def test_an_svg_preview_that_came_without_its_data_keeps_its_place(api, tmp_path, preview):
+    connect, _ = api
+    svg = base64.b64encode(b'<svg xmlns="http://www.w3.org/2000/svg"/>').decode()
+    parts = [
+        {"inlineData": {"mimeType": "image/svg+xml", "data": svg}},
+        {"inlineData": preview},
+        IMAGE,
+    ]
+    request = ImageRequest("A logo", svg=True)
+    result = generate(
+        request, tmp_path, name="logo", sidecar=True, client=connect((200, answer(*parts)))
+    )
+    # The image after the preview is one of its own, not the preview.
+    assert [(image.path.name, image.preview) for image in result.images] == [
+        ("logo_1.svg", None),
+        ("logo_2.png", None),
+    ]
+    assert [path.name for path in result.sidecars] == ["logo_1.json", "logo_2.json"]

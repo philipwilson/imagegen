@@ -815,6 +815,7 @@ def test_a_prepared_run_cannot_be_sent_once_its_block_has_ended(tmp_path, fake_a
     [
         ([types.Part(text="No.")], NoImageKind.TEXT_ONLY),
         ([types.Part(text="Here."), image_part()], None),
+        ([types.Part(text="Here."), blob_part(b"")], NoImageKind.UNREADABLE),
     ],
 )
 def test_a_stop_while_the_models_words_are_logged_keeps_why_there_was_no_image(

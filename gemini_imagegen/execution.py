@@ -197,9 +197,11 @@ def _send(
         # A response that was received and is not among the outcomes yet is
         # reported with whatever of it was saved.
         if answer is not None and len(outcomes) == i:
-            # Why it held no image is known if it returned none. If it returned
-            # some and none was saved yet, that is the stop's doing, not the response's.
-            kind, reason = (None, None) if answer.images else answer.no_image
+            # Why it held no image is known if it returned none with anything
+            # in it. If it returned one that was not saved yet, that is the
+            # stop's doing, not the response's.
+            has_data = any(image.data for image in answer.images)
+            kind, reason = (None, None) if has_data else answer.no_image
             outcomes.append(
                 ResponseOutcome(files.saved_since(saved_before), answer.text, reason, kind)
             )

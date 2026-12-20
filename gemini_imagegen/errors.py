@@ -25,7 +25,7 @@ class GenerationError(ImagegenError):
     """A run failed once it was under way.
 
     The API refused or failed a request, the network failed, or a file could
-    not be read or written. saved_files lists the images saved before the
+    not be written. saved_files lists the images saved before the
     failure, often none; __cause__ is the underlying error.
     """
 

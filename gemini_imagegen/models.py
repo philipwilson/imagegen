@@ -8,6 +8,8 @@ __all__ = [
     "ASPECT_RATIOS",
     "DEFAULT_MODEL",
     "EXTREME_ASPECT_RATIOS",
+    "GEMINI3_ASPECT_RATIOS",
+    "GEMINI_ASPECT_RATIOS",
     "IMAGE_SIZES",
     "MAX_INPUTS",
     "MODEL_SPECS",
@@ -75,18 +77,20 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         deprecated="shutdown 2027-03-15, use flash-lite or nb21",
     ),
     "flash2": _gemini3(
-        "gemini-3.1-flash-image",
-        "Nano Banana 2",
+        model_id="gemini-3.1-flash-image",
+        description="Nano Banana 2",
         deprecated="since 2026-10-06, no shutdown date yet, use nb21 or nb3",
     ),
     "flash-lite": _gemini3(
-        "gemini-3.1-flash-lite-image", "Nano Banana 2 Lite", supports_search=False
+        model_id="gemini-3.1-flash-lite-image",
+        description="Nano Banana 2 Lite",
+        supports_search=False,
     ),
-    # Pro accepts image sizes and Google Search, but not panoramic ratios or
-    # video inputs (verified against the API).
+    # Pro accepts image sizes and Google Search, but not panoramic ratios
+    # (verified October 2026) or video inputs (verified December 2026).
     "pro": _gemini3(
-        "gemini-3-pro-image",
-        "Nano Banana Pro - higher quality",
+        model_id="gemini-3-pro-image",
+        description="Nano Banana Pro - higher quality",
         aspect_ratios=GEMINI_ASPECT_RATIOS,
         thinking_levels=("low", "high"),
         supports_video=False,
@@ -95,8 +99,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     # also requested, so one request would save two files. Requesting IMAGE alone
     # yields exactly one part (verified October 2026).
     "nb21": _gemini3(
-        "gemini-nano-banana-2.1",
-        "Nano Banana 2.1",
+        model_id="gemini-nano-banana-2.1",
+        description="Nano Banana 2.1",
         response_modalities=("IMAGE",),
         thinking_levels=("minimal", "medium", "high"),
     ),
@@ -108,8 +112,8 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     # dimensions, mask editing, upscaling and video/PDF inputs were verified
     # against the Gemini API in December 2026.
     "nb3": _gemini3(
-        "gemini-nano-banana-3",
-        "Nano Banana 3 - latest, up to 8K",
+        model_id="gemini-nano-banana-3",
+        description="Nano Banana 3 - latest, up to 8K",
         image_sizes=("1K", "2K", "4K", "8K"),
         thinking_levels=("minimal", "medium", "high"),
         supports_transparent=True,
@@ -138,5 +142,5 @@ THINKING_LEVELS = tuple(
 
 
 def models_supporting(predicate: Callable[[ModelSpec], bool]) -> list[str]:
-    """Aliases whose spec satisfies predicate(spec). Used to build CLI help."""
+    """The aliases whose spec satisfies predicate(spec), in table order."""
     return [alias for alias, spec in MODEL_SPECS.items() if predicate(spec)]

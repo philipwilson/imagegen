@@ -250,12 +250,12 @@ def test_info_on_an_image_without_metadata(tmp_path, capsys):
 
 
 def test_info_missing_file(tmp_path, capsys):
-    assert info.main([str(tmp_path / "nope.png")]) == 1
+    assert info.main([str(tmp_path / "nope.png")]) == 2
     assert "File not found" in capsys.readouterr().err
 
 
 def test_info_file_that_is_not_an_image(tmp_path, capsys):
     bad = tmp_path / "not_an_image.png"
     bad.write_text("garbage")
-    assert info.main([str(bad)]) == 1
-    assert "Error opening image" in capsys.readouterr().err
+    assert info.main([str(bad)]) == 2
+    assert "not_an_image.png as an image" in capsys.readouterr().err

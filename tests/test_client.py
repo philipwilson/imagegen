@@ -8,7 +8,19 @@ from google import genai
 from google.genai import errors
 
 from gemini_imagegen import CredentialsError, client
-from gemini_imagegen.client import CLIENT_ERRORS
+from gemini_imagegen.client import API_KEY_VARIABLES, CLIENT_ERRORS
+
+
+@pytest.fixture(autouse=True)
+def _no_credentials_in_the_environment(monkeypatch):
+    """Each test starts with none of the variables create_client() reads."""
+    for name in (
+        *API_KEY_VARIABLES,
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def test_client_errors_cover_the_sdk_auth_and_transport():
@@ -26,12 +38,29 @@ def test_client_errors_cover_the_sdk_auth_and_transport():
 
 def test_create_client_prefers_api_key(monkeypatch):
     monkeypatch.setenv("GOOGLE_GENERATIVE_AI_API_KEY", "test-key")
-    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
 
     with patch.object(genai, "Client") as mock_client:
         client.create_client()
 
     mock_client.assert_called_once_with(api_key="test-key")
+
+
+@pytest.mark.parametrize(
+    ("variables", "expected"),
+    [
+        (("GEMINI_API_KEY",), "GEMINI_API_KEY"),
+        (("GEMINI_API_KEY", "GOOGLE_API_KEY"), "GOOGLE_API_KEY"),
+        (API_KEY_VARIABLES, "GOOGLE_GENERATIVE_AI_API_KEY"),
+    ],
+)
+def test_the_first_api_key_variable_that_is_set_wins(monkeypatch, variables, expected):
+    for name in variables:
+        monkeypatch.setenv(name, f"key-from-{name}")
+
+    with patch.object(genai, "Client") as mock_client:
+        client.create_client()
+
+    mock_client.assert_called_once_with(api_key=f"key-from-{expected}")
 
 
 def test_create_client_forces_vertex_when_env_set(monkeypatch):
@@ -55,11 +84,7 @@ def test_create_client_forces_vertex_when_env_set(monkeypatch):
     )
 
 
-def test_create_client_falls_back_to_adc_project_and_global_location(monkeypatch):
-    monkeypatch.delenv("GOOGLE_GENERATIVE_AI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
-    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
-    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+def test_create_client_falls_back_to_adc_project_and_global_location():
     fake_creds = object()
 
     with (
@@ -76,10 +101,7 @@ def test_create_client_falls_back_to_adc_project_and_global_location(monkeypatch
     )
 
 
-def test_create_client_raises_when_no_credentials(monkeypatch):
-    monkeypatch.delenv("GOOGLE_GENERATIVE_AI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
-
+def test_create_client_raises_when_no_credentials():
     with (
         patch(
             "google.auth.default",
@@ -90,11 +112,7 @@ def test_create_client_raises_when_no_credentials(monkeypatch):
         client.create_client()
 
 
-def test_create_client_raises_when_adc_missing_project(monkeypatch):
-    monkeypatch.delenv("GOOGLE_GENERATIVE_AI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
-    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
-
+def test_create_client_raises_when_adc_missing_project():
     with (
         patch("google.auth.default", return_value=(object(), None)),
         pytest.raises(CredentialsError, match="no project is set"),

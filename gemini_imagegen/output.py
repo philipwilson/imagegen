@@ -23,28 +23,33 @@ SVG_MIME_TYPE = "image/svg+xml"
 JPEG_QUALITY = 90
 
 
+def _saved(image: Image.Image, image_format: str, **options: object) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format=image_format, **options)
+    return buffer.getvalue()
+
+
+# Each encoder keeps the image's colour profile. Pillow's PNG writer does so
+# by itself; its WebP and JPEG writers have to be handed it.
 def _encode_png(image: Image.Image, metadata: Mapping[str, str]) -> bytes:
     pnginfo = PngInfo()
     for key, value in metadata.items():
         pnginfo.add_text(key, value)
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG", pnginfo=pnginfo)
-    return buffer.getvalue()
+    return _saved(image, "PNG", pnginfo=pnginfo)
 
 
 def _encode_webp(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
-    buffer = io.BytesIO()
-    image.save(buffer, format="WEBP")
-    return buffer.getvalue()
+    return _saved(image, "WEBP", icc_profile=image.info.get("icc_profile"))
 
 
 def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
-    # JPEG has no alpha channel.
+    icc_profile = image.info.get("icc_profile")
     if image.mode not in ("RGB", "L"):
-        image = image.convert("RGB")
-    buffer = io.BytesIO()
-    image.save(buffer, format="JPEG", quality=JPEG_QUALITY)
-    return buffer.getvalue()
+        # JPEG has no alpha channel, so what is transparent is shown on white.
+        rgba = image.convert("RGBA")
+        image = Image.new("RGB", rgba.size, "white")
+        image.paste(rgba, mask=rgba.getchannel("A"))
+    return _saved(image, "JPEG", icc_profile=icc_profile, quality=JPEG_QUALITY)
 
 
 class _Format(NamedTuple):
@@ -124,28 +129,27 @@ class OutputFiles:
         preview, and the pair shares one file number. A part that is not a
         readable image is skipped with a warning.
         """
-        svg_awaits_preview = False
+        previous_was_svg = False
         for data, mime_type in _returned_images(parts):
-            if mime_type.startswith(SVG_MIME_TYPE):
-                self._count += 1
-                self._write("svg", data)
-                svg_awaits_preview = True
-                continue
-            try:
-                extension, encoded = self._encode(data, mime_type)
-            except UnidentifiedImageError:
-                log.warning(
-                    "Skipped a returned part of type '%s' that is not a readable image.", mime_type
-                )
-                continue
-            if svg_awaits_preview:
-                svg_awaits_preview = False
-                self._write(extension, encoded, note=" (SVG preview)")
+            is_svg = mime_type.startswith(SVG_MIME_TYPE)
+            if is_svg:
+                extension, encoded = "svg", data
             else:
-                if self._svg:
-                    log.warning("The model returned no SVG for this image, only a raster image.")
+                try:
+                    extension, encoded = self._encode(data, mime_type)
+                except UnidentifiedImageError:
+                    log.warning(
+                        "Skipped a returned part of type '%s' that is not a readable image.",
+                        mime_type,
+                    )
+                    continue
+            is_preview = previous_was_svg and not is_svg
+            if not is_preview:
                 self._count += 1
-                self._write(extension, encoded)
+                if self._svg and not is_svg:
+                    log.warning("The model returned no SVG for this image, only a raster image.")
+            self._write(extension, encoded, note=" (SVG preview)" if is_preview else "")
+            previous_was_svg = is_svg
 
     def _encode(self, data: bytes, mime_type: str) -> tuple[str, bytes]:
         """One returned raster image in the run's output format: (file extension, bytes)."""

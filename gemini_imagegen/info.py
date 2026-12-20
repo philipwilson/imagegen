@@ -1,12 +1,18 @@
-"""Display the metadata gemini-imagegen embeds in the PNG files it saves."""
+"""Display the metadata gemini-imagegen embeds in the PNG files it saves.
+
+Exit status: 0 if the file was read, 2 if it is missing or not an image.
+"""
 
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from PIL import Image
 
 __all__ = ["main"]
+
+EXIT_USAGE = 2  # what argparse itself exits with
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -14,7 +20,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="gemini-imageinfo", description="Display metadata from Gemini-generated images"
     )
-    parser.add_argument("image", help="Path to a PNG image file")
+    parser.add_argument("image", type=Path, help="Path to a PNG image file")
     args = parser.parse_args(argv)
 
     try:
@@ -24,17 +30,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             metadata = {key: value for key, value in img.info.items() if isinstance(value, str)}
     except FileNotFoundError:
         print(f"Error: File not found: {args.image}", file=sys.stderr)
-        return 1
+        return EXIT_USAGE
     except (OSError, Image.DecompressionBombError) as e:
-        print(f"Error opening image: {e}", file=sys.stderr)
-        return 1
+        print(f"Error: Cannot read {args.image} as an image: {e}", file=sys.stderr)
+        return EXIT_USAGE
 
     if not metadata:
         print("No metadata found.")
     for key, value in metadata.items():
         print(f"{key}: {value}")
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

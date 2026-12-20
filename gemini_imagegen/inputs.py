@@ -1,0 +1,261 @@
+"""The inputs of a request: classified by name, then read once, as they are sent."""
+
+import io
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from google.genai import types
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from .errors import RequestError
+
+__all__ = [
+    "PDF_SUFFIX",
+    "VIDEO_MIME_TYPES",
+    "ImageFile",
+    "Input",
+    "PdfFile",
+    "VideoFile",
+    "YouTubeVideo",
+    "input_part",
+    "mask_edit_parts",
+    "parse_input",
+]
+
+# A video is a local file or a YouTube URL (any youtube.com or youtu.be
+# address; the API decides which it can read); other URLs are not fetched.
+# Local videos and PDFs are sent inline. No size limit is enforced here:
+# inline videos up to 210 MB were accepted by the Gemini API (verified
+# December 2026).
+_URL = re.compile(r"[a-z][a-z0-9+.-]+://", re.IGNORECASE)
+_YOUTUBE_URL = re.compile(r"https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be)/\S+", re.IGNORECASE)
+_YOUTUBE_MIME_TYPE = "video/mp4"
+PDF_SUFFIX = ".pdf"
+_PDF_MIME_TYPE = "application/pdf"
+# The file names taken for local videos, and the MIME type each is sent with
+# (the one Python's mimetypes module gives the name). A table, because what
+# mimetypes knows varies with the Python version and the machine.
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/x-m4v",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".wmv": "video/x-ms-wmv",
+    ".flv": "video/x-flv",
+    ".3gp": "video/3gpp",
+}
+
+# Images in these formats (as Pillow names them) are sent as the file's own
+# bytes, which keeps what re-encoding loses: the EXIF orientation of a phone
+# photo, and the compression. The Gemini API accepted them and showed the
+# model a rotated JPEG the way it is displayed. MPO is a camera's JPEG holding
+# several pictures; the API read the first (all verified December 2026). Any
+# other image Pillow can read is converted to PNG.
+_FORMATS_SENT_AS_THEY_ARE = {
+    "PNG": "image/png",
+    "JPEG": "image/jpeg",
+    "MPO": "image/jpeg",
+    "WEBP": "image/webp",
+}
+# HEIF photos, the iPhone's format, are also sent as they are: the Gemini API
+# reads them (image/heic verified December 2026) and Pillow does not. They are
+# known by the brand in the file's header, and nothing else about them is
+# checked here.
+_HEIF_MIME_TYPES = {
+    b"heic": "image/heic",
+    b"heix": "image/heic",
+    b"mif1": "image/heif",
+    b"msf1": "image/heif",
+}
+# The modes Pillow can write to a PNG file.
+_PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
+# What Pillow raises for a file it cannot open or decode as an image.
+_UNREADABLE_IMAGE = (OSError, Image.DecompressionBombError)
+# A mask pixel brighter than this counts as white.
+_MASK_WHITE_ABOVE = 127
+
+
+@dataclass(frozen=True)
+class ImageFile:
+    """A reference image. The file itself says what format it holds, once it is read."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class PdfFile:
+    """A PDF document, sent inline."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class VideoFile:
+    """A local video, sent inline as mime_type."""
+
+    path: Path
+    mime_type: str
+
+
+@dataclass(frozen=True)
+class YouTubeVideo:
+    """A video the API fetches itself from a YouTube URL."""
+
+    url: str
+
+
+Input = ImageFile | PdfFile | VideoFile | YouTubeVideo
+
+
+def parse_input(ref: Path | str) -> Input:
+    """Classify one input by its name alone; nothing is read.
+
+    A PDF_SUFFIX name is a PDF, a name ending in a key of VIDEO_MIME_TYPES is
+    a video, and any other file is taken for an image, which input_part()
+    confirms by reading it. Raises RequestError for a URL that cannot be sent.
+    """
+    if isinstance(ref, str) and _URL.match(ref):
+        if not _YOUTUBE_URL.fullmatch(ref):
+            raise RequestError(
+                f"Unsupported URL input: {ref}. Only YouTube URLs are accepted; "
+                "download other files and pass the local path"
+            )
+        return YouTubeVideo(ref)
+    path = Path(ref)
+    suffix = path.suffix.lower()
+    if suffix == PDF_SUFFIX:
+        return PdfFile(path)
+    if suffix in VIDEO_MIME_TYPES:
+        return VideoFile(path, VIDEO_MIME_TYPES[suffix])
+    return ImageFile(path)
+
+
+def input_part(item: Input) -> types.Part:
+    """item as it is sent, its file read once. Raises RequestError if it cannot be used."""
+    match item:
+        case YouTubeVideo(url):
+            file_data = types.FileData(file_uri=url, mime_type=_YOUTUBE_MIME_TYPE)
+            return types.Part(file_data=file_data)
+        case ImageFile(path):
+            return types.Part(inline_data=_image_blob(path))
+        case PdfFile(path):
+            blob = types.Blob(data=_read(path, "PDF"), mime_type=_PDF_MIME_TYPE)
+            return types.Part(inline_data=blob)
+        case VideoFile(path, mime_type):
+            blob = types.Blob(data=_read(path, "video"), mime_type=mime_type)
+            return types.Part(inline_data=blob)
+
+
+def mask_edit_parts(base_path: Path, mask_path: Path) -> tuple[types.Part, types.Part]:
+    """The base image and the mask of a mask edit, each labelled with its role.
+
+    Raises RequestError if the pair breaks a rule the API enforces: the mask
+    is a PNG with the base image's pixel dimensions and some white in it, and
+    the base image is opaque.
+    """
+    base_data = _read(base_path, "image")
+    mask_data = _read(mask_path, "mask")
+    with _decoded(base_data, base_path, "image") as base:
+        # The API compares against the base image as displayed.
+        base_size = ImageOps.exif_transpose(base).size
+        has_alpha = "A" in base.getbands() or "transparency" in base.info
+        transparent = has_alpha and _extrema(base.convert("RGBA").getchannel("A"))[0] < 255
+        base_blob = _sendable(base, base_data)
+    with _decoded(mask_data, mask_path, "mask") as mask:
+        mask_format, mask_size = mask.format, mask.size
+        _, brightest = _extrema(mask.convert("L"))
+
+    if transparent:
+        raise RequestError(
+            "The base image has transparent pixels, which mask editing does not accept: "
+            f"{base_path}"
+        )
+    if mask_format != "PNG":
+        raise RequestError(f"The mask must be a PNG file, got {mask_format}: {mask_path}")
+    if mask_size != base_size:
+        raise RequestError(
+            f"The mask is {mask_size[0]}x{mask_size[1]} but the base image is "
+            f"{base_size[0]}x{base_size[1]}; they must match exactly"
+        )
+    if brightest <= _MASK_WHITE_ABOVE:
+        raise RequestError("The mask has no white pixels; white marks the area to edit")
+
+    mask_blob = types.Blob(data=mask_data, mime_type="image/png")
+    return (
+        _labelled(base_blob, types.ImageReferenceType.BASE_IMAGE),
+        _labelled(mask_blob, types.ImageReferenceType.MASK),
+    )
+
+
+def _labelled(blob: types.Blob, role: types.ImageReferenceType) -> types.Part:
+    return types.Part(inline_data=blob, image_metadata=types.ImageMetadata(reference_type=role))
+
+
+def _read(path: Path, noun: str) -> bytes:
+    """The file's bytes; noun says what the file is in the error if there are none."""
+    if not path.is_file():
+        raise RequestError(f"{noun[0].upper()}{noun[1:]} not found: {path}")
+    try:
+        return path.read_bytes()
+    except OSError as e:
+        raise RequestError(f"Cannot read {noun} {path}: {e.strerror or e}") from e
+
+
+@contextmanager
+def _decoded(data: bytes, path: Path, noun: str) -> Iterator[Image.Image]:
+    """data opened as an image for the block.
+
+    What Pillow raises, on opening it or inside the block, becomes a
+    RequestError naming path.
+    """
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            yield image
+    except UnidentifiedImageError as e:
+        accepted = (
+            f" Inputs are images, PDFs ({PDF_SUFFIX}) and videos ({', '.join(VIDEO_MIME_TYPES)})"
+            if noun == "image"
+            else ""
+        )
+        raise RequestError(f"Cannot read {noun} {path}: it is not an image.{accepted}") from e
+    except _UNREADABLE_IMAGE as e:
+        raise RequestError(f"Cannot read {noun} {path}: {e}") from e
+
+
+def _image_blob(path: Path) -> types.Blob:
+    data = _read(path, "image")
+    heif_mime_type = _HEIF_MIME_TYPES.get(data[8:12]) if data[4:8] == b"ftyp" else None
+    if heif_mime_type is not None:
+        return types.Blob(data=data, mime_type=heif_mime_type)
+    with _decoded(data, path, "image") as image:
+        return _sendable(image, data)
+
+
+def _sendable(image: Image.Image, data: bytes) -> types.Blob:
+    """The file's own bytes, or a PNG copy if its format is not one sent as it is."""
+    mime_type = _FORMATS_SENT_AS_THEY_ARE.get(image.format or "")
+    if mime_type is not None:
+        return types.Blob(data=data, mime_type=mime_type)
+    # The copy has no EXIF data, so it is turned the way the original is displayed.
+    copy = ImageOps.exif_transpose(image)
+    if copy.mode not in _PNG_MODES:
+        copy = copy.convert("RGBA" if "A" in copy.getbands() else "RGB")
+    buffer = io.BytesIO()
+    copy.save(buffer, format="PNG")
+    return types.Blob(data=buffer.getvalue(), mime_type="image/png")
+
+
+def _extrema(band: Image.Image) -> tuple[float, float]:
+    """(lowest, highest) pixel value of a single-band image."""
+    lowest, highest = band.getextrema()
+    # Pillow returns a pair per band; with one band, the pair itself.
+    assert isinstance(lowest, (int, float))
+    assert isinstance(highest, (int, float))
+    return lowest, highest

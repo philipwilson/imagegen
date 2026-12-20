@@ -27,6 +27,8 @@ Or create a `.env` file in the directory you run `gemini-imagegen` from (or one 
 GOOGLE_GENERATIVE_AI_API_KEY=your-api-key
 ```
 
+`GOOGLE_API_KEY` and `GEMINI_API_KEY`, the names Google's own SDK reads, are used if `GOOGLE_GENERATIVE_AI_API_KEY` is not set, in that order.
+
 Only the command-line tool reads `.env`. The Python API reads the environment as it is.
 
 ### Option 2: Application Default Credentials (Vertex AI)
@@ -172,7 +174,8 @@ Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking 
 - **Video** (`flash2`, `flash-lite`, `nb21`, `nb3`): a local video file or a YouTube URL. Other URLs are not fetched. `flash-lite` has a 65,536-token input limit: a 3-second clip works, a several-minute video does not.
 - **PDF** (all models): a local `.pdf` file.
 - An input is classified by its file name: `.pdf` is a PDF; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`, `.avi`, `.mpeg`, `.mpg`, `.wmv`, `.flv` and `.3gp` are videos; any other file is opened as an image.
-- PNG, JPEG and WebP images are sent as they are, so a photo keeps its EXIF orientation. An image in another format is converted to PNG first.
+- PNG, JPEG, WebP and HEIC/HEIF images are sent as they are, so a photo keeps its EXIF orientation. An image in another format is converted to PNG first (an animation as its first frame).
+- Every input file is read before anything is sent, so a missing or unreadable one costs nothing.
 - Local videos and PDFs are sent inline in the request, so large files make for slow uploads.
 
 **Masked editing** (`--mask`, `nb3` only) restricts an edit to part of an image. The first `-i` is the base image; the mask is a PNG with exactly the same pixel dimensions, white where the model may paint and black where the image must stay as it is. Pixels along the mask boundary can still shift slightly for blending. Further `-i` images act as ordinary references. The output keeps the base image's shape unless you pass `--aspect`. The base image must be opaque, and `--mask` cannot be combined with `--svg`; it does work with `--transparent`.
@@ -225,7 +228,7 @@ print(img.info)  # {'prompt': '...', 'model': '...', ...}
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one. The values it refers to (`MODEL_SPECS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `MAX_INPUTS`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`) can be imported from `gemini_imagegen`.
+`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `MAX_INPUTS`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`) can be imported from `gemini_imagegen`.
 
 ```python
 from gemini_imagegen import generate_image
@@ -247,6 +250,14 @@ from gemini_imagegen import ImageRequest, generate
 
 request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio="16:9")
 saved_files = generate(request, "output")
+
+# Pass your own google-genai client to reuse it across requests; otherwise each
+# call creates one from the environment and closes it
+from google import genai
+
+with genai.Client() as client:
+    for prompt in ("A lighthouse at dawn", "A lighthouse at dusk"):
+        generate_image(prompt=prompt, client=client)
 
 # Progress and warnings go to the "gemini_imagegen" logger; nothing is printed
 import logging

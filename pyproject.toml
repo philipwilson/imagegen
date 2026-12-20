@@ -88,6 +88,8 @@ select = [
 ]
 [tool.ruff.lint.per-file-ignores]
 "gemini_imagegen/cli.py" = ["T20"]
+"gemini_imagegen/arguments.py" = ["T20"]
+"gemini_imagegen/reporting.py" = ["T20"]
 "gemini_imagegen/info.py" = ["T20"]
 "tests/*" = ["ANN"]
 

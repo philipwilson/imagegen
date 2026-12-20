@@ -188,14 +188,14 @@ def _sent_image(path: Path, read: Reader) -> tuple[bytes, str]:
     The copy is for a format that is not sent as it is.
     """
     data = read(path, "image")
-    mime_type = _own_mime_type(data)
+    mime_type = _passthrough_mime_type(data)
     if mime_type is not None:
         return data, mime_type
     with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
         return _png_copy(image), "image/png"
 
 
-def _own_mime_type(data: bytes) -> str | None:
+def _passthrough_mime_type(data: bytes) -> str | None:
     """The MIME type of a file that is sent as it is, going by how it starts; else None."""
     if data.startswith(_PNG_SIGNATURE):
         return "image/png"

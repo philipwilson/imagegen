@@ -16,7 +16,12 @@ __all__ = [
 
 
 class ImagegenError(Exception):
-    """Base of every error below."""
+    """Base of the errors a caller is meant to catch.
+
+    Two below are deliberately not among them: GenerationInterrupted is a
+    KeyboardInterrupt, and UnreadableResponseError is only ever the cause
+    of a GenerationError.
+    """
 
 
 class RequestError(ImagegenError, ValueError):

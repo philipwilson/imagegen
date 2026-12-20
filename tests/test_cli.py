@@ -29,7 +29,7 @@ from gemini_imagegen import (
     SavedImage,
     __version__,
     cli,
-    core,
+    execution,
     info,
     settings,
 )
@@ -50,7 +50,7 @@ def run(argv):
 def generate(tmp_path):
     """A mock called as generate() is, once for each run the CLI sends.
 
-    It stands where the CLI makes its runs ready (cli.prepared), and
+    It stands where the CLI makes its runs ready (execution.prepared), and
     reports one saved file.
     """
     result = GenerationResult((ResponseOutcome((SavedImage(tmp_path / "gemini_1.png"),)),))
@@ -59,11 +59,14 @@ def generate(tmp_path):
     @contextmanager
     def prepared(requests, output_dir, *, sidecar, on_saved):
         yield tuple(
-            partial(mock, request, output_dir, name=name, sidecar=sidecar, on_saved=on_saved)
+            execution.PreparedRun(
+                request,
+                partial(mock, request, output_dir, name=name, sidecar=sidecar, on_saved=on_saved),
+            )
             for request, name in requests
         )
 
-    with patch.object(cli, "prepared", prepared):
+    with patch.object(execution, "prepared", prepared):
         yield mock
 
 
@@ -427,7 +430,7 @@ def test_the_librarys_log_is_as_quiet_afterwards_as_it_was_before(fake_api, tmp_
     library.setLevel(logging.WARNING)
     try:
         assert run(["A cat", "-o", str(tmp_path)]) == 0
-        assert not logging.getLogger("gemini_imagegen.core").isEnabledFor(logging.INFO)
+        assert not logging.getLogger("gemini_imagegen.execution").isEnabledFor(logging.INFO)
     finally:
         library.setLevel(level)
 
@@ -449,7 +452,7 @@ def test_progress_goes_to_stdout_and_warnings_to_stderr(fake_api, tmp_path, caps
     assert "  Model: gemini-3.1-flash-lite-image" in captured.out
     assert f"Saved: {tmp_path}" in captured.out
     assert captured.out.endswith("\nSaved 1 file\n")
-    assert captured.err == "Warning: Response 2/2 held no image: the model gave no reason.\n"
+    assert captured.err == "Warning: Response 2/2 held no image: the API's answer held nothing.\n"
 
 
 def test_package_runs_as_a_module():
@@ -562,8 +565,14 @@ def test_json_prints_one_document(fake_api, tmp_path, capsys):
                         "images": [{"path": str(saved), "preview": None, "sidecar": None}],
                         "text": ["Here you are."],
                         "no_image_reason": None,
+                        "no_image_kind": None,
                     },
-                    {"images": [], "text": [], "no_image_reason": "the model gave no reason"},
+                    {
+                        "images": [],
+                        "text": [],
+                        "no_image_reason": "the API's answer held nothing",
+                        "no_image_kind": "empty",
+                    },
                 ],
                 "error": None,
             }
@@ -1253,7 +1262,9 @@ def test_a_sweep_reads_its_input_once(fake_api, tmp_path):
 
 
 def test_a_sweep_without_credentials_sends_nothing(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(core, "create_client", Mock(side_effect=CredentialsError("None found.")))
+    monkeypatch.setattr(
+        execution, "create_client", Mock(side_effect=CredentialsError("None found."))
+    )
     argv = ["A cat", "--sweep", "temperature=0.5,1.5", "-o", str(tmp_path / "out")]
     assert run(argv) == cli.EXIT_FAILED
     assert "Error: None found." in capsys.readouterr().err

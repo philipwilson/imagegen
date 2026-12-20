@@ -16,9 +16,10 @@ from gemini_imagegen import (
     GenerationInterrupted,
     GenerationResult,
     ImageRequest,
+    NoImageKind,
     RequestError,
     ResponseOutcome,
-    core,
+    execution,
     generate,
     generate_image,
     models,
@@ -97,7 +98,7 @@ def test_a_client_that_is_passed_in_is_used_and_left_open(tmp_path):
 
 def test_a_client_generate_creates_is_closed_even_if_the_run_fails(tmp_path, monkeypatch):
     client, _ = fake_client([response(image_part()), errors.ServerError(500, {})])
-    monkeypatch.setattr(core, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda: client)
     generate(ImageRequest("a cat"), tmp_path)
     assert client.closed == 1
     with pytest.raises(GenerationError):
@@ -109,7 +110,7 @@ def test_input_files_are_read_before_a_client_is_created(tmp_path, monkeypatch):
     def no_client():
         raise AssertionError("a client was created")
 
-    monkeypatch.setattr(core, "create_client", no_client)
+    monkeypatch.setattr(execution, "create_client", no_client)
     request = ImageRequest("a cat", inputs=[tmp_path / "does_not_exist.png"])
     out_dir = tmp_path / "should_not_be_created"
     with pytest.raises(RequestError, match="Image not found"):
@@ -274,8 +275,10 @@ def test_a_response_without_an_image_saves_nothing_and_warns(tmp_path, fake_api,
     fake_api([response()])
     result = generate(ImageRequest("a cat"), tmp_path)
     assert result.files == ()
-    assert result.responses == (ResponseOutcome((), no_image_reason="the model gave no reason"),)
-    assert "Response held no image: the model gave no reason." in caplog.text
+    assert result.responses == (
+        ResponseOutcome((), (), "the API's answer held nothing", NoImageKind.EMPTY),
+    )
+    assert "Response held no image: the API's answer held nothing." in caplog.text
 
 
 def test_a_blocked_prompt_is_reported_with_the_reason_the_api_gives(tmp_path, fake_api, caplog):
@@ -304,7 +307,7 @@ def test_a_model_that_answers_in_words_alone_is_reported_as_that(tmp_path, fake_
     fake_api([types.GenerateContentResponse(candidates=[words])])
     (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
     assert outcome == ResponseOutcome(
-        (), text=("I cannot draw that.",), no_image_reason="the model answered in words alone"
+        (), ("I cannot draw that.",), "the model answered in words alone", NoImageKind.TEXT_ONLY
     )
     assert "Model response: I cannot draw that." in caplog.text
     assert "Response held no image: the model answered in words alone." in caplog.text
@@ -366,7 +369,7 @@ def test_an_svg_run_warns_when_only_a_raster_comes_back(tmp_path, fake_api, capl
 
 
 def test_missing_credentials_leave_no_output_directory_behind(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, "create_client", Mock(side_effect=CredentialsError("none")))
+    monkeypatch.setattr(execution, "create_client", Mock(side_effect=CredentialsError("none")))
     with pytest.raises(CredentialsError):
         generate(ImageRequest("a cat"), tmp_path / "out")
     assert not (tmp_path / "out").exists()
@@ -510,7 +513,7 @@ class _InterruptedAt(logging.Filter):
 @pytest.fixture
 def interrupted_at():
     """Stop the run where core.py logs a message that starts with the words given."""
-    logger = logging.getLogger("gemini_imagegen.core")
+    logger = logging.getLogger("gemini_imagegen.execution")
     added = []
 
     def interrupt_at(words, stop=None):
@@ -619,12 +622,12 @@ def test_a_validation_error_that_is_not_the_responses_keeps_its_traceback(fake_a
 
 def test_several_requests_share_one_client_which_is_closed_once(tmp_path, monkeypatch):
     client, calls = fake_client()
-    monkeypatch.setattr(core, "create_client", Mock(return_value=client))
+    monkeypatch.setattr(execution, "create_client", Mock(return_value=client))
     requests = [(ImageRequest("a cat", temperature=t), f"cat_{t}") for t in (0.5, 1.5)]
-    with core.prepared(requests, tmp_path) as sends:
-        files = [send().files for send in sends]
+    with execution.prepared(requests, tmp_path) as runs:
+        files = [run.send().files for run in runs]
         assert client.closed == 0
-    core.create_client.assert_called_once_with()  # type: ignore[attr-defined]
+    execution.create_client.assert_called_once_with()  # type: ignore[attr-defined]
     assert client.closed == 1
     assert [call["config"].temperature for call in calls] == [0.5, 1.5]
     assert files == [(tmp_path / "cat_0.5_1.jpg",), (tmp_path / "cat_1.5_1.jpg",)]
@@ -635,10 +638,10 @@ def test_requests_prepared_together_send_the_same_bytes_of_a_file(tmp_path, fake
     source = tmp_path / "in.png"
     source.write_bytes(png_bytes("red"))
     requests = [(ImageRequest("a cat", inputs=[source], temperature=t), None) for t in (0.2, 0.8)]
-    with core.prepared(requests, tmp_path / "out") as (first, second):
-        first()
+    with execution.prepared(requests, tmp_path / "out") as (first, second):
+        first.send()
         source.write_bytes(png_bytes("blue"))
-        second()
+        second.send()
     sent = [call["contents"][1].inline_data.data for call in calls]
     assert sent == [png_bytes("red"), png_bytes("red")]
 
@@ -650,13 +653,13 @@ def test_a_file_several_requests_name_is_read_once(tmp_path, fake_api, monkeypat
     reads = []
     read_bytes = Path.read_bytes
 
-    def counted(self: Path) -> bytes:
+    def format_count(self: Path) -> bytes:
         reads.append(self)
         return read_bytes(self)
 
-    monkeypatch.setattr(Path, "read_bytes", counted)
+    monkeypatch.setattr(Path, "read_bytes", format_count)
     requests = [(ImageRequest("a cat", inputs=[source], temperature=t), None) for t in (0.2, 0.8)]
-    with core.prepared(requests, tmp_path / "out"):
+    with execution.prepared(requests, tmp_path / "out"):
         pass
     assert reads == [source]
 
@@ -669,7 +672,7 @@ def test_a_name_that_cannot_be_claimed_stops_every_request_before_any_is_sent(tm
         (ImageRequest("a cat", temperature=1.0), "a" * 238 + "_flash-lite"),
     ]
     with pytest.raises(RequestError, match="Cannot write to the output directory"):
-        core.prepared(requests, tmp_path).__enter__()
+        execution.prepared(requests, tmp_path).__enter__()
     assert calls == []
     # The first request's claim went with the second's failure.
     assert list(tmp_path.iterdir()) == []
@@ -681,7 +684,7 @@ def test_a_client_that_fails_to_close_does_not_replace_what_the_run_came_to(
 ):
     client, _ = fake_client([response(image_part()), OSError("request failed")])
     client.close = Mock(side_effect=failure)
-    monkeypatch.setattr(core, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda: client)
     result = generate(ImageRequest("a cat"), tmp_path, name="cat")
     assert result.files == (tmp_path / "cat_1.png",)
     assert "Could not close the connection to the API" in caplog.text
@@ -692,7 +695,7 @@ def test_a_client_that_fails_to_close_does_not_replace_what_the_run_came_to(
 def test_an_interrupt_survives_a_client_that_fails_to_close(tmp_path, monkeypatch):
     client, _ = fake_client([response(image_part()), KeyboardInterrupt()])
     client.close = Mock(side_effect=OSError("socket gone"))
-    monkeypatch.setattr(core, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda: client)
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
     assert stopped.value.result.files == (tmp_path / "cat_1.png",)
@@ -701,7 +704,7 @@ def test_an_interrupt_survives_a_client_that_fails_to_close(tmp_path, monkeypatc
 def test_a_bug_in_closing_the_client_is_not_hidden(tmp_path, monkeypatch):
     client, _ = fake_client()
     client.close = Mock(side_effect=TypeError("a bug"))
-    monkeypatch.setattr(core, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda: client)
     with pytest.raises(TypeError, match="a bug"):
         generate(ImageRequest("a cat"), tmp_path)
 
@@ -725,7 +728,8 @@ def test_a_record_that_cannot_be_written_as_text_is_a_request_error(
 ):
     calls = fake_api()
     # A path the disk holds as bytes that are not text comes out of Python like this.
-    monkeypatch.setattr(core, "record_of", lambda _request: {"mask": f"/tmp/{chr(0xDC80)}.png"})
+    unwritable = {"mask": f"/tmp/{chr(0xDC80)}.png"}
+    monkeypatch.setattr(execution, "record_of", lambda _request: unwritable)
     with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
         generate(ImageRequest("a cat"), tmp_path, sidecar=True)
     assert calls == []
@@ -737,11 +741,11 @@ def test_a_file_used_twice_in_one_request_is_read_once(tmp_path, fake_api, monke
     reads = []
     read_bytes = Path.read_bytes
 
-    def counted(self: Path) -> bytes:
+    def format_count(self: Path) -> bytes:
         reads.append(self)
         return read_bytes(self)
 
-    monkeypatch.setattr(Path, "read_bytes", counted)
+    monkeypatch.setattr(Path, "read_bytes", format_count)
     # The image the mask edit changes, and the same file again as a reference.
     request = ImageRequest("Add a balloon", inputs=[base, base], mask=mask)
     generate(request, tmp_path / "out")
@@ -766,3 +770,62 @@ def test_an_upscale_needs_room_for_an_image_of_each_input(tmp_path, fake_api):
         name="a" * 246,
     )
     assert len(calls) == 1
+
+
+def test_a_model_that_finishes_with_nothing_is_reported_as_unexplained(tmp_path, fake_api):
+    finished = types.Candidate(
+        content=types.Content(parts=[]), finish_reason=types.FinishReason.STOP
+    )
+    fake_api([types.GenerateContentResponse(candidates=[finished])])
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert (outcome.no_image_kind, outcome.no_image_reason) == (
+        NoImageKind.UNEXPLAINED,
+        "the model gave no reason",
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "kind"),
+    [
+        ({"prompt_feedback": {"block_reason": "SAFETY"}}, NoImageKind.BLOCKED),
+        ({"candidates": [{"finish_reason": "IMAGE_SAFETY"}]}, NoImageKind.STOPPED),
+        (
+            {"candidates": [{"content": {"parts": [{"inline_data": {"data": b"x"}}]}}]},
+            NoImageKind.UNREADABLE,
+        ),
+    ],
+)
+def test_each_reason_for_no_image_has_its_kind(tmp_path, fake_api, answer, kind):
+    fake_api([types.GenerateContentResponse.model_validate(answer)])
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert outcome.no_image_kind is kind
+
+
+def test_a_prepared_run_cannot_be_sent_once_its_block_has_ended(tmp_path, fake_api):
+    calls = fake_api()
+    with execution.prepared([(ImageRequest("a cat"), "cat")], tmp_path) as (run,):
+        pass
+    with pytest.raises(RuntimeError, match="has ended"):
+        run.send()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("parts", "kind"),
+    [
+        ([types.Part(text="No.")], NoImageKind.TEXT_ONLY),
+        ([types.Part(text="Here."), image_part()], None),
+        ([types.Part(text="Here."), blob_part(b"")], NoImageKind.UNREADABLE),
+    ],
+)
+def test_a_stop_while_the_models_words_are_logged_keeps_why_there_was_no_image(
+    tmp_path, fake_api, interrupted_at, parts, kind
+):
+    fake_api([response(*parts)])
+    interrupted_at("Model response")
+    with pytest.raises(GenerationInterrupted) as exc:
+        generate(ImageRequest("a cat"), tmp_path)
+    (outcome,) = exc.value.result.responses
+    # An image that was returned and not yet saved is not a response without one.
+    assert (outcome.images, outcome.no_image_kind) == ((), kind)
+    assert (outcome.no_image_reason is None) == (kind is None)

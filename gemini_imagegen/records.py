@@ -132,11 +132,11 @@ def _input_from(entry: object, record: Path) -> Input:
         case {"kind": "youtube", "url": str(url), **rest} if not rest:
             return YouTubeVideo(url)
         case {"kind": "video", "path": str(path), "mime_type": str(mime_type), **rest} if not rest:
-            return VideoFile(_whole_path(path, record), mime_type)
+            return VideoFile(_absolute_path(path, record), mime_type)
         case {"kind": "pdf", "path": str(path), **rest} if not rest:
-            return PdfFile(_whole_path(path, record))
+            return PdfFile(_absolute_path(path, record))
         case {"kind": "image", "path": str(path), **rest} if not rest:
-            return ImageFile(_whole_path(path, record))
+            return ImageFile(_absolute_path(path, record))
     raise RequestError(f"Cannot read the record {record}: '{entry}' does not describe an input")
 
 
@@ -219,11 +219,11 @@ def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
     # By the id: an alias can come to mean another model.
     options["model"] = _alias_of(model_id)
     options["inputs"] = tuple(_input_from(entry, path) for entry in inputs)
-    options["mask"] = None if mask is None else _whole_path(mask, path)
+    options["mask"] = None if mask is None else _absolute_path(mask, path)
     return Record(entries, options)
 
 
-def _whole_path(written: str, record: Path) -> Path:
+def _absolute_path(written: str, record: Path) -> Path:
     """A path a sidecar names. Raises RequestError unless it is whole.
 
     A sidecar is read from wherever its image has got to, so a path that
@@ -236,8 +236,10 @@ def _whole_path(written: str, record: Path) -> Path:
 
 def _alias_of(model_id: object) -> object:
     """The alias the model with this id has now; the id itself if it has none any more."""
-    aliases = {spec.model_id: alias for alias, spec in MODEL_SPECS.items()}
-    return aliases.get(model_id, model_id) if isinstance(model_id, str) else model_id
+    return _ALIASES.get(model_id, model_id) if isinstance(model_id, str) else model_id
+
+
+_ALIASES = {spec.model_id: alias for alias, spec in MODEL_SPECS.items()}
 
 
 def _text_record(path: Path) -> Record:

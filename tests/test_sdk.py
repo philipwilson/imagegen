@@ -16,7 +16,7 @@ from google.genai import types
 from google.genai.client import Client
 from pydantic import ValidationError
 
-from gemini_imagegen import GenerationError, ImageRequest, generate
+from gemini_imagegen import GenerationError, ImageRequest, NoImageKind, generate
 from tests.helpers import mask_files, png_bytes
 
 
@@ -178,3 +178,59 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
     blocked = {"promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "Not that."}}
     result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, blocked)))
     assert result.responses[0].no_image_reason == "the prompt was blocked (SAFETY): Not that"
+
+
+@pytest.mark.parametrize("body", [None, {}, {"error": {"message": "odd"}}])
+def test_an_answer_with_nothing_in_it_is_told_from_a_model_that_gave_no_reason(api, tmp_path, body):
+    connect, _ = api
+    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, body)))
+    (outcome,) = result.responses
+    assert outcome.no_image_kind is NoImageKind.EMPTY
+    assert outcome.no_image_reason == "the API's answer held nothing"
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        {"mimeType": "image/png"},
+        {"mimeType": "image/png", "data": None},
+        {"mimeType": "image/png", "data": ""},
+    ],
+)
+@pytest.mark.parametrize("words", [[], [{"text": "Here you go."}]])
+def test_an_image_that_came_without_its_data_is_unreadable_whatever_was_said(
+    api, tmp_path, image, words
+):
+    connect, _ = api
+    client = connect((200, answer({"inlineData": image}, *words)))
+    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=client).responses
+    assert outcome.no_image_kind is NoImageKind.UNREADABLE
+    assert outcome.text == tuple(part["text"] for part in words)
+
+
+@pytest.mark.parametrize(
+    "preview",
+    [
+        {"mimeType": "image/png"},
+        {"mimeType": "image/png", "data": None},
+        {"mimeType": "image/png", "data": ""},
+    ],
+)
+def test_an_svg_preview_that_came_without_its_data_keeps_its_place(api, tmp_path, preview):
+    connect, _ = api
+    svg = base64.b64encode(b'<svg xmlns="http://www.w3.org/2000/svg"/>').decode()
+    parts = [
+        {"inlineData": {"mimeType": "image/svg+xml", "data": svg}},
+        {"inlineData": preview},
+        IMAGE,
+    ]
+    request = ImageRequest("A logo", svg=True)
+    result = generate(
+        request, tmp_path, name="logo", sidecar=True, client=connect((200, answer(*parts)))
+    )
+    # The image after the preview is one of its own, not the preview.
+    assert [(image.path.name, image.preview) for image in result.images] == [
+        ("logo_1.svg", None),
+        ("logo_2.png", None),
+    ]
+    assert [path.name for path in result.sidecars] == ["logo_1.json", "logo_2.json"]

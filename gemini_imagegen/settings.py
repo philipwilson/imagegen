@@ -21,10 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from .core import DEFAULT_OUTPUT_DIR, check_name
 from .errors import RequestError
 from .formats import OUTPUT_FORMATS, stores_alpha
-from .output import timed_name
+from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
 from .records import read_record
 from .request import ImageOptions, ImageRequest, custom_dimensions_of
 
@@ -37,10 +36,10 @@ __all__ = [
     "Option",
     "Plan",
     "Run",
+    "build_plan",
     "listed",
+    "load_plan",
     "names_of",
-    "plan",
-    "planned",
 ]
 
 # The config file is the one this variable names, which must exist, or else
@@ -139,13 +138,13 @@ def names_of(options: Iterable[Option], fields: Iterable[str]) -> dict[str, Opti
     }
 
 
-def planned(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
-    """The plan for a parsed command line: plan(), with the files it names read.
+def load_plan(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
+    """Read the config file and the record a command names, then build_plan().
 
     given holds what the command line gave, by field, and the prompt if
     there is one; options are the parser's options that have a value to set.
     Raises RequestError for a config file or a record that cannot be used,
-    and what plan() raises.
+    and what build_plan() raises.
     """
     unset = _unset(given, names_of(options, UNSETTABLE))
     config = _config(names_of(options, STANDING))
@@ -157,23 +156,22 @@ def planned(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
         for layer in (config, recorded)
     ]
     # Named for now: the one thing here that is not the same every time.
-    return plan(given, inherited, options, sweep_name=timed_name())
+    return build_plan(given, inherited, options, sweep_name=timed_name())
 
 
-def plan(
+def build_plan(
     given: Mapping[str, object],
     inherited: Sequence[Layer],
     options: Sequence[Option],
     *,
     sweep_name: str,
 ) -> Plan:
-    """The plan for what was given explicitly over the inherited layers, lowest first.
+    """Build and check every run before any is sent; nothing is read here.
 
-    Nothing is read here. Every request is built, so that none is sent if
-    one cannot be; sweep_name is what a sweep's files are named when given
-    names none. Raises RequestError for a sweep or
-    a request that cannot be used; the message says where a value at fault
-    came from, if a layer of inherited gave it.
+    given holds the explicit values, which win over the inherited layers,
+    lowest first. sweep_name names a sweep's files when given has no name.
+    Raises RequestError for a sweep or a request that cannot be used; the
+    message says which inherited layer a value at fault came from.
     """
     name = given.get("name")
     if name is not None:
@@ -205,7 +203,7 @@ def plan(
         seen.add(request)
         run_name = base
         if combination:
-            run_name = f"{base}_{'_'.join(_in_a_name(text) for text in combination.values())}"
+            run_name = f"{base}_{'_'.join(_filename_part(text) for text in combination.values())}"
         runs.append(Run(request, run_name, combination))
 
     chosen = _resolved([*layers, Layer(explicit)])
@@ -227,9 +225,13 @@ def _resolved(layers: Sequence[Layer]) -> dict[str, _Chosen]:
     for rank, layer in enumerate(layers):
         for name, value in layer.values.items():
             chosen[name] = _Chosen(value, rank, layer.origin)
-    for stays, gives_way in _clashes({name: choice.value for name, choice in chosen.items()}):
-        if stays in chosen and gives_way in chosen and chosen[gives_way].rank < chosen[stays].rank:
-            del chosen[gives_way]
+    for preferred, conflicting in _clashes({name: choice.value for name, choice in chosen.items()}):
+        if (
+            preferred in chosen
+            and conflicting in chosen
+            and chosen[conflicting].rank < chosen[preferred].rank
+        ):
+            del chosen[conflicting]
     return chosen
 
 
@@ -438,6 +440,6 @@ def _sweep_text(swept: Mapping[str, str]) -> str:
     return ", ".join(f"{name}={value}" for name, value in swept.items())
 
 
-def _in_a_name(value: str) -> str:
+def _filename_part(value: str) -> str:
     """A swept value as it goes into a file name: '16:9' as '16-9'."""
     return re.sub(r"[^A-Za-z0-9.]+", "-", value).strip("-")

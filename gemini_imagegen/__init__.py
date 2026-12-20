@@ -5,10 +5,10 @@ from outside is imported here. The submodules are how it is put together, and
 what they hold beyond these names can change between releases.
 """
 
+from importlib import import_module
 from importlib.metadata import version
+from typing import TYPE_CHECKING
 
-from .client import API_KEY_VARIABLES, REQUEST_TIMEOUT_SECONDS, create_client
-from .core import DEFAULT_OUTPUT_DIR, generate, generate_image
 from .errors import (
     CredentialsError,
     GenerationError,
@@ -29,6 +29,7 @@ from .models import (
     THINKING_LEVELS,
     ModelSpec,
 )
+from .naming import DEFAULT_OUTPUT_DIR
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
@@ -38,9 +39,33 @@ from .request import (
     ImageOptions,
     ImageRequest,
 )
-from .result import GenerationResult, ResponseOutcome, SavedImage
+from .result import GenerationResult, NoImageKind, ResponseOutcome, SavedImage
+
+if TYPE_CHECKING:
+    from .client import API_KEY_VARIABLES, REQUEST_TIMEOUT_SECONDS, create_client
+    from .core import generate, generate_image
 
 __version__ = version("gemini-imagegen")
+
+# The names that need the SDK, and the module each is in. Loading the SDK
+# takes a quarter of a second, which a command that sends nothing (--help,
+# gemini-imageinfo) should not pay, so these are imported when first asked for.
+_NEEDS_THE_SDK = {
+    "API_KEY_VARIABLES": "client",
+    "REQUEST_TIMEOUT_SECONDS": "client",
+    "create_client": "client",
+    "generate": "core",
+    "generate_image": "core",
+}
+
+
+def __getattr__(name: str) -> object:
+    if name not in _NEEDS_THE_SDK:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{_NEEDS_THE_SDK[name]}", __name__), name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "API_KEY_VARIABLES",
@@ -70,6 +95,7 @@ __all__ = [
     "ImagegenError",
     "Input",
     "ModelSpec",
+    "NoImageKind",
     "PdfFile",
     "RequestError",
     "ResponseOutcome",

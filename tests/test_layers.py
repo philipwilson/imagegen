@@ -1,6 +1,7 @@
 """The modules that hold the rules stay clear of the SDK, the network and each other's files."""
 
 import ast
+import subprocess
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ RULES: dict[str, tuple[set[str], set[str]]] = {
     "errors": ({"result"}, set()),
     "result": (set(), set()),
     "models": (set(), set()),
+    "naming": ({"errors"}, set()),
     "inputs": ({"errors"}, set()),
     "formats": (set(), {"PIL"}),
     "request": ({"errors", "formats", "inputs", "models"}, set()),
@@ -43,3 +45,24 @@ def test_a_module_of_rules_imports_only_what_it_may(module):
     assert own <= may_import
     assert others - sys.stdlib_module_names <= third_party
     assert not others & OFF_LIMITS
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "import gemini_imagegen",
+        "import gemini_imagegen.info",
+        "from gemini_imagegen import ImageRequest, cli; cli.build_parser().format_help()",
+    ],
+)
+def test_what_sends_nothing_does_not_load_the_sdk(command):
+    check = f"import sys; {command}; sys.exit('google.genai' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", check], check=False).returncode == 0
+
+
+def test_the_names_that_need_the_sdk_are_still_the_packages():
+    for name in gemini_imagegen._NEEDS_THE_SDK:
+        assert name in gemini_imagegen.__all__
+        assert getattr(gemini_imagegen, name) is not None
+    with pytest.raises(AttributeError, match="no attribute 'nothing_here'"):
+        _ = gemini_imagegen.nothing_here

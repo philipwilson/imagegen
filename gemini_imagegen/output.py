@@ -1,15 +1,14 @@
-"""Saving what the model returned: which parts are files, and under what names."""
+"""Saving what the model returned: which images become files, and under what names."""
 
 import io
 import logging
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from google.genai import types
 from PIL import Image
 
 from ._images import UNREADABLE_IMAGE, upright
@@ -21,10 +20,11 @@ from .formats import (
     format_of,
     media_type,
 )
+from .naming import timed_name
 from .records import SIDECAR_SUFFIX, sidecar_bytes
 from .result import SavedImage
 
-__all__ = ["SVG_SUFFIX", "OutputFiles", "timed_name"]
+__all__ = ["SVG_SUFFIX", "OutputFiles", "ReturnedImage"]
 
 log = logging.getLogger(__name__)
 
@@ -38,15 +38,12 @@ _LONGEST_SUFFIX = max(
 )
 
 
-def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
-    """(data, MIME type) of each image among a response's parts, the model's thoughts aside.
+@dataclass(frozen=True)
+class ReturnedImage:
+    """An image as the model returned it: its bytes and what the API calls them."""
 
-    An image that came empty is among them: it still has a place in their order.
-    """
-    for part in parts or ():
-        if part.thought or part.inline_data is None or part.inline_data.data is None:
-            continue
-        yield part.inline_data.data, part.inline_data.mime_type or ""
+    data: bytes
+    mime_type: str
 
 
 def _file_for(
@@ -107,12 +104,7 @@ def _converted(data: bytes, target: Format, metadata: Mapping[str, str]) -> tupl
         return f".{target.extension}", target.encode(image, metadata)
 
 
-def timed_name(started: datetime | None = None) -> str:
-    """What a run's files are named if no name is given: for the time started, or now."""
-    return f"gemini_{(started or datetime.now()).strftime('%Y%m%d_%H%M%S')}"
-
-
-def _as_compared(name: str) -> str:
+def _normalised_name(name: str) -> str:
     """name as a disk that ignores case and Unicode composition compares it.
 
     'Sun' and 'sun' come out the same, and so do the two ways of writing
@@ -211,12 +203,19 @@ class OutputFiles:
         the same moment only one gets it. A name with files under it is
         taken too, by a run that has finished.
         """
+        # Names that had files when the claiming began are passed over without
+        # being claimed and looked for one at a time, which took a listing of
+        # the directory for each. The listing made under a claim still decides.
+        had_files = self._names_with_files()
         attempt = 1
         while True:
             run = name if attempt == 1 else f"{name}-{attempt}"
+            if _normalised_name(f"{run}_") in had_files:
+                attempt += 1
+                continue
             # Under the name as a disk may compare it, so that Sun and sun
             # cannot both be claimed where the disk tells them apart.
-            claim = self._directory / f".{_as_compared(run)}.claimed"
+            claim = self._directory / f".{_normalised_name(run)}.claimed"
             attempt += 1
             try:
                 claim.open("x").close()
@@ -225,10 +224,11 @@ class OutputFiles:
             # On a volume that takes two spellings for one name, Sun_1.json is
             # the sidecar of sun_1.png too. Where it does not, this costs a
             # suffix that was not needed, and nothing else.
-            prefix = _as_compared(f"{run}_")
+            prefix = _normalised_name(f"{run}_")
             try:
                 taken = any(
-                    _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
+                    _normalised_name(file.name).startswith(prefix)
+                    for file in self._directory.iterdir()
                 )
                 if not taken:
                     self._check_room_for(f"{run}_{expected}{_LONGEST_SUFFIX}")
@@ -241,6 +241,21 @@ class OutputFiles:
                 claim.unlink()
                 continue
             return run, claim
+
+    def _names_with_files(self) -> set[str]:
+        """Every beginning of a file name in the directory that ends in '_', as compared.
+
+        A run's files are <name>_<number>.<extension>, so the name of each
+        run with files here is among them, with its underscore.
+        """
+        beginnings = set()
+        for file in self._directory.iterdir():
+            compared = _normalised_name(file.name)
+            end = compared.find("_")
+            while end != -1:
+                beginnings.add(compared[: end + 1])
+                end = compared.find("_", end + 1)
+        return beginnings
 
     def _check_room_for(self, file_name: str) -> None:
         """Raise OSError unless the directory takes a file name as long as file_name.
@@ -275,8 +290,8 @@ class OutputFiles:
         """
         return tuple(self._images)
 
-    def save_parts(self, parts: Iterable[types.Part] | None) -> None:
-        """Save every image in one response's parts, adding them to images.
+    def save_images(self, returned: Iterable[ReturnedImage]) -> None:
+        """Save the images one response returned, adding them to images.
 
         A response asked for as SVG holds the SVG followed by a flattened
         raster preview, and the pair shares one file number.
@@ -285,7 +300,8 @@ class OutputFiles:
         # one the API has been seen to use (December 2026); a raster that came
         # first would be saved as an image of its own.
         awaiting_preview = False
-        for data, mime_type in _returned_images(parts):
+        for returned_image in returned:
+            data, mime_type = returned_image.data, returned_image.mime_type
             is_svg = media_type(mime_type) == _SVG_MIME_TYPE
             # What follows an SVG was its preview, empty or unreadable or not.
             is_preview, awaiting_preview = awaiting_preview and not is_svg, False

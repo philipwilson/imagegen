@@ -6,7 +6,7 @@ import google.auth
 import pytest
 from google import genai
 
-from gemini_imagegen import cli, core, settings
+from gemini_imagegen import cli, execution, settings
 from tests.helpers import fake_client
 
 
@@ -49,7 +49,7 @@ def _capture_progress(caplog):
 def waits(monkeypatch):
     """Make the waits before a request is sent again instant; returns the seconds asked for."""
     asked: list[float] = []
-    monkeypatch.setattr(core, "sleep", asked.append)
+    monkeypatch.setattr(execution, "sleep", asked.append)
     return asked
 
 
@@ -63,7 +63,7 @@ def fake_api(monkeypatch):
 
     def install(responses=None, vertexai=False):
         fake, calls = fake_client(responses, vertexai)
-        monkeypatch.setattr(core, "create_client", lambda: fake)
+        monkeypatch.setattr(execution, "create_client", lambda: fake)
         return calls
 
     return install

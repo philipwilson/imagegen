@@ -181,7 +181,7 @@ Without `--quiet` or `--json`, the command first prints what the request asks fo
 Standard output carries the progress of the run; warnings and errors always go to standard error. Two options make the output something a program can read:
 
 - `--quiet` prints only the path of each file, as soon as it and its sidecar are saved, one to a line: `gemini-imagegen -q "A tin robot" | xargs open`. With `--sidecar` a path is printed once its sidecar is there, so a run that is interrupted between the two has saved an image it did not print; `--json` accounts for everything a run saved, however it ended.
-- `--json` prints one JSON document when the command ends. Its `files` are the paths saved; `runs` has one entry for the request (one for each combination of a sweep), with that run's `files`, the `sidecars` that were written beside them, the values its `sweep` gave it, its `responses`, each with its `images` (the `path` of each, with its `preview` and its `sidecar`, or `null`), the `text` the model said and the `no_image_reason` if it held no image, and its `error`, the message if it failed and `null` if not; the document's own `error` is the first error there was, or `null`. It is printed for a command that failed or was interrupted too, with what was saved and said before that, and for a command line that could not be understood, with no runs.
+- `--json` prints one JSON document when the command ends. Its `files` are the paths saved; `runs` has one entry for the request (one for each combination of a sweep), with that run's `files`, the `sidecars` that were written beside them, the values its `sweep` gave it, its `responses`, each with its `images` (the `path` of each, with its `preview` and its `sidecar`, or `null`), the `text` the model said, and the `no_image_reason` if it held no image with its `no_image_kind` (`blocked`, `stopped`, `text_only`, `unreadable`, `empty` or `unexplained`), which is the one for a program to test, and its `error`, the message if it failed and `null` if not; the document's own `error` is the first error there was, or `null`. It is printed for a command that failed or was interrupted too, with what was saved and said before that, and for a command line that could not be understood, with no runs.
 
 ### Sweeps
 
@@ -337,6 +337,7 @@ for outcome in result.responses:
         print(image.path, image.preview, image.sidecar)  # the last two are None if there is none
     if not outcome.images:
         print(outcome.no_image_reason)  # e.g. "the prompt was blocked (PROHIBITED_CONTENT)"
+        print(outcome.no_image_kind)  # NoImageKind.BLOCKED: the same, for a program to test
 
 # Be told of each file as it is saved, rather than when the run ends
 result = generate_image(prompt="A tin robot", number=4, on_saved=print)

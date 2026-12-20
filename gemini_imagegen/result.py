@@ -1,9 +1,21 @@
 """What a run comes to: the images saved and, for each response, what the model said."""
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
-__all__ = ["GenerationResult", "ResponseOutcome", "SavedImage"]
+__all__ = ["GenerationResult", "NoImageKind", "ResponseOutcome", "SavedImage"]
+
+
+class NoImageKind(Enum):
+    """Why a response held no image that was saved."""
+
+    BLOCKED = "blocked"  # the prompt was refused
+    STOPPED = "stopped"  # the model stopped early, for safety or another reason it names
+    TEXT_ONLY = "text_only"  # the model answered in words alone
+    UNREADABLE = "unreadable"  # it returned something that could not be saved as an image
+    EMPTY = "empty"  # the answer held no candidate at all
+    UNEXPLAINED = "unexplained"  # the model finished normally and returned nothing
 
 
 @dataclass(frozen=True)
@@ -37,11 +49,14 @@ class ResponseOutcome:
         no_image_reason: Why it held no image, as far as the response says:
             the reason a prompt was blocked or the model stopped, or that it
             answered in words alone. None if images is not empty.
+        no_image_kind: The same as one of a few kinds, for a program to act
+            on; the sentence is for a person. None if images is not empty.
     """
 
     images: tuple[SavedImage, ...] = ()
     text: tuple[str, ...] = ()
     no_image_reason: str | None = None
+    no_image_kind: NoImageKind | None = None
 
     @property
     def files(self) -> tuple[Path, ...]:

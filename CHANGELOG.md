@@ -11,6 +11,7 @@
 - A config file, `~/.config/gemini-imagegen/config.toml` or the one `GEMINI_IMAGEGEN_CONFIG` names, sets standing choices for the command line: the model, the output directory, sidecars and six more. A value from the file or from a record gives way to one from a higher place that leaves it no room (an aspect ratio to `--upscale`), and an error about a value from either names where it came from.
 - `--unset OPTION` leaves an option at its default, whatever the config file and the `--like` record say of it.
 - `--list-models` shows what each model can do.
+- A response that held no image says why as one of a few kinds, for a program to test: `no_image_kind` in `--json`, and `ResponseOutcome.no_image_kind`, a `NoImageKind`, in Python. An answer from the API with nothing in it is the kind `empty`, "the API's answer held nothing", where it used to be reported like a model that "gave no reason".
 - Python: `generate()` and `generate_image()` take `on_saved=`, called with the path of each image file as it is saved. A run that is interrupted raises `GenerationInterrupted`, a `KeyboardInterrupt` that has the `result` so far. `RequestError.options` names the options at fault.
 - `--name` (`name=` in Python) says what the files are called: `--name sunset` saves `sunset_1.jpg`. A name that is taken gains a suffix, so nothing is overwritten.
 - A prompt of `-` is read from standard input.
@@ -29,6 +30,8 @@
 - **Python: a keyword that `ImageRequest` or `generate_image()` does not take is a `TypeError`**, as for any function; it was a `RequestError`. `ImageRequest` now has an ordinary signature, which an editor can show.
 - A sweep says how many runs and requests it will make before it sends the first, and its runs share one client.
 - `--help` lists the options under four headings.
+- `--help`, `--list-models`, `gemini-imageinfo` and `import gemini_imagegen` no longer load the Google SDK, which took most of their quarter of a second; it is loaded when something is sent.
+- Finding a free name in a directory that holds many runs of the same name takes two listings of the directory, where it took one for every name tried.
 - Every run of a sweep is made ready before the first is sent. Each input file is read once, so all the runs send the same bytes even if the file changes meanwhile, and every run's name is claimed, with room for the name of its last image, so a name too long for the disk is a mistake that costs nothing; it used to stop the sweep after the runs before it had been paid for. An input that cannot be read is now reported before the request's summary is printed.
 - A file is announced (`on_saved`, `--quiet`) once its sidecar is written too, so whatever acts on the path finds the record there. A run interrupted between the two has saved an image it did not announce; the result and `--json` have it.
 

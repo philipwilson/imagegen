@@ -16,7 +16,7 @@ from google.genai import types
 from google.genai.client import Client
 from pydantic import ValidationError
 
-from gemini_imagegen import GenerationError, ImageRequest, generate
+from gemini_imagegen import GenerationError, ImageRequest, NoImageKind, generate
 from tests.helpers import mask_files, png_bytes
 
 
@@ -178,3 +178,12 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
     blocked = {"promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "Not that."}}
     result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, blocked)))
     assert result.responses[0].no_image_reason == "the prompt was blocked (SAFETY): Not that"
+
+
+@pytest.mark.parametrize("body", [None, {}, {"error": {"message": "odd"}}])
+def test_an_answer_with_nothing_in_it_is_told_from_a_model_that_gave_no_reason(api, tmp_path, body):
+    connect, _ = api
+    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, body)))
+    (outcome,) = result.responses
+    assert outcome.no_image_kind is NoImageKind.EMPTY
+    assert outcome.no_image_reason == "the API's answer held nothing"

@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- `--name` (`name=` in Python) says what the files are called: `--name sunset` saves `sunset_1.jpg`. A name that is taken gains a suffix, so nothing is overwritten.
+- A prompt of `-` is read from standard input.
+- `--aspect-ratio`, `--thinking-level` and `--google-search` are accepted beside `--aspect`, `--thinking` and `--search`, matching the Python names.
+
 ### Changed
 
+- `--output` is `--output-dir`, since it names a directory, and `--file` is `--prompt-file`. The older names and `-o` and `-f` still work. A shortened option that now fits two spellings (`--out`, `--asp`, `--think`) is refused as ambiguous; write it in full.
 - A HEIC or HEIF photo can be the base image of a mask edit. It is sent as it is, and whether the mask fits it is left to the API, since its size cannot be read here.
 - The summary `gemini-imagegen` prints names the format asked for with `--format`.
 

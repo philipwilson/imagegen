@@ -60,9 +60,15 @@ def generate(
     request: ImageRequest,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     *,
+    name: str | None = None,
     client: genai.Client | None = None,
 ) -> GenerationResult:
     """Send request and save the images it returns into output_dir.
+
+    name is what the files are called, before their numbers and extensions:
+    'sunset' gives sunset_1.jpg, sunset_2.jpg. Left out, they are named for
+    the time the run started. No file is overwritten either way: a name that
+    is taken gains a suffix (sunset-2_1.jpg).
 
     client is the genai client to send it with, for a caller that has one or
     sends many requests. Left out, one is created from the environment (see
@@ -74,18 +80,20 @@ def generate(
         and its responses say what each response held or why it held nothing.
 
     Raises:
-        RequestError: an input file is missing or unusable, or output_dir
-            cannot be written to; nothing was sent.
+        RequestError: an input file is missing or unusable, name is not a
+            plain file name, or output_dir cannot be written to; nothing
+            was sent.
         CredentialsError: no credentials were found; nothing was sent, and
             output_dir was not created.
         GenerationError: the run failed; its result is what the run came to
             before that, any images saved among it, and __cause__ is the failure.
     """
+    _check_name(name)
     contents = _build_contents(request)
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closing(create_client()))
-        files = _output_files(request, Path(output_dir))
+        files = _output_files(request, Path(output_dir), name)
         return _send(request, contents, client, files)
 
 
@@ -93,26 +101,40 @@ def generate_image(
     prompt: str = "",
     *,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+    name: str | None = None,
     client: genai.Client | None = None,
     **options: Unpack[ImageOptions],
 ) -> GenerationResult:
     """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
 
-    options are the fields of ImageRequest, which documents them. Raises
-    RequestError if one is not a field or is invalid for the model, and
-    whatever generate() raises.
+    name and client are passed on to generate() too. options are the fields
+    of ImageRequest, which documents them. Raises RequestError if one is not
+    a field or is invalid for the model, and whatever generate() raises.
     """
-    return generate(ImageRequest(prompt, **options), output_dir, client=client)
+    return generate(ImageRequest(prompt, **options), output_dir, name=name, client=client)
 
 
-def _output_files(request: ImageRequest, directory: Path) -> OutputFiles:
+def _check_name(name: object) -> None:
+    """Raise RequestError unless name can start a file name inside the output directory."""
+    if name is None:
+        return
+    if not isinstance(name, str):
+        raise RequestError(f"The files' name must be a string, not {type(name).__name__}")
+    # One part of a path, and not a name that means a directory.
+    if not name or Path(name).name != name or name == "..":
+        raise RequestError(
+            f"The files' name must be a plain file name, without a directory: '{name}'"
+        )
+
+
+def _output_files(request: ImageRequest, directory: Path, name: str | None) -> OutputFiles:
     """Where the run's images go, once the directory is known to take them.
 
     Raises RequestError if it does not, so that an image is not generated
     only to have nowhere to go.
     """
     try:
-        return OutputFiles(directory, request.output_format, request.metadata())
+        return OutputFiles(directory, request.output_format, request.metadata(), name=name)
     except OSError as e:
         raise RequestError(
             f"Cannot write to the output directory {directory}: {e.strerror or e}"

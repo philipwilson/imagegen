@@ -273,6 +273,30 @@ def test_runs_started_in_the_same_second_do_not_overwrite_each_other(tmp_path):
         assert img.getpixel((0, 0)) == (255, 0, 0)
 
 
+def test_files_take_the_name_they_are_given(tmp_path):
+    files = OutputFiles(tmp_path, None, {}, name="tabby")
+    files.save_parts([jpeg_part(), svg_part(), image_part()])
+    assert [p.name for p in files.saved] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
+
+
+def test_a_name_that_is_taken_gains_a_suffix(tmp_path):
+    for _ in range(3):
+        OutputFiles(tmp_path, "png", {}, name="tabby").save_parts([image_part()])
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "tabby-2_1.png",
+        "tabby-3_1.png",
+        "tabby_1.png",
+    ]
+
+
+def test_a_name_is_taken_literally_when_looking_for_earlier_files(tmp_path):
+    # As a pattern, [ab] would match the file a_1.png and never its own.
+    (tmp_path / "a_1.png").write_bytes(b"another run's")
+    for _ in range(2):
+        OutputFiles(tmp_path, "png", {}, name="[ab]").save_parts([image_part()])
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["[ab]-2_1.png", "[ab]_1.png", "a_1.png"]
+
+
 def test_a_run_keeps_one_name_for_all_its_files(tmp_path):
     # The second run's .svg would not collide with the first run's .png, but
     # its preview would: the pair must not be split across two names.

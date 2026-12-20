@@ -43,6 +43,8 @@ __all__ = ["build_parser", "main"]
 EXIT_FAILED = 1
 EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
+# Given as the prompt, it stands for standard input, as it does for a file elsewhere.
+_STDIN = "-"
 
 
 class _ConsoleHandler(logging.Handler):
@@ -168,6 +170,7 @@ Examples:
   %(prog)s --model pro "A cyberpunk cityscape"
   %(prog)s --aspect 16:9 "Mountain landscape"
   %(prog)s -f prompt.txt --model pro
+  %(prog)s -o posters --name eclipse "Poster of a solar eclipse"
   %(prog)s -i photo.jpg "Convert to watercolor painting"
   %(prog)s -n 4 "Generate four variations"
   %(prog)s -t 1.5 "More creative output"
@@ -188,8 +191,19 @@ Examples:
         """,
     )
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("prompt", nargs="?", help="Text description of the image to generate")
-    parser.add_argument("--file", "-f", type=Path, help="Read the prompt from a UTF-8 text file")
+    parser.add_argument(
+        "prompt",
+        nargs="?",
+        help="Text description of the image to generate; - reads it from standard input",
+    )
+    parser.add_argument(
+        "--prompt-file",
+        "--file",
+        "-f",
+        type=Path,
+        metavar="FILE",
+        help="Read the prompt from a UTF-8 text file",
+    )
     parser.add_argument(
         "--input",
         "--image",
@@ -208,6 +222,7 @@ Examples:
     )
     parser.add_argument(
         "--aspect",
+        "--aspect-ratio",
         "-a",
         metavar=_one_of(ASPECT_RATIOS),
         help=(
@@ -227,11 +242,21 @@ Examples:
     )
     parser.add_argument("--format", metavar=_one_of(OUTPUT_FORMATS), help=_format_help())
     parser.add_argument(
+        "--output-dir",
         "--output",
         "-o",
         type=Path,
+        metavar="DIR",
         default=Path(DEFAULT_OUTPUT_DIR),
-        help=f"Output directory. Default: {DEFAULT_OUTPUT_DIR}",
+        help=f"Directory to save the files in, created if need be. Default: {DEFAULT_OUTPUT_DIR}",
+    )
+    parser.add_argument(
+        "--name",
+        help=(
+            "What to call the files: NAME_1, NAME_2 and so on, each with its format's "
+            "extension. Default: gemini_<date>_<time>. No file is overwritten: a name "
+            "that is taken gains a suffix (NAME-2_1)"
+        ),
     )
     parser.add_argument(
         "--image-size",
@@ -245,6 +270,7 @@ Examples:
     )
     parser.add_argument(
         "--thinking",
+        "--thinking-level",
         metavar=_one_of(THINKING_LEVELS),
         help=(
             "Reasoning depth. "
@@ -255,6 +281,7 @@ Examples:
     )
     parser.add_argument(
         "--search",
+        "--google-search",
         action="store_true",
         help=(
             "Enable Google Search grounding for real-world/current facts. Supported by: "
@@ -301,23 +328,30 @@ Examples:
 
 
 def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
-    """The prompt from the command line or --file, or none; exits if --file cannot supply it.
+    """The prompt from the command line, standard input or --prompt-file, or none.
 
-    Whether the run needs a prompt is for ImageRequest to say.
+    Exits if the place named cannot supply one. Whether the run needs a
+    prompt is for ImageRequest to say.
     """
     prompt: str | None = args.prompt
-    file: Path | None = args.file
-    if file is None:
-        return prompt or ""
-    if prompt is not None:
-        parser.error("Cannot specify both a prompt and --file/-f")
-    try:
-        prompt = file.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as e:
-        parser.error(f"Cannot read --file {file}: {e}")
-    if not prompt:
-        parser.error(f"--file {file} is empty")
-    return prompt
+    file: Path | None = args.prompt_file
+    if file is not None:
+        if prompt is not None:
+            parser.error("Cannot specify both a prompt and --prompt-file/-f")
+        try:
+            prompt = file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as e:
+            parser.error(f"Cannot read --prompt-file {file}: {e}")
+        if not prompt:
+            parser.error(f"--prompt-file {file} is empty")
+    elif prompt == _STDIN:
+        try:
+            prompt = sys.stdin.read().strip()
+        except (OSError, UnicodeDecodeError) as e:
+            parser.error(f"Cannot read the prompt from standard input: {e}")
+        if not prompt:
+            parser.error("Standard input held no prompt")
+    return prompt or ""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -348,7 +382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(_summary(request))
         with _library_log_printed():
-            saved_files = generate(request, args.output).files
+            saved_files = generate(request, args.output_dir, name=args.name).files
     except GenerationError as e:
         print(f"Error generating image: {e}", file=sys.stderr)
         if e.result.files:

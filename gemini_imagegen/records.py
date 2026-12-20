@@ -262,8 +262,8 @@ def _options_from_text(text: Mapping[str, object]) -> dict[str, object]:
 
     What the text does not say is left out: it names neither the inputs nor
     the mask, nor the output format. The aspect ratio is the one that was
-    sent, whether or not it was asked for. The values are passed on as they
-    are for ImageRequest to check.
+    sent, whether or not it was asked for, and None if none was. The values
+    are passed on as they are for ImageRequest to check.
 
     Raises RequestError if the temperature is not a number.
     """
@@ -274,6 +274,9 @@ def _options_from_text(text: Mapping[str, object]) -> dict[str, object]:
     }
     if "model" in text:
         options["model"] = _alias_of(text["model"])
+        # A request's text always says the ratio that was sent. Saying none,
+        # it sent none, which is a choice and not a gap for a config file to fill.
+        options.setdefault("aspect_ratio", None)
     if "temperature" in text:
         try:
             options["temperature"] = float(str(text["temperature"]))

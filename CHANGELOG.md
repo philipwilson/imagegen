@@ -21,9 +21,6 @@
 - `--output` is `--output-dir`, since it names a directory, and `--file` is `--prompt-file`. The older names and `-o` and `-f` still work. A shortened option that now fits two spellings (`--out`, `--asp`, `--think`) is refused as ambiguous; write it in full.
 - A HEIC or HEIF photo can be the base image of a mask edit. It is sent as it is, and whether the mask fits it is left to the API, since its size cannot be read here.
 - The summary `gemini-imagegen` prints names the format asked for with `--format`.
-
-### Changed
-
 - **Python: a `ResponseOutcome` has `images`**, each a `SavedImage` with its `path`, the `preview` of an SVG and the `sidecar` that was written for it. `files` on an outcome and on a `GenerationResult` still lists every image file, and `GenerationResult.sidecars` the sidecars. Code that builds an outcome changes from `ResponseOutcome((path,))` to `ResponseOutcome((SavedImage(path),))`; code that reads `.files` does not change.
 - A `.env` file sets only an API key. It used to set every variable in it, among them the ones that say where requests are sent and which credentials file to load; set `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` in the environment itself. A `.env` that cannot be read is reported as a mistake.
 - A run holds its name with an empty `.NAME.claimed` file while it is going. Two runs started at the same moment could share a name when they saved different kinds of file, and one's sidecar could end up beside the other's image. Names that differ only in case, or in how an accented letter is written (as one code point or as two), count as one name.
@@ -32,6 +29,8 @@
 - **Python: a keyword that `ImageRequest` or `generate_image()` does not take is a `TypeError`**, as for any function; it was a `RequestError`. `ImageRequest` now has an ordinary signature, which an editor can show.
 - A sweep says how many runs and requests it will make before it sends the first, and its runs share one client.
 - `--help` lists the options under four headings.
+- Every run of a sweep is made ready before the first is sent. Each input file is read once, so all the runs send the same bytes even if the file changes meanwhile, and every run's name is claimed, so a name too long for the disk is a mistake that costs nothing; it used to stop the sweep after the runs before it had been paid for. An input that cannot be read is now reported before the request's summary is printed.
+- A file is announced (`on_saved`, `--quiet`) once its sidecar is written too, so whatever acts on the path finds the record there.
 
 ### Fixed
 
@@ -46,8 +45,12 @@
 - `--format jpeg` shows a PNG's single transparent colour on white, like any other transparency.
 - `--like` no longer takes another program's `.json` file for a sidecar because it has a `version`, reads only a PNG's text as a record (a GIF's `background` is not one), keeps a recorded 1:1 aspect ratio, and reports `--like .` as a mistake where it gave a traceback. An empty prompt given with it is no longer replaced by the recorded one.
 - An input's kind and MIME type come back from a sidecar as they were recorded.
-- A config file under a `~user` that does not exist, and an input path with a null in it, are reported as mistakes where they gave a traceback.
-
+- A config file under a `~user` that does not exist, and an input path with a null in it, are reported as mistakes where they gave a traceback. So are an output directory with a null in its name, which a config file can spell, and a prompt holding half of a surrogate pair, which a sidecar can.
+- `--format webp` keeps a PNG's single transparent colour transparent; it came out opaque.
+- An image that is converted is turned the way its EXIF orientation says to show it. The copy has no EXIF data, so a photo stored on its side used to come out on its side.
+- A client that fails as it is closed no longer replaces what the run returned or raised; the failure is a warning.
+- `--like` on a PNG from a mask edit or an upscale that named no aspect ratio no longer takes one from the config file: the shape was left to the input, and still is.
+- A run whose output directory cannot be listed gives up the name it had claimed.
 - A damaged input image is reported as an error about that file (a `RequestError`) however the image library reports it; some gave a traceback.
 - A returned image that cannot be converted is saved as it came in those cases too, as promised, where the run used to stop with a traceback.
 - A file whose writing is interrupted (Ctrl-C) is removed, like one whose writing fails, so no partial image is left behind.

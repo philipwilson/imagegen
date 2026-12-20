@@ -562,3 +562,87 @@ def test_names_that_differ_only_in_case_cannot_both_be_claimed(tmp_path):
         first.save_parts([jpeg_part()])
         second.save_parts([jpeg_part()])
     assert left_in(tmp_path) == ["Sun_1.jpg", "sun-2_1.jpg"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "colour", "transparency"),
+    [("RGB", (255, 0, 0), (255, 0, 0)), ("L", 200, 200), ("P", 3, 3)],
+)
+def test_webp_keeps_a_colour_marked_transparent_as_transparent(
+    tmp_path, mode, colour, transparency
+):
+    image = Image.new(mode, (4, 4), colour)
+    if mode == "P":
+        image.putpalette([shade for shade in range(256) for _ in "RGB"])
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG", transparency=transparency)
+    files = OutputFiles(tmp_path, "webp", {})
+    files.save_parts([blob_part(buffer.getvalue())])
+    with Image.open(saved(files)[0]) as img:
+        assert img.format == "WEBP"
+        assert img.convert("RGBA").getpixel((0, 0))[3] == 0
+
+
+def on_its_side_jpeg() -> bytes:
+    """A JPEG stored 2 wide and 4 high whose EXIF data says to show it turned, 4 wide."""
+    image = Image.new("RGB", (2, 4), "red")
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", exif=exif)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("output_format", ["png", "webp"])
+def test_a_converted_image_is_turned_the_way_the_original_is_displayed(tmp_path, output_format):
+    files = OutputFiles(tmp_path, output_format, {})
+    files.save_parts([blob_part(on_its_side_jpeg(), "image/jpeg")])
+    with Image.open(saved(files)[0]) as img:
+        assert img.size == (4, 2)
+        assert img.getexif().get(0x0112, 1) == 1
+
+
+def test_an_image_that_is_not_converted_keeps_its_orientation_data(tmp_path):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_parts([blob_part(on_its_side_jpeg(), "image/jpeg")])
+    assert saved(files)[0].read_bytes() == on_its_side_jpeg()
+
+
+def test_an_image_is_announced_once_its_sidecar_is_there(tmp_path):
+    seen: list[bool] = []
+
+    def look(path: Path) -> None:
+        seen.append(path.with_suffix(".json").exists())
+
+    files = OutputFiles(tmp_path, None, {}, name="tabby", record={}, on_saved=look)
+    files.save_parts([jpeg_part(), svg_part(), image_part()])
+    assert seen == [True, True, True]
+
+
+def test_an_image_whose_sidecar_could_not_be_written_is_not_announced(tmp_path):
+    announced: list[Path] = []
+    files = OutputFiles(tmp_path, None, {}, name="tabby", record={}, on_saved=announced.append)
+    (tmp_path / "tabby_1.json").mkdir()
+    with pytest.raises(FileExistsError):
+        files.save_parts([jpeg_part()])
+    assert announced == []
+    assert [image.path for image in files.images] == [tmp_path / "tabby_1.jpg"]
+
+
+def test_a_claim_is_given_up_if_the_directory_cannot_be_looked_through(tmp_path, monkeypatch):
+    def unreadable(_self: Path) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "iterdir", unreadable)
+    with pytest.raises(PermissionError):
+        OutputFiles(tmp_path, None, {}, name="tabby")
+    monkeypatch.undo()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_closing_twice_does_not_give_up_another_runs_claim(tmp_path):
+    first = OutputFiles(tmp_path, None, {}, name="tabby")
+    first.close()
+    with OutputFiles(tmp_path, None, {}, name="tabby"):
+        first.close()
+        assert [path.name for path in tmp_path.iterdir()] == [".tabby.claimed"]

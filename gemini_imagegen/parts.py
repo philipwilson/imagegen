@@ -6,9 +6,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from google.genai import types
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
-from ._images import UNREADABLE_IMAGE
+from ._images import UNREADABLE_IMAGE, upright
 from .errors import RequestError
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
 
@@ -190,7 +190,7 @@ def _displayed_size(image: Image.Image) -> tuple[int, int]:
 def _png_copy(image: Image.Image) -> bytes:
     """image re-encoded as a PNG, for a format that is not sent as it is."""
     # The copy has no EXIF data, so it is turned the way the original is displayed.
-    copy = ImageOps.exif_transpose(image) or image  # older Pillow declares it may give None
+    copy = upright(image)
     if copy.mode not in _PNG_MODES:
         copy = copy.convert("RGBA" if "A" in copy.getbands() else "RGB")
     buffer = io.BytesIO()

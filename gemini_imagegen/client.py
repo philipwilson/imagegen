@@ -4,7 +4,10 @@ Only the environment is read; the CLI is what loads a .env file into it.
 """
 
 import importlib
+import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import google.auth
 import google.auth.exceptions
@@ -14,7 +17,15 @@ from google.genai import types
 
 from .errors import CredentialsError
 
-__all__ = ["API_KEY_VARIABLES", "CLIENT_ERRORS", "REQUEST_TIMEOUT_SECONDS", "create_client"]
+__all__ = [
+    "API_KEY_VARIABLES",
+    "CLIENT_ERRORS",
+    "REQUEST_TIMEOUT_SECONDS",
+    "closed_afterwards",
+    "create_client",
+]
+
+log = logging.getLogger(__name__)
 
 # Where an API key is looked for; the first that is set wins. The first name
 # is this package's own, the other two are the ones the SDK reads, in its order.
@@ -107,3 +118,24 @@ def create_client() -> genai.Client:
         credentials=credentials,
         http_options=http_options,
     )
+
+
+_CLOSE_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
+
+
+@contextmanager
+def closed_afterwards(client: genai.Client) -> Iterator[genai.Client]:
+    """client for the block, and closed after it.
+
+    A close that fails is warned about and no more: by then the block has
+    returned or raised what it came to, which the failure must not replace.
+    """
+    try:
+        yield client
+    finally:
+        try:
+            client.close()
+        except _CLOSE_FAILURES as e:
+            log.warning(
+                "Could not close the connection to the API: %s.", str(e) or type(e).__name__
+            )

@@ -4,6 +4,7 @@ import io
 import logging
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 from google.genai import types
 from PIL import Image
 
-from ._images import UNREADABLE_IMAGE
+from ._images import UNREADABLE_IMAGE, upright
 from .formats import FALLBACK_FORMAT, Format, format_named, format_of, media_type
 from .records import SIDECAR_SUFFIX, sidecar_bytes
 from .result import SavedImage
@@ -78,7 +79,9 @@ def _converted(data: bytes, target: Format, metadata: Mapping[str, str]) -> tupl
 
     Raises what Pillow does for data it cannot read.
     """
-    with Image.open(io.BytesIO(data)) as image:
+    with Image.open(io.BytesIO(data)) as stored:
+        # The copy has no EXIF data, so it is turned the way the original is displayed.
+        image = upright(stored)
         if target.max_side is not None and max(image.size) > target.max_side:
             # Never lose a generated image to an encoder limit.
             log.warning(
@@ -130,7 +133,8 @@ class OutputFiles:
     records the request's options is given to record. record, if given, is
     written beside each image as a sidecar, <name>_<number>.json; an SVG and
     its preview share one. on_saved is called with the path of each image
-    file, previews included, as soon as it is written.
+    file, previews included, once it and its sidecar are written: a caller
+    told of an image finds the whole of it there.
     """
 
     def __init__(
@@ -152,6 +156,7 @@ class OutputFiles:
         self._on_saved = on_saved
         self._images: list[SavedImage] = []
         self._count = 0
+        self._claim: Path | None
         self._name, self._claim = self._claimed(timed_name(started) if name is None else name)
 
     def __enter__(self) -> "OutputFiles":
@@ -165,11 +170,15 @@ class OutputFiles:
 
         A claim that cannot be removed is warned about and left: it costs a
         later run a suffix, which is no reason to lose what this run came to.
+        Closing again does nothing: by then the name may be another run's.
         """
+        claim, self._claim = self._claim, None
+        if claim is None:
+            return
         try:
-            self._claim.unlink(missing_ok=True)
+            claim.unlink(missing_ok=True)
         except OSError as e:
-            log.warning("Could not remove %s: %s.", self._claim, e.strerror or e)
+            log.warning("Could not remove %s: %s.", claim, e.strerror or e)
 
     def _claimed(self, name: str) -> tuple[str, Path]:
         """The first of name, name-2, name-3... that is free, and the file that claims it.
@@ -193,9 +202,16 @@ class OutputFiles:
             # the sidecar of sun_1.png too. Where it does not, this costs a
             # suffix that was not needed, and nothing else.
             prefix = _as_compared(f"{run}_")
-            if any(
-                _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
-            ):
+            try:
+                taken = any(
+                    _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
+                )
+            except BaseException:  # an interrupt too; it is raised again
+                # Nothing holds the claim yet, so nothing else would give it up.
+                with suppress(OSError):
+                    claim.unlink(missing_ok=True)
+                raise
+            if taken:
                 claim.unlink()
                 continue
             return run, claim
@@ -250,14 +266,19 @@ class OutputFiles:
                 self._save_image(*file)
 
     def _save_image(self, suffix: str, data: bytes) -> None:
-        """Write the next image, and its sidecar if the run keeps them."""
+        """Write the next image, and its sidecar if the run keeps them.
+
+        The image is among images as soon as it is written, and announced
+        only when its sidecar is too.
+        """
         self._count += 1
         self._images.append(SavedImage(self._create(suffix, data)))
-        self._announce(self._images[-1].path)
         if self._sidecar is not None:
             sidecar = self._create(SIDECAR_SUFFIX, self._sidecar)
             self._images[-1] = replace(self._images[-1], sidecar=sidecar)
-            log.info("Recorded: %s", sidecar)
+        self._announce(self._images[-1].path)
+        if self._images[-1].sidecar is not None:
+            log.info("Recorded: %s", self._images[-1].sidecar)
 
     def _announce(self, path: Path, note: str = "") -> None:
         log.info("Saved: %s%s", path, note)

@@ -319,6 +319,11 @@ def _normalised_size(image_size: str | None) -> str | None:
 def _text(value: object, name: str) -> str:
     if not isinstance(value, str):
         raise RequestError(f"{name} must be a string, not {type(value).__name__}", (name,))
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as e:
+        # Half of a surrogate pair, as a JSON file can spell one: nothing can send or record it.
+        raise RequestError(f"{name} holds text that is not valid Unicode", (name,)) from e
     return value
 
 

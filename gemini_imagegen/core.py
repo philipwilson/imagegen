@@ -2,24 +2,27 @@
 
 generate() sends an ImageRequest; generate_image() builds the request from
 keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
-request.py (ImageRequest and its checks), client.py (authentication),
-output.py (saving results) and errors.py (what all of them raise).
+request.py (ImageRequest and its checks), inputs.py (reading the input files),
+client.py (authentication), output.py (saving results) and errors.py (what
+all of them raise).
 
 Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
 """
 
-import io
 import logging
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from google import genai
 from google.genai import types
-from PIL import Image, ImageOps
+from PIL import Image
 
 from .client import CLIENT_ERRORS, create_client
 from .errors import GenerationError
+from .inputs import input_part, mask_edit_parts
 from .output import OutputFiles
-from .request import ImageRequest, YouTubeVideo
+from .request import ImageRequest
 
 __all__ = ["generate", "generate_image"]
 
@@ -27,7 +30,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_OUTPUT_DIR = "output"
 # What can stop a run for reasons outside this program: the API, the network,
-# and reading or writing files (OSError also covers an undecodable image).
+# and writing files (OSError also covers a returned image that cannot be
+# decoded).
 _EXPECTED_FAILURES: tuple[type[Exception], ...] = (
     *CLIENT_ERRORS,
     OSError,
@@ -42,16 +46,18 @@ _EXPECTED_FAILURES: tuple[type[Exception], ...] = (
 # been tried on Vertex AI.
 _PREVIEW_API_VERSION = "v1alpha"
 
-# Input images in these formats are sent as the file's own bytes, which keeps
-# what re-encoding loses: the EXIF orientation of a phone photo, and the
-# compression. The Gemini API accepted all three and showed the model a
-# rotated JPEG the way it is displayed (verified December 2026). Any other
-# image Pillow can read is converted to PNG.
-_FORMATS_SENT_AS_THEY_ARE = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 
-
-def generate(request: ImageRequest, output_dir: Path | str = DEFAULT_OUTPUT_DIR) -> list[Path]:
+def generate(
+    request: ImageRequest,
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+    *,
+    client: genai.Client | None = None,
+) -> list[Path]:
     """Send request and save the images it returns into output_dir.
+
+    client is the genai client to send it with, for a caller that has one or
+    sends many requests. Left out, one is created from the environment (see
+    client.create_client) and closed afterwards.
 
     Returns:
         The paths saved (with svg, the .svg files and their previews); empty
@@ -63,21 +69,45 @@ def generate(request: ImageRequest, output_dir: Path | str = DEFAULT_OUTPUT_DIR)
         GenerationError: the run failed; its saved_files lists any images
             saved before that and __cause__ is the failure.
     """
-    request.check_files()
-    client = create_client()
+    contents = _build_contents(request)
+    if client is not None:
+        return _send(request, contents, client, Path(output_dir))
+    with closing(create_client()) as own_client:
+        return _send(request, contents, own_client, Path(output_dir))
 
+
+def generate_image(
+    prompt: str = "",
+    *,
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+    client: genai.Client | None = None,
+    **options: Any,
+) -> list[Path]:
+    """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
+
+    options are the fields of ImageRequest, which documents them. Raises
+    RequestError if one is invalid for the model, and whatever generate() raises.
+    """
+    return generate(ImageRequest(prompt=prompt, **options), output_dir, client=client)
+
+
+def _send(
+    request: ImageRequest,
+    contents: list[types.PartUnionDict],
+    client: genai.Client,
+    directory: Path,
+) -> list[Path]:
+    """Send contents request.number times, saving what each response holds."""
     if request.spec.deprecated:
         log.warning(
             "Model %s is deprecated by Google (%s).", request.label, request.spec.deprecated
         )
     log.info(_summary(request))
 
-    directory = Path(output_dir)
     files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
     config = _build_config(request, vertexai=bool(client.vertexai))
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        contents = _build_contents(request)
         for i in range(request.number):
             if request.number > 1:
                 log.info("Generating image %d/%d...", i + 1, request.number)
@@ -92,17 +122,6 @@ def generate(request: ImageRequest, output_dir: Path | str = DEFAULT_OUTPUT_DIR)
     if not files.saved:
         log.warning("No images were generated. The model may have declined the request.")
     return list(files.saved)
-
-
-def generate_image(
-    prompt: str = "", *, output_dir: Path | str = DEFAULT_OUTPUT_DIR, **options: Any
-) -> list[Path]:
-    """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
-
-    options are the fields of ImageRequest, which documents them. Raises
-    RequestError if one is invalid for the model, and whatever generate() raises.
-    """
-    return generate(ImageRequest(prompt=prompt, **options), output_dir)
 
 
 def _summary(request: ImageRequest) -> str:
@@ -169,39 +188,14 @@ def _build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateCon
 
 
 def _build_contents(request: ImageRequest) -> list[types.PartUnionDict]:
-    """The prompt (none when upscaling) followed by the inputs."""
+    """The prompt (none when upscaling) followed by the inputs, read from their files.
+
+    Raises RequestError for an input file that is missing or cannot be used.
+    """
     contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
     inputs = request.parsed_inputs
     if request.mask_edit is not None:
-        base, mask = request.mask_edit
-        contents.append(_image_part(base, types.ImageReferenceType.BASE_IMAGE))
-        contents.append(_image_part(mask, types.ImageReferenceType.MASK))
+        contents.extend(mask_edit_parts(*request.mask_edit))
         inputs = inputs[1:]
-    for item in inputs:
-        if isinstance(item, YouTubeVideo):
-            file_data = types.FileData(file_uri=item.url, mime_type=item.mime_type)
-            contents.append(types.Part(file_data=file_data))
-        elif item.kind == "image":
-            contents.append(_image_part(item.path))
-        else:
-            blob = types.Blob(data=item.path.read_bytes(), mime_type=item.mime_type)
-            contents.append(types.Part(inline_data=blob))
+    contents.extend(input_part(item) for item in inputs)
     return contents
-
-
-def _image_part(path: Path, role: types.ImageReferenceType | None = None) -> types.Part:
-    """An input image; role labels the base image and the mask of a mask edit."""
-    metadata = None if role is None else types.ImageMetadata(reference_type=role)
-    return types.Part(inline_data=_image_blob(path), image_metadata=metadata)
-
-
-def _image_blob(path: Path) -> types.Blob:
-    """The file's own bytes, or a PNG copy if the format is not one sent as it is."""
-    with Image.open(path) as image:
-        mime_type = _FORMATS_SENT_AS_THEY_ARE.get(image.format or "")
-        if mime_type is None:
-            buffer = io.BytesIO()
-            # The copy has no EXIF data, so it is turned the way the original is displayed.
-            ImageOps.exif_transpose(image).save(buffer, format="PNG")
-            return types.Blob(data=buffer.getvalue(), mime_type="image/png")
-    return types.Blob(data=path.read_bytes(), mime_type=mime_type)

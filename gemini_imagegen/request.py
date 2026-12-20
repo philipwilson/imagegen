@@ -2,14 +2,11 @@
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
-from functools import cached_property
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar, Literal
-
-from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .errors import RequestError
+from .inputs import ImageFile, Input, VideoFile, YouTubeVideo, parse_input
 from .models import DEFAULT_MODEL, MAX_INPUTS, MODEL_SPECS, TEMPERATURE_RANGE, ModelSpec
 from .output import DEFAULT_OUTPUT_FORMAT, OUTPUT_FORMATS, stores_alpha
 
@@ -20,11 +17,7 @@ __all__ = [
     "SVG_IMAGE_SIZES",
     "UPSCALE_IMAGE_SIZES",
     "ImageRequest",
-    "Input",
-    "LocalFile",
-    "YouTubeVideo",
     "parse_custom_dimensions",
-    "parse_input",
 ]
 
 DEFAULT_ASPECT_RATIO = "1:1"
@@ -38,83 +31,6 @@ CUSTOM_DIMENSION_MIN = 512
 CUSTOM_DIMENSION_MAX = 2048
 # Sizes an upscale can target. 8K needs an input of at least 2K (Google's docs).
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
-# A video is a local file or a YouTube URL (any youtube.com or youtu.be
-# address; the API decides which it can read); other URLs are not fetched.
-# Local videos and PDFs are sent inline. No size limit is enforced here:
-# inline videos up to 210 MB were accepted by the Gemini API (verified
-# December 2026).
-_YOUTUBE_URL = re.compile(r"https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be)/\S+", re.IGNORECASE)
-PDF_SUFFIX = ".pdf"
-PDF_MIME_TYPE = "application/pdf"
-# The file names taken for local videos, and the MIME type each is sent with
-# (the one Python's mimetypes module gives the name). A table, because what
-# mimetypes knows varies with the Python version and the machine.
-VIDEO_MIME_TYPES = {
-    ".mp4": "video/mp4",
-    ".m4v": "video/x-m4v",
-    ".mov": "video/quicktime",
-    ".webm": "video/webm",
-    ".mkv": "video/x-matroska",
-    ".avi": "video/x-msvideo",
-    ".mpeg": "video/mpeg",
-    ".mpg": "video/mpeg",
-    ".wmv": "video/x-ms-wmv",
-    ".flv": "video/x-flv",
-    ".3gp": "video/3gpp",
-}
-# What Pillow raises for a file it cannot open as an image.
-_UNREADABLE_IMAGE = (OSError, Image.DecompressionBombError)
-
-InputKind = Literal["image", "video", "pdf"]
-_KIND_NOUNS: dict[InputKind, str] = {"image": "Image", "video": "Video", "pdf": "PDF"}
-
-
-@dataclass(frozen=True)
-class LocalFile:
-    """An input file, classified by its name.
-
-    mime_type is the type a PDF or video is sent with. For an image it is
-    None: the file itself says what format it holds, once it is opened.
-    """
-
-    path: Path
-    kind: InputKind
-    mime_type: str | None
-
-
-@dataclass(frozen=True)
-class YouTubeVideo:
-    """A video the API fetches itself from a YouTube URL."""
-
-    url: str
-    kind: ClassVar[InputKind] = "video"
-    mime_type: ClassVar[str] = "video/mp4"
-
-
-Input = LocalFile | YouTubeVideo
-
-
-def parse_input(ref: Path | str) -> Input:
-    """Classify one input by its name alone.
-
-    A PDF_SUFFIX name is a PDF, a name ending in a key of VIDEO_MIME_TYPES is
-    a video, and any other file is taken for an image, which check_files()
-    confirms by opening it. Raises RequestError for a URL that cannot be sent.
-    """
-    if isinstance(ref, str) and ref.lower().startswith(("http://", "https://")):
-        if not _YOUTUBE_URL.fullmatch(ref):
-            raise RequestError(
-                f"Unsupported URL input: {ref}. Only YouTube URLs are accepted; "
-                "download other files and pass the local path"
-            )
-        return YouTubeVideo(ref)
-    path = Path(ref)
-    suffix = path.suffix.lower()
-    if suffix == PDF_SUFFIX:
-        return LocalFile(path, "pdf", PDF_MIME_TYPE)
-    if suffix in VIDEO_MIME_TYPES:
-        return LocalFile(path, "video", VIDEO_MIME_TYPES[suffix])
-    return LocalFile(path, "image", None)
 
 
 def parse_custom_dimensions(image_size: str | None) -> tuple[int, int] | None:
@@ -128,9 +44,13 @@ class ImageRequest:
     """Everything one run asks for.
 
     Building one checks every option against the model's spec and raises
-    RequestError (a ValueError) on the first problem, so a request that
-    exists can be sent. That reads nothing from disk and contacts nothing;
-    check_files() covers the input files themselves.
+    RequestError (a ValueError) on the first problem. That reads nothing from
+    disk and contacts nothing: generate() reads the input files, and raises
+    RequestError for one it cannot use.
+
+    Three fields are stored in one form whatever form they were given in:
+    inputs as a tuple, thinking_level in lower case, and parsed_inputs, which
+    is not given at all.
 
     Attributes:
         prompt: Text description of the image to generate. Required, except
@@ -142,8 +62,8 @@ class ImageRequest:
             shape. Not combinable with a custom WIDTHxHEIGHT image_size.
         inputs: At most MAX_INPUTS of: reference image paths, PDF paths and,
             with spec.supports_video, video paths or YouTube URLs. Each is
-            classified by its name (see parse_input). Local videos and PDFs
-            are sent inline.
+            classified by its name (see inputs.parse_input). Local videos and
+            PDFs are sent inline.
         number: How many times to send the request; each normally yields one image.
         temperature: Within TEMPERATURE_RANGE.
         output_format: One of OUTPUT_FORMATS. 'jpeg' cannot hold transparent output.
@@ -163,6 +83,7 @@ class ImageRequest:
             without changing its content (spec.supports_upscale). Takes no
             prompt, aspect_ratio, google_search, svg, transparent or mask, and
             number must be 1.
+        parsed_inputs: inputs, each classified (see inputs.py).
     """
 
     prompt: str = ""
@@ -179,13 +100,16 @@ class ImageRequest:
     svg: bool = False
     mask: Path | str | None = None
     upscale: bool = False
+    parsed_inputs: tuple[Input, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        # Frozen, so the two normalised fields are set the way dataclasses do it.
+        # Frozen, so the normalised fields are set the way dataclasses do it.
         object.__setattr__(self, "inputs", _as_tuple(self.inputs))
         _check_types(self)
         if self.thinking_level is not None:
             object.__setattr__(self, "thinking_level", self.thinking_level.lower())
+        parsed_inputs = tuple(parse_input(ref) for ref in self.inputs)
+        object.__setattr__(self, "parsed_inputs", parsed_inputs)
 
         if self.model not in MODEL_SPECS:
             raise RequestError(f"Unknown model '{self.model}'. {_choose_from(MODEL_SPECS)}")
@@ -200,7 +124,9 @@ class ImageRequest:
         _check_image_size(self)
         _check_aspect_ratio(self)
         _check_thinking_level(self)
-        _check_output_options(self)
+        _check_search(self)
+        _check_transparent(self)
+        _check_svg(self)
         _check_inputs(self)
         if self.mask is not None:
             _check_mask_options(self)
@@ -221,11 +147,6 @@ class ImageRequest:
         """The model as named in error messages."""
         return f"'{self.model}' ({self.model_id})"
 
-    @cached_property
-    def parsed_inputs(self) -> tuple[Input, ...]:
-        """inputs, each classified once."""
-        return tuple(parse_input(ref) for ref in self.inputs)
-
     @property
     def custom_dimensions(self) -> tuple[int, int] | None:
         """(width, height) if image_size is a custom WIDTHxHEIGHT value, else None."""
@@ -239,11 +160,10 @@ class ImageRequest:
         themselves, and for a mask edit or upscale that names no ratio and so
         keeps the shape of its input.
         """
-        if self.aspect_ratio is not None or self.custom_dimensions is not None:
+        if self.aspect_ratio is not None:
             return self.aspect_ratio
-        if self.mask is not None or self.upscale:
-            return None
-        return DEFAULT_ASPECT_RATIO
+        shape_is_given = self.custom_dimensions is not None or self.mask is not None or self.upscale
+        return None if shape_is_given else DEFAULT_ASPECT_RATIO
 
     @property
     def mask_edit(self) -> tuple[Path, Path] | None:
@@ -251,7 +171,7 @@ class ImageRequest:
         if self.mask is None:
             return None
         base = self.parsed_inputs[0]
-        assert isinstance(base, LocalFile)  # checked when the request was built
+        assert isinstance(base, ImageFile)  # checked when the request was built
         return base.path, Path(self.mask)
 
     def metadata(self) -> dict[str, str]:
@@ -270,18 +190,6 @@ class ImageRequest:
             "upscale": "true" if self.upscale else None,
         }
         return {key: value for key, value in optional.items() if value is not None}
-
-    def check_files(self) -> None:
-        """Check the inputs on disk; raise RequestError on the first problem.
-
-        Every local input must be a file, every image must be one Pillow can
-        open, and a mask must fit its base image.
-        """
-        for item in self.parsed_inputs:
-            if isinstance(item, LocalFile):
-                _check_input_file(item)
-        if self.mask_edit is not None:
-            _check_mask_files(*self.mask_edit)
 
 
 def _choose_from(choices: Iterable[str]) -> str:
@@ -319,6 +227,10 @@ def _check_types(request: ImageRequest) -> None:
         not isinstance(temperature, (int, float)) or isinstance(temperature, bool)
     ):
         raise RequestError("temperature must be a number")
+    for name in ("google_search", "transparent", "svg", "upscale"):
+        value = getattr(request, name)
+        if not isinstance(value, bool):
+            raise RequestError(f"{name} must be True or False, not {type(value).__name__}")
     for ref in (*request.inputs, request.mask):
         if ref is not None and not isinstance(ref, (str, Path)):
             raise RequestError(f"An input must be a path or a URL, not {type(ref).__name__}")
@@ -373,26 +285,31 @@ def _check_thinking_level(request: ImageRequest) -> None:
         )
 
 
-def _check_output_options(request: ImageRequest) -> None:
-    spec, label = request.spec, request.label
-    if request.google_search and not spec.supports_search:
-        raise RequestError(f"Google Search grounding is not supported by {label}")
+def _check_search(request: ImageRequest) -> None:
+    if request.google_search and not request.spec.supports_search:
+        raise RequestError(f"Google Search grounding is not supported by {request.label}")
 
-    if request.transparent and not spec.supports_transparent:
-        raise RequestError(f"Transparent backgrounds are not supported by {label}")
 
-    if request.svg:
-        if not spec.supports_svg:
-            raise RequestError(f"SVG output is not supported by {label}")
-        if request.google_search:
-            raise RequestError("SVG output cannot be combined with Google Search grounding")
-        if request.image_size is not None and request.image_size not in SVG_IMAGE_SIZES:
-            raise RequestError(
-                f"Image size '{request.image_size}' is not supported with SVG output. "
-                f"{_choose_from(SVG_IMAGE_SIZES)}"
-            )
+def _check_svg(request: ImageRequest) -> None:
+    if not request.svg:
+        return
+    if not request.spec.supports_svg:
+        raise RequestError(f"SVG output is not supported by {request.label}")
+    if request.google_search:
+        raise RequestError("SVG output cannot be combined with Google Search grounding")
+    if request.image_size is not None and request.image_size not in SVG_IMAGE_SIZES:
+        raise RequestError(
+            f"Image size '{request.image_size}' is not supported with SVG output. "
+            f"{_choose_from(SVG_IMAGE_SIZES)}"
+        )
 
-    if request.transparent and not stores_alpha(request.output_format):
+
+def _check_transparent(request: ImageRequest) -> None:
+    if not request.transparent:
+        return
+    if not request.spec.supports_transparent:
+        raise RequestError(f"Transparent backgrounds are not supported by {request.label}")
+    if not stores_alpha(request.output_format):
         raise RequestError(
             f"{request.output_format.upper()} output cannot be combined with a transparent "
             "background: the format cannot store an alpha channel"
@@ -403,7 +320,8 @@ def _check_inputs(request: ImageRequest) -> None:
     inputs = request.parsed_inputs
     if len(inputs) > MAX_INPUTS:
         raise RequestError(f"At most {MAX_INPUTS} inputs are accepted, not {len(inputs)}")
-    if not request.spec.supports_video and any(item.kind == "video" for item in inputs):
+    has_video = any(isinstance(item, (VideoFile, YouTubeVideo)) for item in inputs)
+    if has_video and not request.spec.supports_video:
         raise RequestError(f"Video inputs are not supported by {request.label}")
 
 
@@ -415,7 +333,7 @@ def _check_mask_options(request: ImageRequest) -> None:
     if request.svg:
         raise RequestError("Mask editing cannot be combined with SVG output")
     first = request.parsed_inputs[0] if request.parsed_inputs else None
-    if not isinstance(first, LocalFile) or first.kind != "image":
+    if not isinstance(first, ImageFile):
         raise RequestError("Mask editing needs an image, the one to edit, as the first input")
 
 
@@ -425,10 +343,15 @@ def _check_upscale(request: ImageRequest) -> None:
     if request.prompt.strip():
         raise RequestError("Upscaling takes no prompt: it enlarges the inputs unchanged")
     inputs = request.parsed_inputs
-    if not inputs or any(item.kind != "image" for item in inputs):
+    if not inputs or not all(isinstance(item, ImageFile) for item in inputs):
         raise RequestError("Upscaling needs one or more image inputs")
-    if request.image_size not in UPSCALE_IMAGE_SIZES:
+    if request.image_size is None:
         raise RequestError(f"Upscaling needs an image size. {_choose_from(UPSCALE_IMAGE_SIZES)}")
+    if request.image_size not in UPSCALE_IMAGE_SIZES:
+        raise RequestError(
+            f"Image size '{request.image_size}' is not supported for upscaling. "
+            f"{_choose_from(UPSCALE_IMAGE_SIZES)}"
+        )
     if request.aspect_ratio is not None:
         raise RequestError("Upscaling cannot be combined with an aspect ratio")
     if request.google_search:
@@ -450,65 +373,3 @@ def _check_temperature(request: ImageRequest) -> None:
     lo, hi = TEMPERATURE_RANGE
     if not (lo <= request.temperature <= hi):
         raise RequestError(f"Temperature must be between {lo} and {hi}")
-
-
-def _check_input_file(item: LocalFile) -> None:
-    if not item.path.is_file():
-        raise RequestError(f"{_KIND_NOUNS[item.kind]} not found: {item.path}")
-    if item.kind == "image":
-        try:
-            with Image.open(item.path):
-                pass
-        except UnidentifiedImageError as e:
-            raise RequestError(
-                f"Cannot read {item.path} as an image. Inputs are images, PDFs ({PDF_SUFFIX}) "
-                f"and videos ({', '.join(VIDEO_MIME_TYPES)})"
-            ) from e
-        except _UNREADABLE_IMAGE as e:
-            raise RequestError(f"Cannot read image {item.path}: {e}") from e
-
-
-def _extrema(band: Image.Image) -> tuple[float, float]:
-    """(lowest, highest) pixel value of a single-band image."""
-    lowest, highest = band.getextrema()
-    # Pillow returns a pair per band; with one band, the pair itself.
-    assert isinstance(lowest, (int, float))
-    assert isinstance(highest, (int, float))
-    return lowest, highest
-
-
-def _check_mask_files(base_path: Path, mask_path: Path) -> None:
-    """Check the rules the API enforces on the two images of a binary mask edit."""
-    if not mask_path.is_file():
-        raise RequestError(f"Mask not found: {mask_path}")
-    try:
-        with Image.open(mask_path) as mask_image:
-            mask_format = mask_image.format
-            mask_size = mask_image.size
-            _, brightest = _extrema(mask_image.convert("L"))
-    except _UNREADABLE_IMAGE as e:
-        raise RequestError(f"Cannot read mask {mask_path}: {e}") from e
-    try:
-        with Image.open(base_path) as base_image:
-            # The API compares against the base image as displayed.
-            base_size = ImageOps.exif_transpose(base_image).size
-            has_alpha = "A" in base_image.getbands() or "transparency" in base_image.info
-            base_transparent = has_alpha and (
-                _extrema(base_image.convert("RGBA").getchannel("A"))[0] < 255
-            )
-    except _UNREADABLE_IMAGE as e:
-        raise RequestError(f"Cannot read image {base_path}: {e}") from e
-    if base_transparent:
-        raise RequestError(
-            "The base image has transparent pixels, which mask editing does not accept: "
-            f"{base_path}"
-        )
-    if mask_format != "PNG":
-        raise RequestError(f"The mask must be a PNG file, got {mask_format}: {mask_path}")
-    if mask_size != base_size:
-        raise RequestError(
-            f"The mask is {mask_size[0]}x{mask_size[1]} but the base image is "
-            f"{base_size[0]}x{base_size[1]}; they must match exactly"
-        )
-    if brightest <= 127:
-        raise RequestError("The mask has no white pixels; white marks the area to edit")

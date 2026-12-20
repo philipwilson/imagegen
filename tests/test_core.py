@@ -1,7 +1,5 @@
 """generate() against a fake client: what is sent, what comes back, and how a run fails."""
 
-import io
-
 import pytest
 from google.genai import errors, types
 from PIL import Image
@@ -15,7 +13,7 @@ from gemini_imagegen import (
     generate_image,
     models,
 )
-from helpers import image_part, mask_files, numbered, response
+from helpers import fake_client, image_part, mask_files, numbered, response
 
 
 def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api):
@@ -67,7 +65,26 @@ def test_generating_prints_nothing(tmp_path, fake_api, capsys):
     assert capsys.readouterr() == ("", "")
 
 
-def test_input_files_are_checked_before_a_client_is_created(tmp_path, monkeypatch):
+def test_a_client_that_is_passed_in_is_used_and_left_open(tmp_path):
+    client, calls = fake_client()
+    saved = generate(ImageRequest("a cat"), tmp_path, client=client)
+    generate_image("a dog", output_dir=tmp_path, client=client)
+    assert numbered(saved) == ["1.png"]
+    assert len(calls) == 2
+    assert client.closed == 0
+
+
+def test_a_client_generate_creates_is_closed_even_if_the_run_fails(tmp_path, monkeypatch):
+    client, _ = fake_client([response(image_part()), errors.ServerError(503, {})])
+    monkeypatch.setattr(core, "create_client", lambda: client)
+    generate(ImageRequest("a cat"), tmp_path)
+    assert client.closed == 1
+    with pytest.raises(GenerationError):
+        generate(ImageRequest("a cat"), tmp_path)
+    assert client.closed == 2
+
+
+def test_input_files_are_read_before_a_client_is_created(tmp_path, monkeypatch):
     def no_client():
         raise AssertionError("a client was created")
 
@@ -178,72 +195,6 @@ def test_upscale_sends_the_images_without_a_prompt(tmp_path, fake_api):
     assert config.image_config.aspect_ratio is None
     assert config.http_options.api_version == "v1alpha"
     assert numbered(saved) == ["1.png", "2.png"]
-
-
-# --- inputs ---
-
-
-def test_youtube_url_is_sent_as_file_data(tmp_path, fake_api):
-    url = "https://www.youtube.com/watch?v=abc123"
-    calls = fake_api()
-    generate(ImageRequest("a poster", inputs=[url]), tmp_path)
-    part = calls[0]["contents"][1]
-    assert part.file_data.file_uri == url
-    assert part.file_data.mime_type == "video/mp4"
-    assert calls[0]["config"].http_options is None
-
-
-@pytest.mark.parametrize(
-    ("name", "mime_type", "model"),
-    [
-        ("clip.mp4", "video/mp4", "nb21"),
-        ("clip.mov", "video/quicktime", "flash-lite"),
-        ("report.pdf", "application/pdf", "flash"),
-        ("report.pdf", "application/pdf", "pro"),
-    ],
-)
-def test_local_video_and_pdf_are_sent_inline(tmp_path, fake_api, name, mime_type, model):
-    media = tmp_path / name
-    media.write_bytes(b"not really media")
-    calls = fake_api()
-    generate(ImageRequest("a poster", model=model, inputs=[media]), tmp_path)
-    part = calls[0]["contents"][1]
-    assert part.inline_data.data == b"not really media"
-    assert part.inline_data.mime_type == mime_type
-
-
-def test_reference_image_is_sent_as_the_files_own_bytes(tmp_path, fake_api):
-    # Re-encoding would drop the EXIF orientation and send a phone photo sideways.
-    photo = tmp_path / "photo.jpg"
-    exif = Image.Exif()
-    exif[0x0112] = 6
-    Image.new("RGB", (8, 4), "blue").save(photo, exif=exif)
-    webp = tmp_path / "no_extension"
-    Image.new("RGB", (4, 4), "green").save(webp, format="WEBP")
-    calls = fake_api()
-    generate(ImageRequest("edit this", inputs=[photo, webp]), tmp_path / "out")
-    _, photo_part, webp_part = calls[0]["contents"]
-    assert photo_part.inline_data.data == photo.read_bytes()
-    assert photo_part.inline_data.mime_type == "image/jpeg"
-    assert photo_part.image_metadata is None
-    assert webp_part.inline_data.data == webp.read_bytes()
-    assert webp_part.inline_data.mime_type == "image/webp"
-
-
-def test_reference_image_in_another_format_is_sent_as_png_the_way_it_is_displayed(
-    tmp_path, fake_api
-):
-    scan = tmp_path / "scan.tiff"
-    exif = Image.Exif()
-    exif[0x0112] = 6  # stored 8x4, displayed 4x8
-    Image.new("RGB", (8, 4), "blue").save(scan, exif=exif)
-    calls = fake_api()
-    generate(ImageRequest("edit this", inputs=[scan]), tmp_path / "out")
-    blob = calls[0]["contents"][1].inline_data
-    assert blob.mime_type == "image/png"
-    with Image.open(io.BytesIO(blob.data)) as sent:
-        assert sent.format == "PNG"
-        assert sent.size == (4, 8)
 
 
 # --- runs of several requests, and failures ---

@@ -84,6 +84,10 @@ def _models(predicate: Callable[[ModelSpec], bool]) -> str:
     return ", ".join(models_supporting(predicate))
 
 
+def _has_panoramic_ratios(spec: ModelSpec) -> bool:
+    return set(EXTREME_ASPECT_RATIOS) <= set(spec.aspect_ratios)
+
+
 def _image_size(value: str) -> str:
     """argparse type for --image-size: a named size or custom WIDTHxHEIGHT."""
     if value in IMAGE_SIZES or parse_custom_dimensions(value):
@@ -141,7 +145,7 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--model", "-m", choices=list(MODEL_SPECS), default=DEFAULT_MODEL, help=_model_help()
+        "--model", "-m", choices=tuple(MODEL_SPECS), default=DEFAULT_MODEL, help=_model_help()
     )
     parser.add_argument(
         "--aspect",
@@ -150,7 +154,7 @@ Examples:
         help=(
             f"Aspect ratio. Default: {DEFAULT_ASPECT_RATIO}. Not combinable with a custom "
             f"WIDTHxHEIGHT --image-size. Panoramic ratios ({', '.join(EXTREME_ASPECT_RATIOS)}) "
-            f"are supported by: {_models(lambda s: EXTREME_ASPECT_RATIOS[0] in s.aspect_ratios)}"
+            f"are supported by: {_models(_has_panoramic_ratios)}"
         ),
     )
     parser.add_argument(
@@ -250,22 +254,24 @@ Examples:
 
 def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
     """The prompt from the command line or --file; exits with a usage error if neither fits."""
+    prompt: str | None = args.prompt
+    file: Path | None = args.file
     if args.upscale:
-        if args.file is not None or args.prompt is not None:
+        if file is not None or prompt is not None:
             parser.error("--upscale takes no prompt")
         return ""
-    if args.file is None:
-        if args.prompt is None or not args.prompt.strip():
+    if file is None:
+        if prompt is None or not prompt.strip():
             parser.error("Either provide a prompt or use --file/-f to read from a file")
-        return str(args.prompt)
-    if args.prompt is not None:
+        return prompt
+    if prompt is not None:
         parser.error("Cannot specify both a prompt and --file/-f")
     try:
-        prompt = str(args.file.read_text(encoding="utf-8")).strip()
+        prompt = file.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError) as e:
-        parser.error(f"Cannot read --file {args.file}: {e}")
+        parser.error(f"Cannot read --file {file}: {e}")
     if not prompt:
-        parser.error(f"--file {args.file} is empty")
+        parser.error(f"--file {file} is empty")
     return prompt
 
 

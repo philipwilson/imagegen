@@ -11,12 +11,23 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 keywords = ["gemini", "image-generation", "ai", "google"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics",
+    "Typing :: Typed",
+]
+# The lower bounds are tested: a job in checks.yml installs exactly these.
 dependencies = [
     "google-genai>=3.9.0,<4",   # preview fields are used; a major release may move them
-    "google-auth>=2.0.0",
-    "Pillow>=10.0.0",
+    "google-auth>=2.56.0",      # what google-genai 3.9 itself requires
+    "Pillow>=10.3.0",           # older releases fail the tests
     "python-dotenv>=1.0.0",
 ]
+
+[project.urls]
+Repository = "https://github.com/philipwilson/imagegen"
+Changelog = "https://github.com/philipwilson/imagegen/blob/main/CHANGELOG.md"
 
 [project.scripts]
 gemini-imagegen = "gemini_imagegen.cli:main"
@@ -51,8 +62,8 @@ strict = true
 # Tests carry no annotations, but their bodies are still checked against the
 # package's and the SDK's types.
 module = [
-    "conftest", "helpers", "test_cli", "test_client", "test_core", "test_docs", "test_models",
-    "test_output", "test_request",
+    "conftest", "helpers", "test_cli", "test_client", "test_core", "test_docs", "test_inputs",
+    "test_models", "test_output", "test_request",
 ]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false

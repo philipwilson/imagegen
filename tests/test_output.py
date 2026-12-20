@@ -1,11 +1,12 @@
 """OutputFiles: which parts of a response are saved, in what format, under what names."""
 
+import io
 from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageCms
 
 from gemini_imagegen import output
 from gemini_imagegen.output import OutputFiles
@@ -76,13 +77,25 @@ def test_webp_falls_back_to_png_when_the_image_exceeds_webps_limit(tmp_path, cap
     assert "saving as PNG instead" in caplog.text
 
 
-def test_jpeg_converts_an_image_with_alpha(tmp_path):
+def test_jpeg_shows_what_is_transparent_on_white(tmp_path):
     files = OutputFiles(tmp_path, "jpeg", {})
-    files.save_parts([blob_part(png_bytes((255, 0, 0, 255), mode="RGBA"))])
+    files.save_parts([blob_part(png_bytes((0, 0, 0, 0), mode="RGBA"))])
     assert numbered(files.saved) == ["1.jpg"]
     with Image.open(files.saved[0]) as img:
         assert img.format == "JPEG"
         assert img.mode == "RGB"
+        assert img.getpixel((0, 0)) == (255, 255, 255)
+
+
+@pytest.mark.parametrize("output_format", output.OUTPUT_FORMATS)
+def test_every_format_keeps_the_colour_profile(tmp_path, output_format):
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buffer, format="PNG", icc_profile=profile)
+    files = OutputFiles(tmp_path, output_format, {})
+    files.save_parts([blob_part(buffer.getvalue())])
+    with Image.open(files.saved[0]) as img:
+        assert img.info["icc_profile"] == profile
 
 
 def test_jpeg_bytes_from_the_model_are_written_unchanged(tmp_path):

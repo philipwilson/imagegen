@@ -149,6 +149,8 @@ def _summary(request: ImageRequest) -> str:
         lines.append("  Output: layered SVG with raster preview")
     if request.mask is not None:
         lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
+    if request.output_format is not None:
+        lines.append(f"  Format: {request.output_format.upper()}")
     if request.inputs:
         lines.append(f"  Inputs: {len(request.inputs)}")
     return "\n".join(lines)

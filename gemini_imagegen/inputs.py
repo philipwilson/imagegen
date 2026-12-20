@@ -120,6 +120,8 @@ def parse_input(ref: Path | str | Input) -> Input:
                 "download other files and pass the local path"
             )
         return YouTubeVideo(ref)
+    if not str(ref):
+        raise RequestError("An input is a path or a URL, not an empty string")
     path = Path(ref)
     suffix = path.suffix.lower()
     if suffix == PDF_SUFFIX:

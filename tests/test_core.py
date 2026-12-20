@@ -404,6 +404,30 @@ def test_write_failure_mid_response_keeps_the_earlier_files(tmp_path, fake_api, 
     assert [numbered(outcome.files) for outcome in exc.value.result.responses] == [["1.png"]]
 
 
+def test_an_unfinished_response_keeps_what_the_model_said(tmp_path, fake_api, monkeypatch):
+    fake_api(
+        [
+            response(image_part()),
+            response(types.Part(text="Two squares."), image_part(), image_part()),
+        ]
+    )
+    real_open = Path.open
+    opened = []
+
+    def failing_open(self, *args, **kwargs):
+        opened.append(self)
+        if len(opened) == 3:
+            raise PermissionError("disk is read-only")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    with pytest.raises(GenerationError, match="read-only") as exc:
+        generate(ImageRequest("two squares", number=2), tmp_path)
+    finished, unfinished = exc.value.result.responses
+    assert (numbered(finished.files), finished.text) == (["1.png"], ())
+    assert (numbered(unfinished.files), unfinished.text) == (["2.png"], ("Two squares.",))
+
+
 def test_a_failure_without_a_message_is_named_by_its_type(tmp_path, fake_api):
     fake_api([TimeoutError()])
     with pytest.raises(GenerationError, match=r"^TimeoutError$"):

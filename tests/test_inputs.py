@@ -92,6 +92,34 @@ def test_a_mode_png_cannot_hold_is_converted(tmp_path, mode, sent_mode):
         assert png.mode == sent_mode
 
 
+def test_a_converted_image_is_turned_the_way_its_exif_data_says(tmp_path):
+    # Pillow turns a TIFF as it loads it; an AVIF it leaves as stored.
+    Image.init()
+    if "AVIF" not in Image.SAVE:
+        pytest.skip("this Pillow cannot write AVIF")
+    photo = tmp_path / "photo.avif"
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored 64x32, displayed 32x64
+    Image.new("RGB", (64, 32), "blue").save(photo, exif=exif)
+    with Image.open(io.BytesIO(blob(tmp_path, photo).data)) as png:
+        assert png.size == (32, 64)
+
+
+def test_a_damaged_image_is_a_request_error_however_pillow_reports_it(tmp_path):
+    # Pillow raises ValueError for this header, not OSError.
+    damaged = tmp_path / "scan.ppm"
+    damaged.write_bytes(b"P6\n64\x0448\n255\n" + bytes(64 * 48 * 3))
+    with pytest.raises(RequestError, match=r"Cannot read image .*scan\.ppm: "):
+        sent(tmp_path, "a cat", inputs=[damaged])
+
+
+def test_a_riff_file_that_is_not_webp_is_not_sent_as_one(tmp_path):
+    sound = tmp_path / "sound"
+    sound.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(32))
+    with pytest.raises(RequestError, match="it is not an image"):
+        sent(tmp_path, "a cat", inputs=[sound])
+
+
 def test_file_that_is_not_an_image_rejected(tmp_path):
     fake = tmp_path / "notes.txt"
     fake.write_text("not a picture")
@@ -179,12 +207,41 @@ def test_missing_base_image_or_mask_is_named(tmp_path):
         sent(tmp_path, "x", inputs=[tmp_path / "nope.jpg"], mask=mask)
 
 
-def test_heif_base_image_is_refused_as_one_whose_size_cannot_be_read(tmp_path):
-    _, mask = mask_files(tmp_path)
+def test_a_heif_base_image_is_sent_unopened_and_its_mask_left_to_the_api(tmp_path):
+    # Pillow cannot read its size, and the API accepted one as the base image.
+    _, mask = mask_files(tmp_path, mask_size=(3, 5))
     photo = tmp_path / "IMG_0001.HEIC"
     photo.write_bytes(b"\x00\x00\x00\x18ftypheic" + bytes(64))
-    with pytest.raises(RequestError, match=r"cannot be a HEIC or HEIF file: .*IMG_0001\.HEIC"):
+    base_part, mask_part = sent(tmp_path, "add a balloon", inputs=[photo], mask=mask)
+    assert base_part.inline_data.data == photo.read_bytes()
+    assert base_part.inline_data.mime_type == "image/heic"
+    assert mask_part.inline_data.data == mask.read_bytes()
+
+
+def test_a_mask_is_still_checked_for_white_when_its_base_image_is_heif(tmp_path):
+    _, mask = mask_files(tmp_path, white=False)
+    photo = tmp_path / "IMG_0001.HEIC"
+    photo.write_bytes(b"\x00\x00\x00\x18ftypheic" + bytes(64))
+    with pytest.raises(RequestError, match="no white pixels"):
         sent(tmp_path, "add a balloon", inputs=[photo], mask=mask)
+
+
+@pytest.mark.parametrize(("brightest", "accepted"), [(127, False), (128, True)])
+def test_a_mask_pixel_counts_as_white_above_mid_grey(tmp_path, brightest, accepted):
+    base, mask = mask_files(tmp_path)
+    Image.new("L", (8, 8), brightest).save(mask)
+    if accepted:
+        sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+    else:
+        with pytest.raises(RequestError, match="no white pixels"):
+            sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+
+
+def test_a_check_on_a_mask_is_not_reported_as_a_file_that_cannot_be_read(tmp_path):
+    base, mask = mask_files(tmp_path, mask_format="JPEG")
+    with pytest.raises(RequestError) as exc:
+        sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+    assert str(exc.value).startswith("The mask must be a PNG file")
 
 
 def test_unreadable_mask_is_named(tmp_path):
@@ -203,14 +260,21 @@ def test_mask_rejects_base_with_transparent_pixels(tmp_path):
         sent(tmp_path, "x", inputs=[base], mask=mask)
 
 
-def test_mask_size_is_compared_after_exif_rotation(tmp_path):
+@pytest.mark.parametrize(
+    ("orientation", "displayed"),
+    [(1, (8, 4)), (3, (8, 4)), (5, (4, 8)), (6, (4, 8)), (7, (4, 8)), (8, (4, 8))],
+)
+def test_mask_size_is_compared_after_exif_rotation(tmp_path, orientation, displayed):
     base = tmp_path / "rotated.jpg"
     exif = Image.Exif()
-    exif[0x0112] = 6  # stored 8x4, displayed 4x8
-    Image.new("RGB", (8, 4), "blue").save(base, exif=exif)
+    exif[0x0112] = orientation
+    Image.new("RGB", (8, 4), "blue").save(base, exif=exif)  # stored 8x4
     mask = tmp_path / "mask.png"
-    Image.new("L", (4, 8), 255).save(mask)
+    Image.new("L", displayed, 255).save(mask)
     sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+    Image.new("L", displayed[::-1], 255).save(mask)
+    with pytest.raises(RequestError, match="they must match exactly"):
+        sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 
 def test_mask_accepts_an_opaque_rgba_base_and_transparent_output(tmp_path):

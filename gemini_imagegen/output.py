@@ -1,5 +1,6 @@
 """Saving what the model returned: which parts are files, and under what names."""
 
+import io
 import logging
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping
@@ -7,14 +8,18 @@ from datetime import datetime
 from pathlib import Path
 
 from google.genai import types
+from PIL import Image
 
-from .formats import file_for, media_type
+from ._images import UNREADABLE_IMAGE
+from .formats import FALLBACK_FORMAT, Format, format_named, format_of, media_type
 
-__all__ = ["OutputFiles"]
+__all__ = ["SVG_SUFFIX", "OutputFiles"]
 
 log = logging.getLogger(__name__)
 
 _SVG_MIME_TYPE = "image/svg+xml"
+# What an SVG is saved under, by which a saved file is known to be one.
+SVG_SUFFIX = ".svg"
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
@@ -22,6 +27,60 @@ def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes
     for part in parts or ():
         if not part.thought and part.inline_data is not None and part.inline_data.data is not None:
             yield part.inline_data.data, part.inline_data.mime_type or ""
+
+
+def _file_for(
+    data: bytes, mime_type: str, output_format: str | None, metadata: Mapping[str, str]
+) -> tuple[str, bytes] | None:
+    """One returned raster image as it is to be saved: (file suffix, bytes).
+
+    output_format is one of OUTPUT_FORMATS, or None for the image as it came.
+    The bytes are kept as they came if no format was asked for, or if the
+    one asked for is the one they are in and has nothing to add to them.
+    Otherwise they are converted, to the format asked for or, for an image
+    in a format not in the table, to the fallback format; a format that
+    records the request's options is given metadata to record.
+
+    Nothing the model returned is lost to a conversion: an image that
+    cannot be converted is kept as it came, with a warning. Only data that
+    is neither in a format in the table nor readable as an image is
+    dropped, also with a warning; the result is then None.
+    """
+    returned = format_of(mime_type)
+    asked = None if output_format is None else format_named(output_format)
+    if returned is not None and (
+        asked is None or (asked is returned and not asked.embeds_metadata)
+    ):
+        return f".{returned.extension}", data
+    try:
+        return _converted(data, asked or FALLBACK_FORMAT, metadata)
+    except UNREADABLE_IMAGE as e:
+        if returned is None:
+            log.warning(
+                "Skipped a returned part of type '%s' that is not a readable image.", mime_type
+            )
+            return None
+        log.warning("A returned image could not be converted (%s); saving it as it came.", e)
+        return f".{returned.extension}", data
+
+
+def _converted(data: bytes, target: Format, metadata: Mapping[str, str]) -> tuple[str, bytes]:
+    """data re-encoded as target, or as the fallback format if target cannot hold it.
+
+    Raises what Pillow does for data it cannot read.
+    """
+    with Image.open(io.BytesIO(data)) as image:
+        if target.max_side is not None and max(image.size) > target.max_side:
+            # Never lose a generated image to an encoder limit.
+            log.warning(
+                "%dx%d exceeds the %d-pixel limit of %s; saving as %s instead.",
+                *image.size,
+                target.max_side,
+                target.name.upper(),
+                FALLBACK_FORMAT.name.upper(),
+            )
+            target = FALLBACK_FORMAT
+        return f".{target.extension}", target.encode(image, metadata)
 
 
 class OutputFiles:
@@ -81,9 +140,9 @@ class OutputFiles:
             is_preview = previous_was_svg and not is_svg
             previous_was_svg = is_svg
             if is_svg:
-                file: tuple[str, bytes] | None = ("svg", data)
+                file: tuple[str, bytes] | None = (SVG_SUFFIX, data)
             else:
-                file = file_for(data, mime_type, self._format, self._metadata)
+                file = _file_for(data, mime_type, self._format, self._metadata)
             if file is None:
                 continue
             if not is_preview:
@@ -94,8 +153,8 @@ class OutputFiles:
     def _run(self) -> str:
         return self._timestamp if self._attempt == 1 else f"{self._timestamp}-{self._attempt}"
 
-    def _write(self, extension: str, data: bytes, note: str = "") -> None:
-        """Write the current number's file with this extension, and record it.
+    def _write(self, suffix: str, data: bytes, note: str = "") -> None:
+        """Write the current number's file with this suffix, and record it.
 
         Before its first file, the run settles on a name no earlier run has
         used: if one started in the same second, <run> gains a suffix, -2,
@@ -103,14 +162,15 @@ class OutputFiles:
         takes the same name at the same moment still cannot overwrite this
         one's files; the loser of that race moves on to the next suffix.
 
-        A file that cannot be written in full is removed again, so that
-        every file a run leaves behind is a whole image.
+        A file that is not written in full is removed again, whether the
+        write failed or was interrupted, so that every file a run leaves
+        behind is a whole image.
         """
         if not self._saved:
             while any(self._directory.glob(f"gemini_{self._run()}_*")):
                 self._attempt += 1
         while True:
-            path = self._directory / f"gemini_{self._run()}_{self._count}.{extension}"
+            path = self._directory / f"gemini_{self._run()}_{self._count}{suffix}"
             try:
                 new_file = path.open("xb")
             except FileExistsError:
@@ -120,7 +180,7 @@ class OutputFiles:
         try:
             with new_file:
                 new_file.write(data)
-        except OSError:
+        except BaseException:  # an interrupt too; it is raised again
             path.unlink(missing_ok=True)
             raise
         self._saved.append(path)

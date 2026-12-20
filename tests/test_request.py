@@ -198,6 +198,16 @@ def test_a_video_built_by_hand_needs_a_mime_type_in_words():
         VideoFile(Path("clip.mp4"), 5)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("temp", models.TEMPERATURE_RANGE)
+def test_both_ends_of_the_temperature_range_are_accepted(temp):
+    assert ImageRequest("a cat", temperature=temp).temperature == temp
+
+
+def test_an_empty_input_is_refused_not_taken_for_the_working_directory():
+    with pytest.raises(RequestError, match="not an empty string"):
+        ImageRequest("a cat", inputs=[""])
+
+
 @pytest.mark.parametrize("temp", [-0.1, 2.1])
 def test_temperature_out_of_range_rejected(temp):
     with pytest.raises(RequestError, match="Temperature must be between"):

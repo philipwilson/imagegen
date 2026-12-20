@@ -56,7 +56,7 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
-fail_under = 95
+fail_under = 99
 
 [tool.mypy]
 files = ["gemini_imagegen", "tests"]

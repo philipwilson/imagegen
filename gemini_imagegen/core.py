@@ -3,7 +3,7 @@
 generate() sends an ImageRequest; generate_image() builds the request from
 keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
 request.py (ImageRequest and its checks), inputs.py (the inputs, classified
-by name), formats.py (the output formats), parts.py (reading the input
+by name), formats.py (the output formats and their encoders), parts.py (reading the input
 files), client.py (authentication), output.py (saving the images), result.py
 (what a run returns) and errors.py (what all of them raise).
 
@@ -26,7 +26,7 @@ from google.genai import types
 
 from .client import CLIENT_ERRORS, create_client
 from .errors import GenerationError, RequestError
-from .output import OutputFiles
+from .output import SVG_SUFFIX, OutputFiles
 from .parts import input_part, mask_edit_parts
 from .request import ImageOptions, ImageRequest
 from .result import GenerationResult, ResponseOutcome
@@ -54,7 +54,6 @@ _PREVIEW_API_VERSION = "v1alpha"
 # cannot be made to give either on demand.
 _RETRIED_STATUSES = (429, 503)
 _RETRY_WAITS_SECONDS = (2, 8)
-_SVG_SUFFIX = ".svg"
 
 
 def generate(
@@ -136,6 +135,9 @@ def _send(
     outcomes: list[ResponseOutcome] = []
     try:
         for i in range(request.number):
+            # What this response has given so far, should it fail part-way.
+            said: tuple[str, ...] = ()
+            saved_before = len(files.saved)
             which = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", which)
             response = _response(client, request.model_id, contents, config, which)
@@ -143,7 +145,7 @@ def _send(
             for text in said:
                 log.info("Model response: %s", text)
             saved = files.save_parts(response.parts)
-            if request.svg and saved and all(path.suffix != _SVG_SUFFIX for path in saved):
+            if request.svg and saved and all(path.suffix != SVG_SUFFIX for path in saved):
                 log.warning("Response%s held no SVG, only a raster image.", which)
             reason = None if saved else _no_image_reason(response, said)
             if reason is not None:
@@ -151,9 +153,9 @@ def _send(
             outcomes.append(ResponseOutcome(saved, said, reason))
     except _EXPECTED_FAILURES as e:
         # What a response gave before the failure came in the middle of saving it.
-        unfinished = files.saved[sum(len(outcome.files) for outcome in outcomes) :]
+        unfinished = files.saved[saved_before:]
         if unfinished:
-            outcomes.append(ResponseOutcome(unfinished))
+            outcomes.append(ResponseOutcome(unfinished, said))
         # Some failures, a network timeout among them, carry no message.
         message = str(e) or type(e).__name__
         raise GenerationError(message, GenerationResult(tuple(outcomes))) from e

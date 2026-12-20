@@ -63,7 +63,9 @@ def fake_api(monkeypatch):
 
     def install(responses=None, vertexai=False):
         fake, calls = fake_client(responses, vertexai)
-        monkeypatch.setattr(core, "create_client", lambda: fake)
+        # Where generate() makes a client, and where the CLI makes one for a sweep.
+        for module in (core, cli):
+            monkeypatch.setattr(module, "create_client", lambda: fake)
         return calls
 
     return install

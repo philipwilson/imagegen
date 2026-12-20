@@ -1,10 +1,11 @@
 """The image request: every option of one run, checked against MODEL_SPECS."""
 
 import re
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, fields
+from collections.abc import Iterable
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TypedDict, Unpack
+from typing import TypedDict
 
 from .errors import RequestError
 from .formats import OUTPUT_FORMATS, stores_alpha
@@ -57,9 +58,10 @@ METADATA_KEYS = (
 class ImageOptions(TypedDict, total=False):
     """The options of an ImageRequest other than its prompt, as keyword arguments.
 
-    This is what ImageRequest and generate_image() take; ImageRequest
-    documents each one. Each is a field of ImageRequest too, where its default
-    is; inputs and mask are accepted in more forms than their fields store.
+    They are the keywords of ImageRequest, which documents each one and says
+    what it is when left out, spelt here as a type so that generate_image()
+    can take them too. Each is a field of ImageRequest; inputs and mask are
+    accepted in more forms than their fields store.
     """
 
     model: str
@@ -86,8 +88,7 @@ class ImageRequest:
     disk and contacts nothing: generate() reads the input files, and raises
     RequestError for one it cannot use.
 
-    Everything but the prompt is given by keyword (see ImageOptions); one
-    that is not a field is a RequestError.
+    Everything but the prompt is given by keyword (see ImageOptions).
 
     Some fields are stored in one form whatever form they were given in:
     inputs as a tuple with each one classified by its name (an ImageFile,
@@ -133,58 +134,73 @@ class ImageRequest:
             number must be 1.
     """
 
-    prompt: str = ""
-    model: str = DEFAULT_MODEL
-    aspect_ratio: str | None = None
-    inputs: tuple[Input, ...] = ()
-    number: int = 1
-    temperature: float | None = None
-    output_format: str | None = None
-    image_size: str | None = None
-    thinking_level: str | None = None
-    google_search: bool = False
-    transparent: bool = False
-    svg: bool = False
-    mask: Path | None = None
-    upscale: bool = False
+    prompt: str
+    model: str
+    aspect_ratio: str | None
+    inputs: tuple[Input, ...]
+    number: int
+    temperature: float | None
+    output_format: str | None
+    image_size: str | None
+    thinking_level: str | None
+    google_search: bool
+    transparent: bool
+    svg: bool
+    mask: Path | None
+    upscale: bool
 
-    # Written out, not generated, because some options are accepted in more
-    # forms than their fields store. The fields above give the defaults.
-    def __init__(self, prompt: str = "", **options: Unpack[ImageOptions]) -> None:
-        known = ImageOptions.__annotations__
-        unknown = sorted(options.keys() - known.keys())
-        if unknown:
-            raise RequestError(f"Unknown option '{unknown[0]}'. {_choose_from(known)}")
-        given: dict[str, object] = {field.name: field.default for field in fields(self)}
-        given |= {"prompt": prompt, **options}
-        given["inputs"] = _classified(given["inputs"])
-        _check_types(given)
-        stored = dict(given)
-        for name in ("model", "output_format", "thinking_level"):
-            stored[name] = _in_lower_case(given[name])
-        stored["image_size"] = _normalised_size(given["image_size"])
-        stored["mask"] = None if given["mask"] is None else Path(str(given["mask"]))
-        # Frozen, so the fields are set the way a generated __init__ sets them.
-        for name, value in stored.items():
-            object.__setattr__(self, name, value)
+    # Written out, not generated: some options are accepted in more forms
+    # than their fields store, and each is checked as it is taken.
+    def __init__(
+        self,
+        prompt: str = "",
+        *,
+        model: str = DEFAULT_MODEL,
+        aspect_ratio: str | None = None,
+        inputs: Iterable[Path | str | Input] = (),
+        number: int = 1,
+        temperature: float | None = None,
+        output_format: str | None = None,
+        image_size: str | None = None,
+        thinking_level: str | None = None,
+        google_search: bool = False,
+        transparent: bool = False,
+        svg: bool = False,
+        mask: Path | str | None = None,
+        upscale: bool = False,
+    ) -> None:
+        # Frozen, so each field is set the way a generated __init__ sets it.
+        store = partial(object.__setattr__, self)
+        store("prompt", _text(prompt, "prompt"))
+        store("model", _text(model, "model").lower())
+        store("aspect_ratio", _optional_text(aspect_ratio, "aspect_ratio"))
+        store("inputs", _classified(inputs))
+        store("number", _whole_number(number, "number"))
+        store("temperature", _optional_number(temperature, "temperature"))
+        store("output_format", _lower(_optional_text(output_format, "output_format")))
+        store("image_size", _normalised_size(_optional_text(image_size, "image_size")))
+        store("thinking_level", _lower(_optional_text(thinking_level, "thinking_level")))
+        store("google_search", _flag(google_search, "google_search"))
+        store("transparent", _flag(transparent, "transparent"))
+        store("svg", _flag(svg, "svg"))
+        store("mask", _optional_path(mask, "mask"))
+        store("upscale", _flag(upscale, "upscale"))
 
         # A message quotes a value as it was given, not as it is stored.
         if self.model not in MODEL_SPECS:
-            raise RequestError(
-                f"Unknown model '{given['model']}'. {_choose_from(MODEL_SPECS)}", ("model",)
-            )
+            raise RequestError(f"Unknown model '{model}'. {_choose_from(MODEL_SPECS)}", ("model",))
         if self.output_format is not None and self.output_format not in OUTPUT_FORMATS:
             raise RequestError(
-                f"Unknown output format '{given['output_format']}'. {_choose_from(OUTPUT_FORMATS)}",
+                f"Unknown output format '{output_format}'. {_choose_from(OUTPUT_FORMATS)}",
                 ("output_format",),
             )
         if self.number < 1:
             raise RequestError("number must be at least 1", ("number",))
         if not self.upscale and not self.prompt.strip():
             raise RequestError("A prompt is required", ("prompt",))
-        _check_image_size(self, given["image_size"])
+        _check_image_size(self, image_size)
         _check_aspect_ratio(self)
-        _check_thinking_level(self, given["thinking_level"])
+        _check_thinking_level(self, thinking_level)
         _check_search(self)
         _check_transparent(self)
         _check_svg(self)
@@ -283,49 +299,63 @@ def _classified(inputs: object) -> tuple[Input, ...]:
     return tuple(classified)
 
 
-def _in_lower_case(value: object) -> object:
-    return value.lower() if isinstance(value, str) else value
+def _lower(value: str | None) -> str | None:
+    return None if value is None else value.lower()
 
 
-def _normalised_size(image_size: object) -> object:
+def _normalised_size(image_size: str | None) -> str | None:
     """image_size in the form it is stored and sent in: '4K', but '1280x720'."""
-    if not isinstance(image_size, str):
-        return image_size
-    dimensions = _CUSTOM_DIMENSIONS.fullmatch(image_size.lower())
-    if dimensions is None:
-        return image_size.upper()
-    return f"{int(dimensions[1])}x{int(dimensions[2])}"
+    if image_size is None:
+        return None
+    dimensions = custom_dimensions_of(image_size)
+    return image_size.upper() if dimensions is None else "{}x{}".format(*dimensions)
 
 
-def _check_types(given: Mapping[str, object]) -> None:
-    """Report a wrongly typed option as a RequestError, not a TypeError from further down.
-
-    given holds every option by name, as it was passed; inputs were checked
-    as they were classified.
-    """
-    optional = ("aspect_ratio", "output_format", "image_size", "thinking_level")
-    for name in ("prompt", "model", *optional):
-        value = given[name]
-        if not isinstance(value, str) and not (value is None and name in optional):
-            raise RequestError(f"{name} must be a string, not {type(value).__name__}", (name,))
-    # bool is an int to isinstance, but True images or a temperature of False are mistakes.
-    number, temperature = given["number"], given["temperature"]
-    if not isinstance(number, int) or isinstance(number, bool):
-        raise RequestError("number must be a whole number", ("number",))
-    if temperature is not None and (
-        not isinstance(temperature, (int, float)) or isinstance(temperature, bool)
-    ):
-        raise RequestError("temperature must be a number", ("temperature",))
-    for name in ("google_search", "transparent", "svg", "upscale"):
-        value = given[name]
-        if not isinstance(value, bool):
-            raise RequestError(f"{name} must be True or False, not {type(value).__name__}", (name,))
-    mask = given["mask"]
-    if mask is not None and not isinstance(mask, (str, Path)):
-        raise RequestError(f"mask must be a path, not {type(mask).__name__}", ("mask",))
+# The checks below report a wrongly typed option as a RequestError, not as a
+# TypeError from further down. Each takes the value as it was given, typed as
+# object because that is all that is known of it, and the option's name.
 
 
-def _check_image_size(request: ImageRequest, given: object) -> None:
+def _text(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise RequestError(f"{name} must be a string, not {type(value).__name__}", (name,))
+    return value
+
+
+def _optional_text(value: object, name: str) -> str | None:
+    return None if value is None else _text(value, name)
+
+
+def _whole_number(value: object, name: str) -> int:
+    # bool is an int to isinstance, but True images are a mistake.
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise RequestError(f"{name} must be a whole number", (name,))
+    return value
+
+
+def _optional_number(value: object, name: str) -> float | None:
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise RequestError(f"{name} must be a number", (name,))
+    return value
+
+
+def _flag(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise RequestError(f"{name} must be True or False, not {type(value).__name__}", (name,))
+    return value
+
+
+def _optional_path(value: object, name: str) -> Path | None:
+    if value is None:
+        return None
+    if not isinstance(value, (str, Path)):
+        raise RequestError(f"{name} must be a path, not {type(value).__name__}", (name,))
+    return Path(value)
+
+
+def _check_image_size(request: ImageRequest, given: str | None) -> None:
     """given is the size as it was passed, for the messages to quote."""
     spec, label, image_size = request.spec, request.label, request.image_size
     if image_size is None:
@@ -369,7 +399,7 @@ def _check_aspect_ratio(request: ImageRequest) -> None:
         )
 
 
-def _check_thinking_level(request: ImageRequest, given: object) -> None:
+def _check_thinking_level(request: ImageRequest, given: str | None) -> None:
     thinking_level = request.thinking_level
     if thinking_level is None:
         return

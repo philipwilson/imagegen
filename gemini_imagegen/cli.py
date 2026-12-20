@@ -20,15 +20,16 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, NoReturn
 
 from dotenv import dotenv_values, find_dotenv
+from google import genai
 
 from . import __version__
-from .client import API_KEY_VARIABLES
+from .client import API_KEY_VARIABLES, create_client
 from .core import DEFAULT_OUTPUT_DIR, generate
 from .errors import GenerationError, GenerationInterrupted, ImagegenError, RequestError
 from .formats import OUTPUT_FORMATS, carries_metadata, stores_alpha
@@ -163,9 +164,9 @@ def _size_limits_help() -> str:
     """Which models take each image size that not every model takes."""
     notes = []
     for size in IMAGE_SIZES:
-        takers = [alias for alias, spec in MODEL_SPECS.items() if size in spec.image_sizes]
-        if len(takers) < len(MODEL_SPECS):
-            notes.append(f"{size} is supported by: {', '.join(takers)}.")
+        supporting = [alias for alias, spec in MODEL_SPECS.items() if size in spec.image_sizes]
+        if len(supporting) < len(MODEL_SPECS):
+            notes.append(f"{size} is supported by: {', '.join(supporting)}.")
     return " ".join(notes)
 
 
@@ -287,7 +288,6 @@ def _options(actions: Iterable[argparse.Action]) -> tuple[Option, ...]:
 
 def _parser() -> tuple[argparse.ArgumentParser, tuple[Option, ...]]:
     """The parser, and its options that have a value to set: see settings.py."""
-    settable: list[argparse.Action] = []
     parser = _Parser(
         prog="gemini-imagegen",
         description="Generate images using Gemini (Nano Banana) image models",
@@ -327,16 +327,24 @@ Examples:
   %(prog)s --json "A tin robot"
         """,
     )
-    parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument(
-        "--list-models", action=_ListModels, help="Show what each model can do, and exit"
-    )
-    parser.add_argument(
+    add = parser.add_argument
+    add("--version", "-V", action="version", version=f"%(prog)s {__version__}")
+    add("--list-models", action=_ListModels, help="Show what each model can do, and exit")
+    options = _options([*_request_arguments(parser), *_file_arguments(parser)])
+    _repeating_arguments(parser, options)
+    _printing_arguments(parser)
+    return parser, options
+
+
+def _request_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
+    """Add what says what to ask for; returns the options among it that have a value to set."""
+    add = parser.add_argument_group("the request").add_argument
+    add(
         "prompt",
         nargs="?",
         help="Text description of the image to generate; - reads it from standard input",
     )
-    parser.add_argument(
+    add(
         "--prompt-file",
         "--file",
         "-f",
@@ -344,8 +352,8 @@ Examples:
         metavar="FILE",
         help="Read the prompt from a UTF-8 text file",
     )
-    settable.append(
-        parser.add_argument(
+    return [
+        add(
             "--input",
             "--image",
             "-i",
@@ -357,13 +365,9 @@ Examples:
                 "files, and video files or YouTube URLs. Video is supported by: "
                 f"{_models(lambda s: s.supports_video)}"
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument("--model", "-m", metavar=_one_of(MODEL_SPECS), help=_model_help())
-    )
-    settable.append(
-        parser.add_argument(
+        ),
+        add("--model", "-m", metavar=_one_of(MODEL_SPECS), help=_model_help()),
+        add(
             "--aspect",
             "--aspect-ratio",
             "-a",
@@ -375,48 +379,8 @@ Examples:
                 f"({', '.join(PANORAMIC_ASPECT_RATIOS)}) are supported by: "
                 f"{_models(lambda s: s.supports_panoramic)}"
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument(
-            "--number", "-n", type=int, help="Number of images to generate. Default: 1"
-        )
-    )
-    settable.append(
-        parser.add_argument(
-            "--temperature",
-            "-t",
-            type=float,
-            help=f"Generation temperature, {TEMPERATURE_RANGE[0]}-{TEMPERATURE_RANGE[1]}",
-        )
-    )
-    settable.append(
-        parser.add_argument(
-            "--format", dest="output_format", metavar=_one_of(OUTPUT_FORMATS), help=_format_help()
-        )
-    )
-    settable.append(
-        parser.add_argument(
-            "--output-dir",
-            "--output",
-            "-o",
-            type=Path,
-            metavar="DIR",
-            help=(
-                f"Directory to save the files in, created if need be. Default: {DEFAULT_OUTPUT_DIR}"
-            ),
-        )
-    )
-    parser.add_argument(
-        "--name",
-        help=(
-            "What to call the files: NAME_1, NAME_2 and so on, each with its format's "
-            "extension. Default: gemini_<date>_<time>. No file is overwritten: a name "
-            "that is taken gains a suffix (NAME-2_1)"
         ),
-    )
-    settable.append(
-        parser.add_argument(
+        add(
             "--image-size",
             metavar=_one_of((*IMAGE_SIZES, "WIDTHxHEIGHT")),
             help=(
@@ -426,10 +390,8 @@ Examples:
                 "with --aspect) are supported by: "
                 f"{_models(lambda s: s.supports_custom_dimensions)}"
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument(
+        ),
+        add(
             "--thinking",
             "--thinking-level",
             dest="thinking_level",
@@ -441,10 +403,15 @@ Examples:
                     for alias, spec in MODEL_SPECS.items()
                 )
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument(
+        ),
+        add(
+            "--temperature",
+            "-t",
+            type=float,
+            help=f"Generation temperature, {TEMPERATURE_RANGE[0]}-{TEMPERATURE_RANGE[1]}",
+        ),
+        add("--number", "-n", type=int, help="Number of images to generate. Default: 1"),
+        add(
             "--search",
             "--google-search",
             dest="google_search",
@@ -453,20 +420,16 @@ Examples:
                 "Enable Google Search grounding for real-world/current facts. Supported by: "
                 f"{_models(lambda s: s.supports_search)}"
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument(
+        ),
+        add(
             "--transparent",
             action="store_true",
             help=(
                 "Generate on a transparent background (RGBA). Supported by: "
                 f"{_models(lambda s: s.supports_transparent)}"
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument(
+        ),
+        add(
             "--svg",
             action="store_true",
             help=(
@@ -474,10 +437,8 @@ Examples:
                 "preview. Not combinable with --search or --image-size 8K. "
                 f"Supported by: {_models(lambda s: s.supports_svg)}"
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument(
+        ),
+        add(
             "--mask",
             type=Path,
             help=(
@@ -485,10 +446,8 @@ Examples:
                 "Must match that image in pixel dimensions; the image must be opaque. "
                 f"Not combinable with --svg. Supported by: {_models(lambda s: s.supports_mask)}"
             ),
-        )
-    )
-    settable.append(
-        parser.add_argument(
+        ),
+        add(
             "--upscale",
             action="store_true",
             help=(
@@ -497,10 +456,34 @@ Examples:
                 "prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask "
                 f"or -n. Supported by: {_models(lambda s: s.supports_upscale)}"
             ),
-        )
+        ),
+    ]
+
+
+def _file_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
+    """Add what says where the images go; returns the options among it that have a value to set."""
+    add = parser.add_argument_group("the files").add_argument
+    add(
+        "--name",
+        help=(
+            "What to call the files: NAME_1, NAME_2 and so on, each with its format's "
+            "extension. Default: gemini_<date>_<time>. No file is overwritten: a name "
+            "that is taken gains a suffix (NAME-2_1)"
+        ),
     )
-    settable.append(
-        parser.add_argument(
+    return [
+        add("--format", dest="output_format", metavar=_one_of(OUTPUT_FORMATS), help=_format_help()),
+        add(
+            "--output-dir",
+            "--output",
+            "-o",
+            type=Path,
+            metavar="DIR",
+            help=(
+                f"Directory to save the files in, created if need be. Default: {DEFAULT_OUTPUT_DIR}"
+            ),
+        ),
+        add(
             "--sidecar",
             action=argparse.BooleanOptionalAction,
             help=(
@@ -508,9 +491,17 @@ Examples:
                 "beside each image, which --like and gemini-imageinfo read. It is how an image "
                 "saved as the model returned it keeps a record of what made it"
             ),
-        )
-    )
-    parser.add_argument(
+        ),
+    ]
+
+
+def _repeating_arguments(parser: argparse.ArgumentParser, options: Sequence[Option]) -> None:
+    """Add what asks again for an earlier request, or several times for this one.
+
+    options are the ones that --unset and --sweep can name.
+    """
+    add = parser.add_argument_group("asking again, and asking several times").add_argument
+    add(
         "--like",
         type=Path,
         metavar="IMAGE",
@@ -521,17 +512,17 @@ Examples:
             "recorded, and --unset leaves something out"
         ),
     )
-    parser.add_argument(
+    add(
         "--unset",
         action="append",
         metavar="OPTION",
         help=(
             "Leave OPTION as it is by default, whatever the config file and the --like "
             "record say of it; repeatable. OPTION is one of: "
-            f"{listed(names_of(_options(settable), UNSETTABLE))}"
+            f"{listed(names_of(options, UNSETTABLE))}"
         ),
     )
-    parser.add_argument(
+    add(
         "--sweep",
         action="append",
         metavar="OPTION=VALUE,VALUE",
@@ -539,10 +530,15 @@ Examples:
             "Run once for each of the values of an option, the files of each run named "
             "for its value; repeatable, for every combination. Every request is checked "
             "before any is sent, and a run that fails does not stop the ones after it. "
-            f"OPTION is one of: {listed(names_of(_options(settable), SWEPT))}"
+            f"OPTION is one of: {listed(names_of(options, SWEPT))}"
         ),
     )
-    printed = parser.add_mutually_exclusive_group()
+
+
+def _printing_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add what says how the command reports, for a program that reads it."""
+    group = parser.add_argument_group("what is printed")
+    printed = group.add_mutually_exclusive_group()
     printed.add_argument(
         "--quiet",
         "-q",
@@ -559,7 +555,6 @@ Examples:
             "text and why it held no image, and its error if it failed"
         ),
     )
-    return parser, _options(settable)
 
 
 def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -> str | None:
@@ -712,13 +707,29 @@ def _run(arguments: Sequence[str]) -> int:
         plan = planned(given, options)
         for notice in plan.notices:
             print(notice, file=sys.stderr)
-        with _library_log_sent_to(_Console(progress=progress)):
+        is_sweep = len(plan.runs) > 1
+        if is_sweep and progress:
+            # How much is about to be asked for, before any of it is.
+            requests = sum(run.request.number for run in plan.runs)
+            _say(f"Sweep: {len(plan.runs)} runs, {_counted(requests, 'request')}")
+        with ExitStack() as stack:
+            stack.enter_context(_library_log_sent_to(_Console(progress=progress)))
+            # The runs of a sweep share a client; one run leaves generate() to make its own.
+            client = stack.enter_context(closing(create_client())) if is_sweep else None
             for number, run in enumerate(plan.runs, start=1):
                 if progress:
                     if run.swept:
                         _say(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
                     _say(_summary(run.request))
-                _execute(run, plan, outcomes, on_saved=_say if quiet else None, progress=progress)
+                try:
+                    outcome = _execute(run, plan, client, _say if quiet else None)
+                except GenerationInterrupted as e:
+                    outcomes.append(_RunOutcome(run, e.result, "Interrupted"))
+                    raise
+                # Kept before it is reported: a stop during the report does not lose it.
+                outcomes.append(outcome)
+                if outcome.error is not None:
+                    _report_failure(outcome, progress)
     except ImagegenError as e:
         # Nothing a later run could do better: a mistake in the command, or no credentials.
         if as_json:
@@ -750,34 +761,37 @@ def _run(arguments: Sequence[str]) -> int:
 def _execute(
     run: Run,
     plan: Plan,
-    outcomes: list[_RunOutcome],
-    *,
+    client: genai.Client | None,
     on_saved: Callable[[Path], None] | None,
-    progress: bool,
-) -> None:
-    """Send run's request and add what it came to to outcomes, reporting it if it failed.
+) -> _RunOutcome:
+    """Send run's request; returns what it came to, a failure included.
 
     A run that fails is not the end of the command: the next one may fare
     better. What generate() raises before anything is sent is raised here
-    too, and so is an interrupt, once what the run had come to is added.
+    too, and so is an interrupt.
     """
     try:
         result = generate(
-            run.request, plan.output_dir, name=run.name, sidecar=plan.sidecar, on_saved=on_saved
+            run.request,
+            plan.output_dir,
+            name=run.name,
+            sidecar=plan.sidecar,
+            client=client,
+            on_saved=on_saved,
         )
-    except GenerationInterrupted as e:
-        outcomes.append(_RunOutcome(run, e.result, "Interrupted"))
-        raise
     except GenerationError as e:
-        outcomes.append(_RunOutcome(run, e.result, str(e)))
-        where = f" ({run.sweep})" if run.swept else ""
-        print(f"Error generating image{where}: {e}", file=sys.stderr)
-        if progress and e.result.files:
-            print(
-                f"The run stopped early, after saving {_counted(len(e.result.files), 'file')}:",
-                file=sys.stderr,
-            )
-            for saved_file in e.result.files:
-                print(f"  {saved_file}", file=sys.stderr)
-    else:
-        outcomes.append(_RunOutcome(run, result))
+        return _RunOutcome(run, e.result, str(e))
+    return _RunOutcome(run, result)
+
+
+def _report_failure(outcome: _RunOutcome, progress: bool) -> None:
+    """Say on standard error that outcome's run failed, and what it had saved by then."""
+    where = f" ({outcome.run.sweep})" if outcome.run.swept else ""
+    print(f"Error generating image{where}: {outcome.error}", file=sys.stderr)
+    files = outcome.result.files
+    if progress and files:
+        print(
+            f"The run stopped early, after saving {_counted(len(files), 'file')}:", file=sys.stderr
+        )
+        for saved_file in files:
+            print(f"  {saved_file}", file=sys.stderr)

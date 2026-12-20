@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from google.genai import types
@@ -47,7 +47,11 @@ def run(argv):
 def generate(tmp_path):
     """cli.generate replaced by a mock that reports one saved file."""
     result = GenerationResult((ResponseOutcome((SavedImage(tmp_path / "gemini_1.png"),)),))
-    with patch.object(cli, "generate", return_value=result) as mock:
+    with (
+        patch.object(cli, "generate", return_value=result) as mock,
+        # The client a sweep shares; one run makes none here.
+        patch.object(cli, "create_client", return_value=Mock(name="the sweep's client")),
+    ):
         yield mock
 
 
@@ -82,13 +86,15 @@ def test_options_become_a_request(generate, tmp_path):
         thinking_level="high",
         google_search=True,
     )
-    generate.assert_called_once_with(request, tmp_path, name=None, sidecar=False, on_saved=None)
+    generate.assert_called_once_with(
+        request, tmp_path, name=None, sidecar=False, client=None, on_saved=None
+    )
 
 
 def test_defaults_match_the_librarys(generate):
     assert run(["A cat"]) == 0
     generate.assert_called_once_with(
-        ImageRequest("A cat"), Path("output"), name=None, sidecar=False, on_saved=None
+        ImageRequest("A cat"), Path("output"), name=None, sidecar=False, client=None, on_saved=None
     )
 
 
@@ -1183,3 +1189,57 @@ def test_a_config_file_under_a_home_that_is_nobodys_is_a_usage_error(generate, m
 def test_a_name_with_a_null_in_it_is_a_usage_error(generate):
     assert run(["A cat", "--name", "a\0b"]) == cli.EXIT_USAGE
     generate.assert_not_called()
+
+
+def test_the_runs_of_a_sweep_share_one_client(generate):
+    assert run(["A cat", "--sweep", "temperature=0.5,1.5"]) == 0
+    cli.create_client.assert_called_once_with()  # type: ignore[attr-defined]
+    shared = cli.create_client.return_value  # type: ignore[attr-defined]
+    assert [call.kwargs["client"] for call in generate.call_args_list] == [shared, shared]
+    shared.close.assert_called_once_with()
+
+
+def test_one_run_leaves_the_client_to_generate(generate):
+    assert run(["A cat"]) == 0
+    cli.create_client.assert_not_called()  # type: ignore[attr-defined]
+    assert generate.call_args.kwargs["client"] is None
+
+
+@pytest.mark.usefixtures("generate")
+def test_a_sweep_says_how_much_it_will_ask_for_before_it_asks(capsys):
+    assert run(["A cat", "-n", "3", "--sweep", "model=pro,nb3"]) == 0
+    assert capsys.readouterr().out.startswith("Sweep: 2 runs, 6 requests\nSweep 1/2: model=pro\n")
+
+
+def test_a_sweep_without_credentials_sends_nothing(generate, capsys):
+    cli.create_client.side_effect = CredentialsError("No credentials found.")  # type: ignore[attr-defined]
+    assert run(["A cat", "--sweep", "temperature=0.5,1.5"]) == cli.EXIT_FAILED
+    assert "Error: No credentials found." in capsys.readouterr().err
+    generate.assert_not_called()
+
+
+def test_a_failed_run_is_kept_when_reporting_it_is_interrupted(
+    fake_api, tmp_path, capsys, monkeypatch
+):
+    fake_api([response(types.Part(text="One."), image_part()), OSError("request failed")])
+
+    class Stopped(io.StringIO):
+        def write(self, text: str) -> int:
+            if text.startswith("Error generating image"):
+                raise KeyboardInterrupt
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stderr", Stopped())
+    argv = ["A cat", "--json", "--sidecar", "-n", "2", "--sweep", "temperature=0.5,1"]
+    assert run([*argv, "--name", "cat", "-o", str(tmp_path)]) == cli.EXIT_INTERRUPTED
+    document = json.loads(capsys.readouterr().out)
+    (failed,) = document["runs"]
+    image, sidecar = tmp_path / "cat_0.5_1.png", tmp_path / "cat_0.5_1.json"
+    assert failed["error"] == "request failed"
+    assert failed["files"] == [str(image)]
+    assert [said["text"] for said in failed["responses"]] == [["One."]]
+    assert document["files"] == [str(image)]
+    assert failed["sidecars"] == [str(sidecar)]
+    assert document["error"] == "request failed"
+    assert image.exists()
+    assert sidecar.exists()

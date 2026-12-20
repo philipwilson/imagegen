@@ -4,8 +4,9 @@ generate() sends an ImageRequest; generate_image() builds the request from
 keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
 request.py (ImageRequest and its checks), inputs.py (the inputs, classified
 by name), formats.py (the output formats and their encoders), parts.py
-(reading the input files), client.py (authentication), output.py (saving the
-images), records.py (the record of a request kept with its images), result.py
+(reading the input files), translation.py (what the SDK is given for a
+request, and what its response says), client.py (authentication), output.py
+(saving the images), records.py (the record of a request kept with its images), result.py
 (what a run returns) and errors.py (what all of them raise). cli.py is the
 command line, and settings.py where its options get their values.
 
@@ -16,6 +17,7 @@ Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
 What a run did is in what generate() returns or raises, never only in the log.
 """
 
+import json
 import logging
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
@@ -26,14 +28,20 @@ from typing import Unpack
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+from pydantic import ValidationError
 
 from .client import CLIENT_ERRORS, create_client
-from .errors import GenerationError, GenerationInterrupted, RequestError
+from .errors import (
+    GenerationError,
+    GenerationInterrupted,
+    RequestError,
+    UnreadableResponseError,
+)
 from .output import SVG_SUFFIX, OutputFiles
-from .parts import input_part, mask_edit_parts
 from .records import record_of
 from .request import ImageOptions, ImageRequest
 from .result import GenerationResult, ResponseOutcome
+from .translation import build_config, build_contents, no_image_reason, response_text
 
 __all__ = ["DEFAULT_OUTPUT_DIR", "check_name", "generate", "generate_image"]
 
@@ -42,17 +50,14 @@ log = logging.getLogger(__name__)
 DEFAULT_OUTPUT_DIR = "output"
 # What can stop a run for reasons outside this program: the API, the network,
 # and writing a file.
-_EXPECTED_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
+_EXPECTED_FAILURES: tuple[type[Exception], ...] = (
+    *CLIENT_ERRORS,
+    UnreadableResponseError,
+    OSError,
+)
 # What ends a run early and leaves a result to report: those, and the user.
 _STOPS: tuple[type[BaseException], ...] = (*_EXPECTED_FAILURES, KeyboardInterrupt)
 
-# The Gemini Developer API (API key) only accepts ImageConfig.background,
-# ImageConfig.task and Part.image_metadata (mask editing) on this API version;
-# the default version answers HTTP 400 "Unknown name" (verified December
-# 2026). Vertex AI accepted background and task without an override when
-# transparent and SVG output were added; mask editing and upscaling have not
-# been tried on Vertex AI.
-_PREVIEW_API_VERSION = "v1alpha"
 # A request the API refuses with one of these is sent again: 429 says the
 # caller is sending too fast, 503 that the model is overloaded. Each wait is
 # announced; two of them make three attempts. The codes are the ones the SDK's
@@ -109,7 +114,7 @@ def generate(
             KeyboardInterrupt); its result is what the run came to before that.
     """
     check_name(name)
-    contents = _build_contents(request)
+    contents = build_contents(request)
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closing(create_client()))
@@ -132,9 +137,10 @@ def generate_image(
 ) -> GenerationResult:
     """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
 
-    name, sidecar, client and on_saved are passed on to generate() too. options are the fields
-    of ImageRequest, which documents them. Raises RequestError if one is not
-    a field or is invalid for the model, and whatever generate() raises.
+    name, sidecar, client and on_saved are passed on to generate() too.
+    options are the keywords of ImageRequest, which documents them. Raises
+    RequestError if one is invalid for the model, and whatever generate()
+    raises.
     """
     request = ImageRequest(prompt, **options)
     return generate(
@@ -194,7 +200,7 @@ def _send(
     response that yields no image is warned about, with the reason it gives.
     A request refused because the API is busy is sent again (see _response).
     """
-    config = _build_config(request, vertexai=bool(client.vertexai))
+    config = build_config(request, vertexai=bool(client.vertexai))
     outcomes: list[ResponseOutcome] = []
     # Response i: how many images were saved before it, and what the model
     # said in it, which is None until the response is in hand.
@@ -203,21 +209,21 @@ def _send(
     try:
         for i in range(request.number):
             saved_before, said = files.count, None
-            which = f" {i + 1}/{request.number}" if request.number > 1 else ""
-            log.info("Sending request%s...", which)
-            response = _response(client, request.model_id, contents, config, which)
-            said = _said(response)
+            label = f" {i + 1}/{request.number}" if request.number > 1 else ""
+            log.info("Sending request%s...", label)
+            response = _response(client, request.model_id, contents, config, label)
+            said = response_text(response)
             for text in said:
                 log.info("Model response: %s", text)
             files.save_parts(response.parts)
             images = files.saved_since(saved_before)
-            reason = None if images else _no_image_reason(response, said)
+            reason = None if images else no_image_reason(response, said)
             # Reported before it is warned about: a stop during the warning keeps it whole.
             outcomes.append(ResponseOutcome(images, said, reason))
             if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
-                log.warning("Response%s held no SVG, only a raster image.", which)
+                log.warning("Response%s held no SVG, only a raster image.", label)
             if reason is not None:
-                log.warning("Response%s held no image: %s.", which, reason)
+                log.warning("Response%s held no image: %s.", label, reason)
     except _STOPS as e:
         # A response that was received and is not among the outcomes yet is
         # reported with whatever of it was saved.
@@ -236,103 +242,41 @@ def _response(
     model_id: str,
     contents: list[types.PartUnionDict],
     config: types.GenerateContentConfig,
-    which: str,
+    label: str,
 ) -> types.GenerateContentResponse:
     """The model's response to one request, which is sent again if the API is too busy for it.
 
-    which names the request in the warning that announces each wait. Raises
+    label names the request in the warning that announces each wait. Raises
     what the client does, the last refusal included.
     """
     waits = iter(_RETRY_WAITS_SECONDS)
     while True:
         try:
             return client.models.generate_content(model=model_id, contents=contents, config=config)
+        except json.JSONDecodeError as e:
+            # The SDK lets this through when an answer of 200 is not JSON, as a
+            # proxy's error page is (seen against a local transport, December
+            # 2026). Caught here and nowhere wider: elsewhere it would be a bug.
+            raise UnreadableResponseError(f"The API's answer was not JSON: {e}") from e
+        except ValidationError as e:
+            # So does this, when the JSON is not what a response holds: an
+            # image that is not base64, say (seen the same way, December 2026).
+            # Only the response's own failure; of anything else it is a bug.
+            if e.title != types.GenerateContentResponse.__name__:
+                raise
+            first = e.errors()[0]
+            where = ".".join(str(step) for step in first["loc"])
+            raise UnreadableResponseError(
+                f"The API's answer could not be read: {first['msg']} (at {where})"
+            ) from e
         except genai_errors.APIError as e:
             wait = next(waits, None)
             if wait is None or e.code not in _RETRIED_STATUSES:
                 raise
             log.warning(
                 "Request%s was refused (HTTP %d); sending it again in %d seconds.",
-                which,
+                label,
                 e.code,
                 wait,
             )
             sleep(wait)
-
-
-def _said(response: types.GenerateContentResponse) -> tuple[str, ...]:
-    """What the model said in words, its thoughts aside."""
-    return tuple(part.text for part in response.parts or () if part.text and not part.thought)
-
-
-def _no_image_reason(response: types.GenerateContentResponse, said: tuple[str, ...]) -> str:
-    """Why a response gave no image to save, as far as the response says.
-
-    A blocked prompt names its reason in prompt_feedback, and a model that
-    stopped early in the candidate's finish_reason. A model that answers in
-    words alone finishes normally (seen December 2026).
-    """
-    feedback = response.prompt_feedback
-    if feedback is not None and feedback.block_reason is not None:
-        return _with_message(
-            f"the prompt was blocked ({feedback.block_reason.name})", feedback.block_reason_message
-        )
-    candidate = response.candidates[0] if response.candidates else None
-    if candidate is not None and candidate.finish_reason not in (None, types.FinishReason.STOP):
-        return _with_message(
-            f"the model stopped ({candidate.finish_reason.name})", candidate.finish_message
-        )
-    if any(part.inline_data is not None and not part.thought for part in response.parts or ()):
-        return "what the model returned could not be read as an image"
-    if said:
-        return "the model answered in words alone"
-    return "the model gave no reason"
-
-
-def _with_message(reason: str, message: str | None) -> str:
-    return f"{reason}: {message.strip().rstrip('.')}" if message and message.strip() else reason
-
-
-def _build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateContentConfig:
-    """Translate a request into the SDK's generation config."""
-    task = None
-    if request.svg:
-        task = types.ImageTask.SVG_LAYERING
-    elif request.upscale:
-        task = types.ImageTask.UPSCALE
-    config = types.GenerateContentConfig(
-        response_modalities=list(request.spec.response_modalities),
-        image_config=types.ImageConfig(
-            aspect_ratio=request.effective_aspect_ratio,
-            image_size=request.image_size,
-            background=types.Background.TRANSPARENT if request.transparent else None,
-            task=task,
-        ),
-        temperature=request.temperature,
-    )
-    uses_preview_fields = (
-        request.transparent or request.svg or request.upscale or request.mask is not None
-    )
-    if uses_preview_fields and not vertexai:
-        config.http_options = types.HttpOptions(api_version=_PREVIEW_API_VERSION)
-    if request.thinking_level is not None:
-        config.thinking_config = types.ThinkingConfig(
-            thinking_level=types.ThinkingLevel[request.thinking_level.upper()]
-        )
-    if request.google_search:
-        config.tools = [types.Tool(google_search=types.GoogleSearch())]
-    return config
-
-
-def _build_contents(request: ImageRequest) -> list[types.PartUnionDict]:
-    """The prompt (none when upscaling) followed by the inputs, read from their files.
-
-    Raises RequestError for an input file that is missing or cannot be used.
-    """
-    contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
-    inputs = request.inputs
-    if request.mask_edit is not None:
-        contents.extend(mask_edit_parts(*request.mask_edit))
-        inputs = inputs[1:]
-    contents.extend(input_part(item) for item in inputs)
-    return contents

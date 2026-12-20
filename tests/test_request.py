@@ -1,6 +1,7 @@
 """ImageRequest: validation against the model table."""
 
 import dataclasses
+import inspect
 from pathlib import Path
 from typing import Any, get_type_hints
 
@@ -141,8 +142,18 @@ def test_the_options_are_the_requests_fields_other_than_its_prompt():
     assert {name for name in stored if accepted[name] != stored[name]} == {"inputs", "mask"}
 
 
-def test_an_option_that_is_not_a_field_is_a_request_error():
-    with pytest.raises(RequestError, match=r"Unknown option 'aspect'\. Choose from: model, aspect"):
+def test_the_options_are_the_keywords_the_request_takes():
+    # Written twice, as a signature and as a type: this keeps the two the same.
+    taken = get_type_hints(ImageRequest.__init__)
+    del taken["prompt"], taken["return"]
+    assert taken == get_type_hints(ImageOptions)
+    assert list(taken) == list(get_type_hints(ImageOptions))
+    keywords = inspect.signature(ImageRequest).parameters
+    assert all(keywords[name].kind is inspect.Parameter.KEYWORD_ONLY for name in taken)
+
+
+def test_an_option_that_is_not_a_field_is_refused_as_python_refuses_a_keyword():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'aspect'"):
         ImageRequest("a cat", aspect="16:9")  # type: ignore[call-arg]
 
 
@@ -393,7 +404,7 @@ def test_inputs_and_mask_are_stored_in_one_form_however_they_were_given():
 
 @pytest.mark.parametrize("field", dataclasses.fields(ImageRequest), ids=lambda field: field.name)
 def test_every_field_is_checked_for_its_type(field):
-    # A field added without a check in _check_types would fail here.
+    # A field added without a check where it is stored would fail here.
     options: dict[str, Any] = {"prompt": "a cat", field.name: object()}
     with pytest.raises(RequestError):
         ImageRequest(**options)

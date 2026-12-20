@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from google.genai import errors, types
 from PIL import Image
+from pydantic import ValidationError
 
 from gemini_imagegen import (
     CredentialsError,
@@ -352,8 +353,8 @@ def test_each_response_without_an_image_is_warned_about(tmp_path, fake_api, capl
 
 
 def test_generate_image_rejects_an_option_that_is_not_a_field():
-    # Untyped callers get the same answer that mypy gives typed ones.
-    with pytest.raises(RequestError, match=r"Unknown option 'aspect'\. Choose from: model, aspect"):
+    # Untyped callers get at run time the answer that mypy gives typed ones.
+    with pytest.raises(TypeError, match="unexpected keyword argument 'aspect'"):
         generate_image("a cat", aspect="16:9")  # type: ignore[call-arg]
 
 
@@ -606,3 +607,11 @@ def test_a_stop_during_the_warning_keeps_why_a_response_held_no_image(
         ("No.",),
         "the model answered in words alone",
     )
+
+
+def test_a_validation_error_that_is_not_the_responses_keeps_its_traceback(fake_api, tmp_path):
+    with pytest.raises(ValidationError) as raised:
+        types.Part.model_validate({"text": 5})
+    fake_api([raised.value])
+    with pytest.raises(ValidationError):
+        generate(ImageRequest("A cat"), tmp_path)

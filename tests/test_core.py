@@ -8,7 +8,9 @@ from google.genai import errors, types
 from PIL import Image
 
 from gemini_imagegen import (
+    CredentialsError,
     GenerationError,
+    GenerationResult,
     ImageRequest,
     RequestError,
     ResponseOutcome,
@@ -25,6 +27,7 @@ from tests.helpers import (
     numbered,
     png_bytes,
     response,
+    svg_part,
 )
 
 
@@ -41,7 +44,7 @@ def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api
     )
     saved = generate(request, tmp_path).files
 
-    assert numbered(saved) == ["1.png"]
+    assert numbered(saved) == ["1.jpg"]
     assert calls[0]["model"] == "gemini-nano-banana-2.1"
     assert calls[0]["contents"] == ["a golden mountain"]
     config = calls[0]["config"]
@@ -66,7 +69,7 @@ def test_the_requests_metadata_is_embedded_in_the_png(tmp_path, fake_api):
 def test_generate_image_builds_the_request_from_keywords(tmp_path, fake_api):
     calls = fake_api()
     saved = generate_image("a cat", model="pro", aspect_ratio="4:3", output_dir=tmp_path).files
-    assert numbered(saved) == ["1.png"]
+    assert numbered(saved) == ["1.jpg"]
     assert calls[0]["model"] == "gemini-3-pro-image"
     assert calls[0]["config"].image_config.aspect_ratio == "4:3"
 
@@ -81,13 +84,13 @@ def test_a_client_that_is_passed_in_is_used_and_left_open(tmp_path):
     client, calls = fake_client()
     saved = generate(ImageRequest("a cat"), tmp_path, client=client).files
     generate_image("a dog", output_dir=tmp_path, client=client)
-    assert numbered(saved) == ["1.png"]
+    assert numbered(saved) == ["1.jpg"]
     assert len(calls) == 2
     assert client.closed == 0
 
 
 def test_a_client_generate_creates_is_closed_even_if_the_run_fails(tmp_path, monkeypatch):
-    client, _ = fake_client([response(image_part()), errors.ServerError(503, {})])
+    client, _ = fake_client([response(image_part()), errors.ServerError(500, {})])
     monkeypatch.setattr(core, "create_client", lambda: client)
     generate(ImageRequest("a cat"), tmp_path)
     assert client.closed == 1
@@ -213,14 +216,51 @@ def test_upscale_sends_the_images_without_a_prompt(tmp_path, fake_api):
 
 
 def _server_error():
-    return errors.ServerError(503, {"error": {"message": "overloaded"}})
+    return errors.ServerError(500, {"error": {"message": "overloaded"}})
+
+
+def _busy(code=503):
+    return errors.APIError(code, {"error": {"message": "try again later"}})
+
+
+def test_a_request_the_api_is_too_busy_for_is_sent_again(tmp_path, fake_api, caplog, waits):
+    calls = fake_api([_busy(503), _busy(429), response(image_part())])
+    result = generate(ImageRequest("a cat"), tmp_path)
+    assert len(calls) == 3
+    assert numbered(result.files) == ["1.png"]
+    assert waits == [2, 8]
+    assert "Request was refused (HTTP 503); sending it again in 2 seconds." in caplog.text
+    assert caplog.text.count("Sending request...") == 1
+
+
+def test_a_request_is_sent_three_times_at_most(tmp_path, fake_api, waits):
+    calls = fake_api([response(image_part()), _busy(), _busy(), _busy(), response(image_part())])
+    with pytest.raises(GenerationError, match="try again later") as exc:
+        generate(ImageRequest("two cats", number=2), tmp_path)
+    assert len(calls) == 4
+    assert waits == [2, 8]
+    assert numbered(exc.value.result.files) == ["1.png"]
+
+
+def test_each_request_of_a_run_has_its_own_three_attempts(tmp_path, fake_api, waits):
+    fake_api([_busy(), response(image_part()), _busy(), _busy(), response(image_part())])
+    assert len(generate(ImageRequest("two cats", number=2), tmp_path).files) == 2
+    assert waits == [2, 2, 8]
+
+
+def test_any_other_refusal_is_not_sent_again(tmp_path, fake_api, waits):
+    calls = fake_api([errors.ClientError(400, {"error": {"message": "bad request"}})])
+    with pytest.raises(GenerationError, match="bad request"):
+        generate(ImageRequest("a cat"), tmp_path)
+    assert len(calls) == 1
+    assert waits == []
 
 
 def test_number_sends_the_request_that_many_times(tmp_path, fake_api, caplog):
     calls = fake_api()
     saved = generate(ImageRequest("two suns", number=2), tmp_path).files
     assert len(calls) == 2
-    assert numbered(saved) == ["1.png", "2.png"]
+    assert numbered(saved) == ["1.jpg", "2.jpg"]
     assert "Sending request 2/2..." in caplog.text
 
 
@@ -312,13 +352,29 @@ def test_generate_image_rejects_an_option_that_is_not_a_field():
         generate_image("a cat", aspect="16:9")  # type: ignore[call-arg]
 
 
+def test_an_svg_run_warns_when_only_a_raster_comes_back(tmp_path, fake_api, caplog):
+    fake_api([response(svg_part(), image_part()), response(image_part())])
+    generate(ImageRequest("a logo", svg=True, number=2), tmp_path)
+    assert caplog.text.count("held no SVG") == 1
+    assert "Response 2/2 held no SVG, only a raster image." in caplog.text
+
+
+def test_missing_credentials_leave_no_output_directory_behind(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "create_client", Mock(side_effect=CredentialsError("none")))
+    with pytest.raises(CredentialsError):
+        generate(ImageRequest("a cat"), tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
 def test_failure_after_saving_reports_the_saved_files(tmp_path, fake_api):
-    calls = fake_api([response(image_part()), response(image_part()), _server_error()])
+    calls = fake_api([response(image_part()), response(image_part("blue")), _server_error()])
     with pytest.raises(GenerationError, match="overloaded") as exc:
         generate(ImageRequest("three suns", number=3), tmp_path)
     assert len(calls) == 3
-    assert numbered(exc.value.saved_files) == ["1.png", "2.png"]
-    assert all(path.exists() for path in exc.value.saved_files)
+    result = exc.value.result
+    assert numbered(result.files) == ["1.png", "2.png"]
+    assert [numbered(outcome.files) for outcome in result.responses] == [["1.png"], ["2.png"]]
+    assert all(path.exists() for path in result.files)
     assert isinstance(exc.value.__cause__, errors.ServerError)
 
 
@@ -326,7 +382,7 @@ def test_failure_before_saving_reports_no_saved_files(tmp_path, fake_api):
     fake_api([_server_error()])
     with pytest.raises(GenerationError, match="overloaded") as exc:
         generate(ImageRequest("three suns", number=3), tmp_path)
-    assert exc.value.saved_files == []
+    assert exc.value.result == GenerationResult(())
     assert isinstance(exc.value.__cause__, errors.ServerError)
 
 
@@ -344,7 +400,8 @@ def test_write_failure_mid_response_keeps_the_earlier_files(tmp_path, fake_api, 
     monkeypatch.setattr(Path, "open", failing_open)
     with pytest.raises(GenerationError, match="read-only") as exc:
         generate(ImageRequest("two squares"), tmp_path)
-    assert numbered(exc.value.saved_files) == ["1.png"]
+    # The one file is an outcome of its own: the response it came from was not finished.
+    assert [numbered(outcome.files) for outcome in exc.value.result.responses] == [["1.png"]]
 
 
 def test_a_failure_without_a_message_is_named_by_its_type(tmp_path, fake_api):
@@ -360,13 +417,14 @@ def test_network_failure_is_a_generation_error(tmp_path, fake_api):
         generate(ImageRequest("a cat"), tmp_path)
 
 
-def test_an_output_directory_that_cannot_be_made_is_a_request_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(core, "create_client", Mock(side_effect=AssertionError("too early")))
+def test_an_output_directory_that_cannot_be_made_is_a_request_error(tmp_path, fake_api):
+    calls = fake_api()
     blocker = tmp_path / "a_file"
     blocker.write_text("in the way")
     with pytest.raises(RequestError, match="Cannot write to the output directory") as exc:
         generate(ImageRequest("a cat"), blocker / "out")
     assert isinstance(exc.value.__cause__, OSError)
+    assert calls == []
 
 
 def test_a_returned_image_that_cannot_be_converted_does_not_stop_the_run(

@@ -2,14 +2,14 @@
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, Unpack
 
 from .errors import RequestError
+from .formats import OUTPUT_FORMATS, stores_alpha
 from .inputs import ImageFile, Input, VideoFile, YouTubeVideo, parse_input
 from .models import DEFAULT_MODEL, MODEL_SPECS, TEMPERATURE_RANGE, ModelSpec
-from .output import OUTPUT_FORMATS, stores_alpha
 
 __all__ = [
     "CUSTOM_DIMENSION_MAX",
@@ -52,6 +52,29 @@ METADATA_KEYS = (
 )
 
 
+class ImageOptions(TypedDict, total=False):
+    """The options of an ImageRequest other than its prompt, as keyword arguments.
+
+    This is what ImageRequest and generate_image() take; ImageRequest
+    documents each one. Each is a field of ImageRequest too, where its default
+    is; inputs and mask are accepted in more forms than their fields store.
+    """
+
+    model: str
+    aspect_ratio: str | None
+    inputs: Iterable[Path | str | Input]
+    number: int
+    temperature: float | None
+    output_format: str | None
+    image_size: str | None
+    thinking_level: str | None
+    google_search: bool
+    transparent: bool
+    svg: bool
+    mask: Path | str | None
+    upscale: bool
+
+
 @dataclass(frozen=True, init=False)
 class ImageRequest:
     """Everything one run asks for.
@@ -61,16 +84,20 @@ class ImageRequest:
     disk and contacts nothing: generate() reads the input files, and raises
     RequestError for one it cannot use.
 
-    Four fields are stored in one form whatever form they were given in:
+    Everything but the prompt is given by keyword (see ImageOptions); one
+    that is not a field is a RequestError.
+
+    Some fields are stored in one form whatever form they were given in:
     inputs as a tuple with each one classified by its name (an ImageFile,
-    PdfFile, VideoFile or YouTubeVideo), mask as a Path, and image_size and
-    thinking_level in one case ('4K', '1280x720', 'high').
+    PdfFile, VideoFile or YouTubeVideo), mask as a Path, and model,
+    output_format, image_size and thinking_level in one case ('nb3', 'png',
+    '4K', '1280x720', 'high').
 
     Attributes:
         prompt: Text description of the image to generate. Required, except
             with upscale, which takes none.
-        model: Model alias, a key of MODEL_SPECS. The spec fields named below
-            say which models accept an option.
+        model: Model alias, a key of MODEL_SPECS, in any case. The spec fields
+            named below say which models accept an option.
         aspect_ratio: One of spec.aspect_ratios, e.g. '16:9'. Left unset it is
             '1:1', except for a mask edit or upscale, which keep the input's
             shape. Not combinable with a custom WIDTHxHEIGHT image_size.
@@ -79,7 +106,7 @@ class ImageRequest:
             classified by its name. Local videos and PDFs are sent inline.
         number: How many times to send the request; each normally yields one image.
         temperature: Within TEMPERATURE_RANGE.
-        output_format: One of OUTPUT_FORMATS to convert each image to, or None
+        output_format: One of OUTPUT_FORMATS, in any case, to convert each image to, or None
             to save it as the model returned it: a JPEG, or a PNG when
             transparent, with the Content Credentials Google embeds, which a
             conversion loses. 'png' records these options in the file.
@@ -104,77 +131,55 @@ class ImageRequest:
             number must be 1.
     """
 
-    prompt: str
-    model: str
-    aspect_ratio: str | None
-    inputs: tuple[Input, ...]
-    number: int
-    temperature: float | None
-    output_format: str | None
-    image_size: str | None
-    thinking_level: str | None
-    google_search: bool
-    transparent: bool
-    svg: bool
-    mask: Path | None
-    upscale: bool
+    prompt: str = ""
+    model: str = DEFAULT_MODEL
+    aspect_ratio: str | None = None
+    inputs: tuple[Input, ...] = ()
+    number: int = 1
+    temperature: float | None = None
+    output_format: str | None = None
+    image_size: str | None = None
+    thinking_level: str | None = None
+    google_search: bool = False
+    transparent: bool = False
+    svg: bool = False
+    mask: Path | None = None
+    upscale: bool = False
 
-    # Written out, not generated, because four parameters accept more forms
-    # than their fields store.
-    def __init__(
-        self,
-        prompt: str = "",
-        model: str = DEFAULT_MODEL,
-        aspect_ratio: str | None = None,
-        inputs: Iterable[Path | str | Input] = (),
-        number: int = 1,
-        temperature: float | None = None,
-        output_format: str | None = None,
-        image_size: str | None = None,
-        thinking_level: str | None = None,
-        google_search: bool = False,
-        transparent: bool = False,
-        svg: bool = False,
-        mask: Path | str | None = None,
-        upscale: bool = False,
-    ) -> None:
-        fields: dict[str, object] = {
-            "prompt": prompt,
-            "model": model,
-            "aspect_ratio": aspect_ratio,
-            "inputs": _classified(inputs),
-            "number": number,
-            "temperature": temperature,
-            "output_format": output_format,
-            "image_size": image_size,
-            "thinking_level": thinking_level,
-            "google_search": google_search,
-            "transparent": transparent,
-            "svg": svg,
-            "mask": mask,
-            "upscale": upscale,
-        }
-        _check_types(fields)
-        fields["mask"] = None if mask is None else Path(mask)
-        fields["image_size"] = None if image_size is None else _normalised_size(image_size)
-        fields["thinking_level"] = None if thinking_level is None else thinking_level.lower()
+    # Written out, not generated, because some options are accepted in more
+    # forms than their fields store. The fields above give the defaults.
+    def __init__(self, prompt: str = "", **options: Unpack[ImageOptions]) -> None:
+        known = ImageOptions.__annotations__
+        unknown = sorted(options.keys() - known.keys())
+        if unknown:
+            raise RequestError(f"Unknown option '{unknown[0]}'. {_choose_from(known)}")
+        given: dict[str, object] = {field.name: field.default for field in fields(self)}
+        given |= {"prompt": prompt, **options}
+        given["inputs"] = _classified(given["inputs"])
+        _check_types(given)
+        stored = dict(given)
+        for name in ("model", "output_format", "thinking_level"):
+            stored[name] = _in_lower_case(given[name])
+        stored["image_size"] = _normalised_size(given["image_size"])
+        stored["mask"] = None if given["mask"] is None else Path(str(given["mask"]))
         # Frozen, so the fields are set the way a generated __init__ sets them.
-        for name, value in fields.items():
+        for name, value in stored.items():
             object.__setattr__(self, name, value)
 
+        # A message quotes a value as it was given, not as it is stored.
         if self.model not in MODEL_SPECS:
-            raise RequestError(f"Unknown model '{self.model}'. {_choose_from(MODEL_SPECS)}")
+            raise RequestError(f"Unknown model '{given['model']}'. {_choose_from(MODEL_SPECS)}")
         if self.output_format is not None and self.output_format not in OUTPUT_FORMATS:
             raise RequestError(
-                f"Unknown output format '{self.output_format}'. {_choose_from(OUTPUT_FORMATS)}"
+                f"Unknown output format '{given['output_format']}'. {_choose_from(OUTPUT_FORMATS)}"
             )
         if self.number < 1:
             raise RequestError("number must be at least 1")
         if not self.upscale and not self.prompt.strip():
             raise RequestError("A prompt is required")
-        _check_image_size(self)
+        _check_image_size(self, given["image_size"])
         _check_aspect_ratio(self)
-        _check_thinking_level(self)
+        _check_thinking_level(self, given["thinking_level"])
         _check_search(self)
         _check_transparent(self)
         _check_svg(self)
@@ -241,27 +246,6 @@ class ImageRequest:
         return {key: value for key, value in optional.items() if value is not None}
 
 
-class ImageOptions(TypedDict, total=False):
-    """The options of an ImageRequest other than its prompt, as keyword arguments.
-
-    This is what generate_image() takes; ImageRequest documents each one.
-    """
-
-    model: str
-    aspect_ratio: str | None
-    inputs: Iterable[Path | str | Input]
-    number: int
-    temperature: float | None
-    output_format: str | None
-    image_size: str | None
-    thinking_level: str | None
-    google_search: bool
-    transparent: bool
-    svg: bool
-    mask: Path | str | None
-    upscale: bool
-
-
 def _choose_from(choices: Iterable[str]) -> str:
     """The closing sentence of a message about a value that is not one of choices."""
     return f"Choose from: {', '.join(choices)}"
@@ -280,8 +264,14 @@ def _classified(inputs: object) -> tuple[Input, ...]:
     return tuple(classified)
 
 
-def _normalised_size(image_size: str) -> str:
+def _in_lower_case(value: object) -> object:
+    return value.lower() if isinstance(value, str) else value
+
+
+def _normalised_size(image_size: object) -> object:
     """image_size in the form it is stored and sent in: '4K', but '1280x720'."""
+    if not isinstance(image_size, str):
+        return image_size
     dimensions = _CUSTOM_DIMENSIONS.fullmatch(image_size.lower())
     if dimensions is None:
         return image_size.upper()
@@ -291,8 +281,8 @@ def _normalised_size(image_size: str) -> str:
 def _check_types(given: Mapping[str, object]) -> None:
     """Report a wrongly typed option as a RequestError, not a TypeError from further down.
 
-    given holds every option by name, as it was passed; inputs are checked as
-    they are classified.
+    given holds every option by name, as it was passed; inputs were checked
+    as they were classified.
     """
     optional = ("aspect_ratio", "output_format", "image_size", "thinking_level")
     for name in ("prompt", "model", *optional):
@@ -316,7 +306,8 @@ def _check_types(given: Mapping[str, object]) -> None:
         raise RequestError(f"mask must be a path, not {type(mask).__name__}")
 
 
-def _check_image_size(request: ImageRequest) -> None:
+def _check_image_size(request: ImageRequest, given: object) -> None:
+    """given is the size as it was passed, for the messages to quote."""
     spec, label, image_size = request.spec, request.label, request.image_size
     if image_size is None:
         return
@@ -326,14 +317,14 @@ def _check_image_size(request: ImageRequest) -> None:
             raise RequestError(f"Custom dimensions are not supported by {label}")
         if not all(CUSTOM_DIMENSION_MIN <= side <= CUSTOM_DIMENSION_MAX for side in dimensions):
             raise RequestError(
-                f"Custom dimension '{image_size}' is out of range: each side must be "
+                f"Custom dimension '{given}' is out of range: each side must be "
                 f"between {CUSTOM_DIMENSION_MIN} and {CUSTOM_DIMENSION_MAX} pixels"
             )
         return
     if image_size not in spec.image_sizes:
         custom = ", or WIDTHxHEIGHT in pixels" if spec.supports_custom_dimensions else ""
         raise RequestError(
-            f"Image size '{image_size}' is not supported by {label}. "
+            f"Image size '{given}' is not supported by {label}. "
             f"{_choose_from(spec.image_sizes)}{custom}"
         )
 
@@ -351,13 +342,13 @@ def _check_aspect_ratio(request: ImageRequest) -> None:
         )
 
 
-def _check_thinking_level(request: ImageRequest) -> None:
+def _check_thinking_level(request: ImageRequest, given: object) -> None:
     thinking_level = request.thinking_level
     if thinking_level is None:
         return
     if thinking_level not in request.spec.thinking_levels:
         raise RequestError(
-            f"Thinking level '{thinking_level}' is not supported by {request.label}. "
+            f"Thinking level '{given}' is not supported by {request.label}. "
             f"{_choose_from(request.spec.thinking_levels)}"
         )
 

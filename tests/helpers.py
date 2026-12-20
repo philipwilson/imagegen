@@ -50,8 +50,8 @@ def fake_client(responses=None, vertexai=False):
     """Build a fake genai client recording generate_content calls.
 
     responses are returned in order (an exception is raised instead); with
-    none given, every call returns one red image. client.closed counts the
-    calls of close().
+    none given, every call returns one red JPEG, the format every model
+    returns an image in. client.closed counts the calls of close().
     """
     calls = []
     response_iter = iter(responses) if responses is not None else None
@@ -63,7 +63,7 @@ def fake_client(responses=None, vertexai=False):
             if isinstance(result, Exception):
                 raise result
             return result
-        return response(image_part())
+        return response(jpeg_part())
 
     client = SimpleNamespace(
         vertexai=vertexai, models=SimpleNamespace(generate_content=generate_content), closed=0

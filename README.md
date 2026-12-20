@@ -22,7 +22,7 @@ Set it via environment variable:
 export GOOGLE_GENERATIVE_AI_API_KEY="your-api-key"
 ```
 
-Or create a `.env` file in the directory you run `gemini-imagegen` from (or one above it):
+Or create a `.env` file in the directory you run `gemini-imagegen` from, or in any directory above it (the nearest one is used):
 ```
 GOOGLE_GENERATIVE_AI_API_KEY=your-api-key
 ```
@@ -147,14 +147,14 @@ A model that Google deprecates is removed from this table once its replacement i
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--model` | `-m` | Model to use (see above) |
+| `--model` | `-m` | Model to use (see above). Like `--format`, `--image-size` and `--thinking`, it takes its value in any case |
 | `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model). Default `1:1`. Cannot be combined with a custom `WIDTHxHEIGHT` `--image-size` |
 | `--file` | `-f` | Read the prompt from a UTF-8 text file |
 | `--input` | `-i` | Input(s), one per `-i`: reference images for editing, PDF files, and video files or YouTube URLs (see Inputs below). `--image` is an older name for the same option |
 | `--number` | `-n` | Number of images to generate |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
 | `--format` | | Save each image as `png`, `webp` or `jpeg` (saved as `.jpg`), converting it unless it came in that format. Without it an image is saved as the model returned it (see Output files below). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files record the prompt and options |
-| `--output` | `-o` | Output directory (default: `output/`). It is created, and checked for being writable, before anything is sent |
+| `--output` | `-o` | Output directory (default: `output/`). It is created, and checked for being writable, once credentials are found and before anything is sent |
 | `--image-size` | | Output size `1K`, `2K`, `4K` or `8K`, or with `nb3` custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect`. The sizes each model accepts are in the table above. |
 | `--thinking` | | Reasoning depth: `minimal`, `low`, `medium` or `high`. The levels each model accepts are in the table above. |
 | `--search` | | Enable Google Search grounding for real-world/current facts (not `flash-lite`). |
@@ -163,9 +163,9 @@ A model that Google deprecates is removed from this table once its replacement i
 | `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
 | `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Cannot be combined with `--search` or `--image-size 8K`; `4K` is accepted, but the preview still comes back 2048 px wide. |
 
-The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing, 2 if the request could not be sent as written (a mistake on the command line, an unusable input file or an output directory that cannot be written to) and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
+The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing (it then says `No image was saved.`), 2 if the request could not be sent as written (a mistake on the command line, an unusable input file or an output directory that cannot be written to) and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
 
-The command first prints what the request asks for, then a line for each request as it is sent and each file as it is saved. When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request that takes more than ten minutes fails.
+The command first prints what the request asks for, then a line for each request as it is sent and each file as it is saved. When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request the API refuses because it is overloaded (HTTP 503) or because requests are coming too fast (429) is sent again after 2 seconds and, if need be, once more after another 8, each wait announced by a warning; any other refusal ends the run. A request that takes more than ten minutes fails.
 
 ### Aspect ratios
 
@@ -208,7 +208,7 @@ only when the viewer can load it. The options cannot be recorded in an
 
 ## Output files
 
-Files are named `gemini_<date>_<time>_<number>` and a run never overwrites one.
+Files are named `gemini_<date>_<time>_<number>` and a run never overwrites one. A file that cannot be written in full, on a full disk for one, is removed again.
 
 Without `--format`, each image is saved byte for byte as the model returned it. Every model returns a JPEG, and `nb3` a PNG with `--transparent`. Those files carry Google's Content Credentials, a signed C2PA record saying that the image was made by Google's AI, which tools such as [Content Credentials Verify](https://contentcredentials.org/verify) can read.
 
@@ -256,7 +256,9 @@ print(img.info)  # {'prompt': '...', 'model': '...', ...}
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
+`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
+
+The package itself is the interface: import from `gemini_imagegen`, not from the modules inside it, which can change between releases.
 
 ```python
 from gemini_imagegen import generate_image
@@ -299,10 +301,14 @@ with closing(create_client()) as client:
         generate_image(prompt=prompt, client=client)
 
 # A request stores its inputs classified by name
+from pathlib import Path
+
 from gemini_imagegen import ImageFile, VideoFile
 
 request = ImageRequest(prompt="A poster", inputs=["photo.jpg", "talk.mp4"])
 request.inputs  # (ImageFile(Path("photo.jpg")), VideoFile(Path("talk.mp4"), "video/mp4"))
+# One built by hand is taken as it is, which is how to send a video under another name
+ImageRequest(prompt="A poster", inputs=[VideoFile(Path("talk.bin"), "video/mp4")])
 
 # Progress and warnings go to the "gemini_imagegen" logger; nothing is printed
 import logging
@@ -338,7 +344,7 @@ Everything the package raises on purpose derives from `ImagegenError`:
 |-------|---------|
 | `RequestError` | An option, an input file or the output directory cannot be used. Also a `ValueError`. Nothing was sent |
 | `CredentialsError` | No usable credentials were found. Nothing was sent |
-| `GenerationError` | The run stopped: the API refused or failed a request, the network failed, or a file could not be written. `saved_files` lists any images saved before the failure and `__cause__` is the underlying error |
+| `GenerationError` | The run stopped: the API refused or failed a request, the network failed, or a file could not be written. `result` is what the run came to before the failure, as `generate()` would have returned it (its `files` are any images saved), and `__cause__` is the underlying error |
 
 ```python
 from gemini_imagegen import GenerationError, generate_image
@@ -346,7 +352,7 @@ from gemini_imagegen import GenerationError, generate_image
 try:
     saved_files = generate_image(prompt="A whimsical teapot", number=4).files
 except GenerationError as e:
-    saved_files = e.saved_files
+    saved_files = e.result.files
 ```
 
 ## Development

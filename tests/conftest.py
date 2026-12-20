@@ -31,6 +31,14 @@ def _capture_progress(caplog):
     caplog.set_level(logging.INFO, logger="gemini_imagegen")
 
 
+@pytest.fixture(autouse=True)
+def waits(monkeypatch):
+    """Make the waits before a request is sent again instant; returns the seconds asked for."""
+    asked: list[float] = []
+    monkeypatch.setattr(core, "sleep", asked.append)
+    return asked
+
+
 @pytest.fixture
 def fake_api(monkeypatch):
     """Install a fake client for generate() to use; returns the installer.

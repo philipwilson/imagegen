@@ -7,8 +7,8 @@ from pathlib import Path
 
 from .errors import RequestError
 from .inputs import ImageFile, Input, VideoFile, YouTubeVideo, parse_input
-from .models import DEFAULT_MODEL, MAX_INPUTS, MODEL_SPECS, TEMPERATURE_RANGE, ModelSpec
-from .output import DEFAULT_OUTPUT_FORMAT, OUTPUT_FORMATS, stores_alpha
+from .models import DEFAULT_MODEL, MODEL_SPECS, TEMPERATURE_RANGE, ModelSpec
+from .output import OUTPUT_FORMATS, stores_alpha
 
 __all__ = [
     "CUSTOM_DIMENSION_MAX",
@@ -20,7 +20,9 @@ __all__ = [
 ]
 
 DEFAULT_ASPECT_RATIO = "1:1"
-# Sizes accepted together with SVG output; larger sizes only upsample the preview.
+# Sizes accepted together with SVG output. The API takes a larger one too, but
+# its preview still came back 2048 pixels wide when 4K was asked for (seen
+# December 2026), so a larger size is refused here instead of quietly not given.
 SVG_IMAGE_SIZES = ("1K", "2K")
 # A custom WIDTHxHEIGHT image size (nb3 only). Google's docs describe roughly
 # 512x512 to 2048x2048, mutually exclusive with aspect_ratio; verified against
@@ -28,7 +30,8 @@ SVG_IMAGE_SIZES = ("1K", "2K")
 _CUSTOM_DIMENSIONS = re.compile(r"([0-9]+)x([0-9]+)")
 CUSTOM_DIMENSION_MIN = 512
 CUSTOM_DIMENSION_MAX = 2048
-# Sizes an upscale can target. 8K needs an input of at least 2K (Google's docs).
+# Sizes an upscale can target; the Gemini API answered HTTP 400 to 1K (verified
+# December 2026). 8K needs an input of at least 2K (Google's docs).
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
 
 
@@ -54,12 +57,16 @@ class ImageRequest:
         aspect_ratio: One of spec.aspect_ratios, e.g. '16:9'. Left unset it is
             '1:1', except for a mask edit or upscale, which keep the input's
             shape. Not combinable with a custom WIDTHxHEIGHT image_size.
-        inputs: At most MAX_INPUTS of: reference image paths, PDF paths and,
-            with spec.supports_video, video paths or YouTube URLs. Each is
+        inputs: Reference image paths, PDF paths and, with
+            spec.supports_video, video paths or YouTube URLs. Each is
             classified by its name. Local videos and PDFs are sent inline.
         number: How many times to send the request; each normally yields one image.
         temperature: Within TEMPERATURE_RANGE.
-        output_format: One of OUTPUT_FORMATS. 'jpeg' cannot hold transparent output.
+        output_format: One of OUTPUT_FORMATS to convert each image to, or None
+            to save it as the model returned it: a JPEG, or a PNG when
+            transparent, with the Content Credentials Google embeds, which a
+            conversion loses. 'png' records these options in the file.
+            'jpeg' cannot hold transparent output.
         image_size: One of spec.image_sizes, or with
             spec.supports_custom_dimensions a custom 'WIDTHxHEIGHT' in pixels,
             each side from CUSTOM_DIMENSION_MIN to CUSTOM_DIMENSION_MAX. In
@@ -86,7 +93,7 @@ class ImageRequest:
     inputs: tuple[Input, ...]
     number: int
     temperature: float | None
-    output_format: str
+    output_format: str | None
     image_size: str | None
     thinking_level: str | None
     google_search: bool
@@ -105,7 +112,7 @@ class ImageRequest:
         inputs: Iterable[Path | str | Input] = (),
         number: int = 1,
         temperature: float | None = None,
-        output_format: str = DEFAULT_OUTPUT_FORMAT,
+        output_format: str | None = None,
         image_size: str | None = None,
         thinking_level: str | None = None,
         google_search: bool = False,
@@ -140,7 +147,7 @@ class ImageRequest:
 
         if self.model not in MODEL_SPECS:
             raise RequestError(f"Unknown model '{self.model}'. {_choose_from(MODEL_SPECS)}")
-        if self.output_format not in OUTPUT_FORMATS:
+        if self.output_format is not None and self.output_format not in OUTPUT_FORMATS:
             raise RequestError(
                 f"Unknown output format '{self.output_format}'. {_choose_from(OUTPUT_FORMATS)}"
             )
@@ -236,9 +243,11 @@ def _classified(inputs: object) -> tuple[Input, ...]:
 
 
 def _normalised_size(image_size: str) -> str:
-    """image_size in the case it is stored and sent in: '4K', but '1280x720'."""
-    lower = image_size.lower()
-    return lower if _CUSTOM_DIMENSIONS.fullmatch(lower) else image_size.upper()
+    """image_size in the form it is stored and sent in: '4K', but '1280x720'."""
+    dimensions = _CUSTOM_DIMENSIONS.fullmatch(image_size.lower())
+    if dimensions is None:
+        return image_size.upper()
+    return f"{int(dimensions[1])}x{int(dimensions[2])}"
 
 
 def _check_types(given: Mapping[str, object]) -> None:
@@ -247,8 +256,8 @@ def _check_types(given: Mapping[str, object]) -> None:
     given holds every option by name, as it was passed; inputs are checked as
     they are classified.
     """
-    optional = ("aspect_ratio", "image_size", "thinking_level")
-    for name in ("prompt", "model", "output_format", *optional):
+    optional = ("aspect_ratio", "output_format", "image_size", "thinking_level")
+    for name in ("prompt", "model", *optional):
         value = given[name]
         if not isinstance(value, str) and not (value is None and name in optional):
             raise RequestError(f"{name} must be a string, not {type(value).__name__}")
@@ -339,7 +348,7 @@ def _check_transparent(request: ImageRequest) -> None:
         return
     if not request.spec.supports_transparent:
         raise RequestError(f"Transparent backgrounds are not supported by {request.label}")
-    if not stores_alpha(request.output_format):
+    if request.output_format is not None and not stores_alpha(request.output_format):
         raise RequestError(
             f"{request.output_format.upper()} output cannot be combined with a transparent "
             "background: the format cannot store an alpha channel"
@@ -347,10 +356,7 @@ def _check_transparent(request: ImageRequest) -> None:
 
 
 def _check_inputs(request: ImageRequest) -> None:
-    inputs = request.inputs
-    if len(inputs) > MAX_INPUTS:
-        raise RequestError(f"At most {MAX_INPUTS} inputs are accepted, not {len(inputs)}")
-    has_video = any(isinstance(item, (VideoFile, YouTubeVideo)) for item in inputs)
+    has_video = any(isinstance(item, (VideoFile, YouTubeVideo)) for item in request.inputs)
     if has_video and not request.spec.supports_video:
         raise RequestError(f"Video inputs are not supported by {request.label}")
 

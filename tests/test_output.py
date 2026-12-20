@@ -33,8 +33,50 @@ def test_only_jpeg_cannot_store_alpha():
     assert [f for f in output.OUTPUT_FORMATS if not output.stores_alpha(f)] == ["jpeg"]
 
 
-def test_default_format_is_a_known_format():
-    assert output.DEFAULT_OUTPUT_FORMAT in output.OUTPUT_FORMATS
+def test_only_png_records_the_options():
+    assert [f for f in output.OUTPUT_FORMATS if output.carries_metadata(f)] == ["png"]
+
+
+@pytest.mark.parametrize(
+    ("part", "name"),
+    [
+        (jpeg_part, "1.jpg"),
+        (image_part, "1.png"),
+        (lambda: blob_part(b"RIFF0000WEBP", "image/webp"), "1.webp"),
+    ],
+)
+def test_with_no_format_asked_for_an_image_is_saved_as_the_model_returned_it(tmp_path, part, name):
+    # Byte for byte: Google's Content Credentials do not survive a conversion.
+    returned = part()
+    files = OutputFiles(tmp_path, None, {"prompt": "a cat"})
+    assert files.save_parts([returned]) == 1
+    assert numbered(files.saved) == [name]
+    assert files.saved[0].read_bytes() == returned.inline_data.data
+
+
+def test_with_no_format_asked_for_an_image_in_an_unknown_format_is_saved_as_png(tmp_path):
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buffer, format="BMP")
+    files = OutputFiles(tmp_path, None, {})
+    files.save_parts([blob_part(buffer.getvalue(), "image/bmp")])
+    assert numbered(files.saved) == ["1.png"]
+
+
+def test_an_image_that_cannot_be_converted_is_saved_as_it_came(tmp_path, caplog):
+    truncated = png_bytes(size=(64, 64))[:60]
+    files = OutputFiles(tmp_path, "jpeg", {})
+    assert files.save_parts([blob_part(truncated)]) == 1
+    assert numbered(files.saved) == ["1.png"]
+    assert files.saved[0].read_bytes() == truncated
+    assert "could not be converted" in caplog.text
+
+
+def test_a_mime_type_with_parameters_is_still_recognised(tmp_path):
+    part = jpeg_part()
+    part.inline_data.mime_type = "image/jpeg; charset=binary"
+    files = OutputFiles(tmp_path, None, {})
+    files.save_parts([part])
+    assert numbered(files.saved) == ["1.jpg"]
 
 
 def test_png_carries_the_metadata(tmp_path):
@@ -147,7 +189,7 @@ def test_unreadable_part_is_skipped_with_a_warning(tmp_path, caplog):
 
 def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
     files = OutputFiles(tmp_path, "png", {}, svg=True)
-    files.save_parts([svg_part(), blob_part(b"junk")])
+    files.save_parts([svg_part(), blob_part(b"junk", "application/octet-stream")])
     files.save_parts([svg_part(), image_part()])
     assert numbered(files.saved) == ["1.svg", "2.svg", "2.png"]
     assert "not a readable image" in caplog.text
@@ -155,7 +197,8 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
 
 def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, caplog):
     files = OutputFiles(tmp_path, "png", {}, svg=True)
-    assert files.save_parts([svg_part(), blob_part(b"junk"), image_part()]) == 2
+    junk = blob_part(b"junk", "application/octet-stream")
+    assert files.save_parts([svg_part(), junk, image_part()]) == 2
     assert numbered(files.saved) == ["1.svg", "2.png"]
     assert "(SVG preview)" not in caplog.text
 

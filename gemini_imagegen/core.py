@@ -6,7 +6,8 @@ request.py (ImageRequest and its checks), inputs.py (reading the input files),
 client.py (authentication), output.py (saving results) and errors.py (what
 all of them raise).
 
-Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
+Progress and warnings go to the 'gemini_imagegen' logger, one line a record;
+nothing is printed.
 """
 
 import dataclasses
@@ -17,7 +18,6 @@ from typing import Any
 
 from google import genai
 from google.genai import types
-from PIL import Image
 
 from .client import CLIENT_ERRORS, create_client
 from .errors import GenerationError, RequestError
@@ -31,13 +31,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_OUTPUT_DIR = "output"
 # What can stop a run for reasons outside this program: the API, the network,
-# and writing files (OSError also covers a returned image that cannot be
-# decoded).
-_EXPECTED_FAILURES: tuple[type[Exception], ...] = (
-    *CLIENT_ERRORS,
-    OSError,
-    Image.DecompressionBombError,
-)
+# and writing a file.
+_EXPECTED_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
 
 # The Gemini Developer API (API key) only accepts ImageConfig.background,
 # ImageConfig.task and Part.image_metadata (mask editing) on this API version;
@@ -65,16 +60,18 @@ def generate(
         if the model returned no image.
 
     Raises:
-        RequestError: an input file is missing or unusable; nothing was sent.
+        RequestError: an input file is missing or unusable, or output_dir
+            cannot be written to; nothing was sent.
         CredentialsError: no credentials were found; nothing was sent.
         GenerationError: the run failed; its saved_files lists any images
             saved before that and __cause__ is the failure.
     """
     contents = _build_contents(request)
+    files = _output_files(request, Path(output_dir))
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closing(create_client()))
-        return _send(request, contents, client, Path(output_dir))
+        return _send(request, contents, client, files)
 
 
 def generate_image(
@@ -97,23 +94,35 @@ def generate_image(
     return generate(ImageRequest(prompt=prompt, **options), output_dir, client=client)
 
 
+def _output_files(request: ImageRequest, directory: Path) -> OutputFiles:
+    """Where the run's images go, once the directory is known to take them.
+
+    Raises RequestError if it does not, so that an image is not generated
+    only to have nowhere to go.
+    """
+    files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
+    try:
+        files.prepare()
+    except OSError as e:
+        raise RequestError(
+            f"Cannot write to the output directory {directory}: {e.strerror or e}"
+        ) from e
+    return files
+
+
 def _send(
     request: ImageRequest,
     contents: list[types.PartUnionDict],
     client: genai.Client,
-    directory: Path,
+    files: OutputFiles,
 ) -> list[Path]:
-    """Send contents request.number times, saving what each response holds.
+    """Send contents request.number times, saving what each response holds into files.
 
     What the model says is logged, and a response that yields no image is
     warned about, with the reason it gives.
     """
-    log.info(_summary(request))
-
-    files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
     config = _build_config(request, vertexai=bool(client.vertexai))
     try:
-        files.prepare()
         for i in range(request.number):
             which = f" {i + 1}/{request.number}" if request.number > 1 else ""
             if which:
@@ -149,10 +158,11 @@ def _no_image_reason(response: types.GenerateContentResponse, said: list[str]) -
         return _with_message(
             f"the prompt was blocked ({feedback.block_reason.name})", feedback.block_reason_message
         )
-    for candidate in (response.candidates or ())[:1]:
-        reason = candidate.finish_reason
-        if reason is not None and reason is not types.FinishReason.STOP:
-            return _with_message(f"the model stopped ({reason.name})", candidate.finish_message)
+    candidate = response.candidates[0] if response.candidates else None
+    if candidate is not None and candidate.finish_reason not in (None, types.FinishReason.STOP):
+        return _with_message(
+            f"the model stopped ({candidate.finish_reason.name})", candidate.finish_message
+        )
     if any(part.inline_data is not None for part in response.parts or ()):
         return "what the model returned could not be read as an image"
     if said:
@@ -162,38 +172,6 @@ def _no_image_reason(response: types.GenerateContentResponse, said: list[str]) -
 
 def _with_message(reason: str, message: str | None) -> str:
     return f"{reason}: {message.strip().rstrip('.')}" if message and message.strip() else reason
-
-
-def _summary(request: ImageRequest) -> str:
-    """What is about to be sent, one option per line."""
-    if request.upscale:
-        lines = [f"Upscaling {len(request.inputs)} image(s)..."]
-    else:
-        prompt = request.prompt
-        lines = [
-            f"Generating {request.number} image(s)...",
-            f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
-        ]
-    lines.append(f"  Model: {request.model_id}")
-    if request.effective_aspect_ratio is not None:
-        lines.append(f"  Aspect ratio: {request.effective_aspect_ratio}")
-    if request.temperature is not None:
-        lines.append(f"  Temperature: {request.temperature}")
-    if request.image_size is not None:
-        lines.append(f"  Image size: {request.image_size}")
-    if request.thinking_level is not None:
-        lines.append(f"  Thinking level: {request.thinking_level}")
-    if request.google_search:
-        lines.append("  Google Search grounding: enabled")
-    if request.transparent:
-        lines.append("  Background: transparent")
-    if request.svg:
-        lines.append("  Output: layered SVG with raster preview")
-    if request.mask is not None:
-        lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
-    if request.inputs:
-        lines.append(f"  Inputs: {len(request.inputs)}")
-    return "\n".join(lines)
 
 
 def _build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateContentConfig:

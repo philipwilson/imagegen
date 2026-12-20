@@ -52,22 +52,22 @@ VIDEO_MIME_TYPES = {
     ".3gp": "video/3gpp",
 }
 
-# Images in these formats (as Pillow names them) are sent as the file's own
-# bytes, which keeps what re-encoding loses: the EXIF orientation of a phone
-# photo, and the compression. The Gemini API accepted them and showed the
-# model a rotated JPEG the way it is displayed. MPO is a camera's JPEG holding
-# several pictures; the API read the first (all verified December 2026). Any
-# other image Pillow can read is converted to PNG.
-_FORMATS_SENT_AS_THEY_ARE = {
-    "PNG": "image/png",
-    "JPEG": "image/jpeg",
-    "MPO": "image/jpeg",
-    "WEBP": "image/webp",
-}
+# PNG, JPEG and WebP images are sent as the file's own bytes, which keeps what
+# re-encoding loses: the EXIF orientation of a phone photo, and the
+# compression. The Gemini API accepted them and showed the model a rotated
+# JPEG the way it is displayed. A camera's MPO file, a JPEG holding several
+# pictures, starts as a JPEG does and is sent as one; the API read the first
+# picture (all verified December 2026). Any other image Pillow can read is
+# converted to PNG.
+#
+# Each is known by how the file starts and is not opened, so no limit of
+# Pillow's is put on a file that is sent untouched; what is wrong with one is
+# for the API to say.
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
 # HEIF photos, the iPhone's format, are also sent as they are: the Gemini API
 # reads them (image/heic verified December 2026) and Pillow does not. They are
-# known by the brand in the file's header, and nothing else about them is
-# checked here.
+# known by the brand in the file's header.
 _HEIF_MIME_TYPES = {
     b"heic": "image/heic",
     b"heix": "image/heic",
@@ -115,6 +115,11 @@ class VideoFile(_LocalFile):
     """A local video, sent inline as mime_type."""
 
     mime_type: str
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.mime_type, str):
+            raise RequestError(f"VideoFile takes a MIME type, not {type(self.mime_type).__name__}")
 
 
 @dataclass(frozen=True)
@@ -187,7 +192,8 @@ def mask_edit_parts(base_path: Path, mask_path: Path) -> tuple[types.Part, types
 def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int]]:
     """The image a mask edit changes, and its size as displayed, which its mask must have."""
     data = _read(path, "image")
-    if _heif_mime_type(data) is not None:
+    mime_type = _own_mime_type(data)
+    if mime_type in _HEIF_MIME_TYPES.values():
         raise RequestError(
             f"The base image of a mask edit cannot be a HEIC or HEIF file: {path}. Its size "
             "cannot be read here to check the mask against; convert it to JPEG or PNG"
@@ -199,7 +205,7 @@ def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int]]:
                 f"The base image has transparent pixels, which mask editing does not accept: {path}"
             )
         size = ImageOps.exif_transpose(image).size
-        blob = _sendable(image, data)
+        blob = types.Blob(data=data, mime_type=mime_type) if mime_type else _png_copy(image)
     return _labelled(blob, types.ImageReferenceType.BASE_IMAGE), size
 
 
@@ -252,24 +258,30 @@ def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Ima
 
 
 def _image_blob(path: Path) -> types.Blob:
-    data = _read(path, "image")
-    heif_mime_type = _heif_mime_type(data)
-    if heif_mime_type is not None:
-        return types.Blob(data=data, mime_type=heif_mime_type)
-    with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
-        return _sendable(image, data)
-
-
-def _heif_mime_type(data: bytes) -> str | None:
-    """The MIME type of a HEIF file, going by the brand in its header; None for any other file."""
-    return _HEIF_MIME_TYPES.get(data[8:12]) if data[4:8] == b"ftyp" else None
-
-
-def _sendable(image: Image.Image, data: bytes) -> types.Blob:
     """The file's own bytes, or a PNG copy if its format is not one sent as it is."""
-    mime_type = _FORMATS_SENT_AS_THEY_ARE.get(image.format or "")
+    data = _read(path, "image")
+    mime_type = _own_mime_type(data)
     if mime_type is not None:
         return types.Blob(data=data, mime_type=mime_type)
+    with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
+        return _png_copy(image)
+
+
+def _own_mime_type(data: bytes) -> str | None:
+    """The MIME type of a file that is sent as it is, going by how it starts; else None."""
+    if data.startswith(_PNG_SIGNATURE):
+        return "image/png"
+    if data.startswith(_JPEG_SIGNATURE):
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[4:8] == b"ftyp":
+        return _HEIF_MIME_TYPES.get(data[8:12])
+    return None
+
+
+def _png_copy(image: Image.Image) -> types.Blob:
+    """image re-encoded as a PNG, for a format that is not sent as it is."""
     # The copy has no EXIF data, so it is turned the way the original is displayed.
     copy = ImageOps.exif_transpose(image)
     if copy.mode not in _PNG_MODES:

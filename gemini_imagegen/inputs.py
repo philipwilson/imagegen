@@ -87,24 +87,33 @@ _ACCEPTED_INPUTS = (
 
 
 @dataclass(frozen=True)
-class ImageFile:
+class _LocalFile:
+    """An input read from a file at path."""
+
+    path: Path
+
+    def __post_init__(self) -> None:
+        # Checked here because one of these can be built by hand and given to a request.
+        if not isinstance(self.path, Path):
+            raise RequestError(
+                f"{type(self).__name__} takes a Path, not {type(self.path).__name__}"
+            )
+
+
+@dataclass(frozen=True)
+class ImageFile(_LocalFile):
     """A reference image. The file itself says what format it holds, once it is read."""
 
-    path: Path
-
 
 @dataclass(frozen=True)
-class PdfFile:
+class PdfFile(_LocalFile):
     """A PDF document, sent inline."""
 
-    path: Path
-
 
 @dataclass(frozen=True)
-class VideoFile:
+class VideoFile(_LocalFile):
     """A local video, sent inline as mime_type."""
 
-    path: Path
     mime_type: str
 
 
@@ -114,6 +123,10 @@ class YouTubeVideo:
 
     url: str
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.url, str):
+            raise RequestError(f"YouTubeVideo takes a URL, not {type(self.url).__name__}")
+
 
 Input = ImageFile | PdfFile | VideoFile | YouTubeVideo
 
@@ -121,10 +134,10 @@ Input = ImageFile | PdfFile | VideoFile | YouTubeVideo
 def parse_input(ref: Path | str | Input) -> Input:
     """Classify one input by its name alone; nothing is read.
 
-    One that is classified already is returned as it is.
     A PDF_SUFFIX name is a PDF, a name ending in a key of VIDEO_MIME_TYPES is
     a video, and any other file is taken for an image, which input_part()
-    confirms by reading it. Raises RequestError for a URL that cannot be sent.
+    confirms by reading it. One that is classified already is returned as it
+    is. Raises RequestError for a URL that cannot be sent.
     """
     if isinstance(ref, Input):
         return ref

@@ -19,6 +19,19 @@ def test_aspect_ratio_defaults_to_square():
     assert request.effective_aspect_ratio == "1:1"
 
 
+@pytest.mark.parametrize(("given", "stored"), [("4k", "4K"), ("1280X720", "1280x720")])
+def test_image_size_is_stored_in_one_case(given, stored):
+    assert ImageRequest("a cat", image_size=given).image_size == stored
+
+
+@pytest.mark.parametrize("item", [ImageFile, PdfFile, lambda path: VideoFile(path, "video/mp4")])
+def test_a_classified_input_built_by_hand_needs_a_path(item):
+    with pytest.raises(RequestError, match="takes a Path, not str"):
+        item("cat.png")
+    with pytest.raises(RequestError, match="takes a URL, not int"):
+        YouTubeVideo(3)  # type: ignore[arg-type]
+
+
 def test_thinking_level_is_lower_cased():
     request = ImageRequest(prompt="a cat", model="nb21", thinking_level="HIGH")
     assert request.thinking_level == "high"
@@ -250,7 +263,7 @@ def test_url_that_is_not_youtube_rejected(url):
 
 
 def test_a_windows_drive_is_not_a_url():
-    assert ImageRequest("a cat", inputs=["C:/photos/cat.png"]).parsed_inputs == (
+    assert ImageRequest("a cat", inputs=["C:/photos/cat.png"]).inputs == (
         ImageFile(Path("C:/photos/cat.png")),
     )
 
@@ -264,19 +277,19 @@ def test_building_a_request_reads_nothing_from_disk(tmp_path):
 def test_inputs_are_classified_by_name():
     url = "https://youtu.be/abc123"
     request = ImageRequest("a poster", inputs=["a.png", Path("b.PDF"), "c.MOV", url])
-    assert request.inputs == request.parsed_inputs
-    assert request.parsed_inputs == (
+    assert request.inputs == request.inputs
+    assert request.inputs == (
         ImageFile(Path("a.png")),
         PdfFile(Path("b.PDF")),
         VideoFile(Path("c.MOV"), "video/quicktime"),
         YouTubeVideo(url),
     )
-    assert ImageRequest("a cat").parsed_inputs == ()
+    assert ImageRequest("a cat").inputs == ()
 
 
 @pytest.mark.parametrize("name", ["no_extension", "notes.txt", "photo.heic", "clip.unknown"])
 def test_any_other_name_is_taken_for_an_image(name):
-    assert ImageRequest("a cat", inputs=[name]).parsed_inputs == (ImageFile(Path(name)),)
+    assert ImageRequest("a cat", inputs=[name]).inputs == (ImageFile(Path(name)),)
 
 
 def test_inputs_may_be_any_iterable():
@@ -319,7 +332,7 @@ def test_custom_dimensions_are_ascii_digits():
     ],
 )
 def test_youtube_url_forms_accepted(url):
-    assert ImageRequest("a poster", inputs=[url]).parsed_inputs == (YouTubeVideo(url),)
+    assert ImageRequest("a poster", inputs=[url]).inputs == (YouTubeVideo(url),)
 
 
 def test_request_errors_are_value_errors():

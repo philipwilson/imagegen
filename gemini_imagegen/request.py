@@ -1,10 +1,9 @@
 """The image request: every option of one run, checked against MODEL_SPECS."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
 from .errors import RequestError
 from .inputs import ImageFile, Input, VideoFile, YouTubeVideo, parse_input
@@ -33,7 +32,7 @@ CUSTOM_DIMENSION_MAX = 2048
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class ImageRequest:
     """Everything one run asks for.
 
@@ -42,9 +41,10 @@ class ImageRequest:
     disk and contacts nothing: generate() reads the input files, and raises
     RequestError for one it cannot use.
 
-    Three fields are stored in one form whatever form they were given in:
-    inputs as a tuple with each one classified (see inputs.parse_input), mask
-    as a Path, and thinking_level in lower case.
+    Four fields are stored in one form whatever form they were given in:
+    inputs as a tuple with each one classified by its name (an ImageFile,
+    PdfFile, VideoFile or YouTubeVideo), mask as a Path, and image_size and
+    thinking_level in one case ('4K', '1280x720', 'high').
 
     Attributes:
         prompt: Text description of the image to generate. Required, except
@@ -61,7 +61,9 @@ class ImageRequest:
         temperature: Within TEMPERATURE_RANGE.
         output_format: One of OUTPUT_FORMATS. 'jpeg' cannot hold transparent output.
         image_size: One of spec.image_sizes, or with
-            spec.supports_custom_dimensions a custom 'WIDTHxHEIGHT' in pixels.
+            spec.supports_custom_dimensions a custom 'WIDTHxHEIGHT' in pixels,
+            each side from CUSTOM_DIMENSION_MIN to CUSTOM_DIMENSION_MAX. In
+            any case.
         thinking_level: One of spec.thinking_levels, in any case.
         google_search: Ground the image in Google Search (spec.supports_search).
         transparent: Ask for a transparent background (spec.supports_transparent).
@@ -78,30 +80,63 @@ class ImageRequest:
             number must be 1.
     """
 
-    prompt: str = ""
-    model: str = DEFAULT_MODEL
-    aspect_ratio: str | None = None
-    inputs: Iterable[Path | str | Input] = ()
-    number: int = 1
-    temperature: float | None = None
-    output_format: str = DEFAULT_OUTPUT_FORMAT
-    image_size: str | None = None
-    thinking_level: str | None = None
-    google_search: bool = False
-    transparent: bool = False
-    svg: bool = False
-    mask: Path | str | None = None
-    upscale: bool = False
+    prompt: str
+    model: str
+    aspect_ratio: str | None
+    inputs: tuple[Input, ...]
+    number: int
+    temperature: float | None
+    output_format: str
+    image_size: str | None
+    thinking_level: str | None
+    google_search: bool
+    transparent: bool
+    svg: bool
+    mask: Path | None
+    upscale: bool
 
-    def __post_init__(self) -> None:
-        # Frozen, so the normalised fields are set the way dataclasses do it.
-        object.__setattr__(self, "inputs", _as_tuple(self.inputs))
-        _check_types(self)
-        object.__setattr__(self, "inputs", tuple(parse_input(ref) for ref in self.inputs))
-        if self.mask is not None:
-            object.__setattr__(self, "mask", Path(self.mask))
-        if self.thinking_level is not None:
-            object.__setattr__(self, "thinking_level", self.thinking_level.lower())
+    # Written out, not generated, because four parameters accept more forms
+    # than their fields store.
+    def __init__(
+        self,
+        prompt: str = "",
+        model: str = DEFAULT_MODEL,
+        aspect_ratio: str | None = None,
+        inputs: Iterable[Path | str | Input] = (),
+        number: int = 1,
+        temperature: float | None = None,
+        output_format: str = DEFAULT_OUTPUT_FORMAT,
+        image_size: str | None = None,
+        thinking_level: str | None = None,
+        google_search: bool = False,
+        transparent: bool = False,
+        svg: bool = False,
+        mask: Path | str | None = None,
+        upscale: bool = False,
+    ) -> None:
+        fields: dict[str, object] = {
+            "prompt": prompt,
+            "model": model,
+            "aspect_ratio": aspect_ratio,
+            "inputs": _classified(inputs),
+            "number": number,
+            "temperature": temperature,
+            "output_format": output_format,
+            "image_size": image_size,
+            "thinking_level": thinking_level,
+            "google_search": google_search,
+            "transparent": transparent,
+            "svg": svg,
+            "mask": mask,
+            "upscale": upscale,
+        }
+        _check_types(fields)
+        fields["mask"] = None if mask is None else Path(mask)
+        fields["image_size"] = None if image_size is None else _normalised_size(image_size)
+        fields["thinking_level"] = None if thinking_level is None else thinking_level.lower()
+        # Frozen, so the fields are set the way a generated __init__ sets them.
+        for name, value in fields.items():
+            object.__setattr__(self, name, value)
 
         if self.model not in MODEL_SPECS:
             raise RequestError(f"Unknown model '{self.model}'. {_choose_from(MODEL_SPECS)}")
@@ -138,11 +173,6 @@ class ImageRequest:
         return f"'{self.model}' ({self.model_id})"
 
     @property
-    def parsed_inputs(self) -> tuple[Input, ...]:
-        """inputs, under the type it is stored with."""
-        return cast(tuple[Input, ...], self.inputs)
-
-    @property
     def custom_dimensions(self) -> tuple[int, int] | None:
         """(width, height) if image_size is a custom WIDTHxHEIGHT value, else None."""
         match = _CUSTOM_DIMENSIONS.fullmatch(self.image_size or "")
@@ -164,9 +194,9 @@ class ImageRequest:
     @property
     def mask_edit(self) -> tuple[Path, Path] | None:
         """(base image, mask) of a mask edit: the first input and the mask."""
-        match self.parsed_inputs:
+        match self.inputs:
             case (ImageFile(base), *_) if self.mask is not None:
-                return base, Path(self.mask)
+                return base, self.mask
         return None
 
     def metadata(self) -> dict[str, str]:
@@ -192,45 +222,51 @@ def _choose_from(choices: Iterable[str]) -> str:
     return f"Choose from: {', '.join(choices)}"
 
 
-def _as_tuple(inputs: object) -> tuple[object, ...]:
-    """inputs as a tuple, whatever iterable it came in."""
+def _classified(inputs: object) -> tuple[Input, ...]:
+    """inputs as a tuple, whatever iterable it came in, each one classified."""
     # A lone string is iterable too, as its characters.
     if isinstance(inputs, (str, Path, Input)) or not isinstance(inputs, Iterable):
         raise RequestError("inputs must be a list of paths or URLs, not a single value")
-    return tuple(inputs)
+    classified = []
+    for ref in inputs:
+        if not isinstance(ref, (str, Path, Input)):
+            raise RequestError(f"An input must be a path or a URL, not {type(ref).__name__}")
+        classified.append(parse_input(ref))
+    return tuple(classified)
 
 
-def _check_types(request: ImageRequest) -> None:
-    """Report a wrongly typed option as a RequestError, not a TypeError from further down."""
-    texts = {
-        "prompt": request.prompt,
-        "model": request.model,
-        "aspect_ratio": request.aspect_ratio,
-        "output_format": request.output_format,
-        "image_size": request.image_size,
-        "thinking_level": request.thinking_level,
-    }
+def _normalised_size(image_size: str) -> str:
+    """image_size in the case it is stored and sent in: '4K', but '1280x720'."""
+    lower = image_size.lower()
+    return lower if _CUSTOM_DIMENSIONS.fullmatch(lower) else image_size.upper()
+
+
+def _check_types(given: Mapping[str, object]) -> None:
+    """Report a wrongly typed option as a RequestError, not a TypeError from further down.
+
+    given holds every option by name, as it was passed; inputs are checked as
+    they are classified.
+    """
     optional = ("aspect_ratio", "image_size", "thinking_level")
-    for name, value in texts.items():
+    for name in ("prompt", "model", "output_format", *optional):
+        value = given[name]
         if not isinstance(value, str) and not (value is None and name in optional):
             raise RequestError(f"{name} must be a string, not {type(value).__name__}")
     # bool is an int to isinstance, but True images or a temperature of False are mistakes.
-    if not isinstance(request.number, int) or isinstance(request.number, bool):
+    number, temperature = given["number"], given["temperature"]
+    if not isinstance(number, int) or isinstance(number, bool):
         raise RequestError("number must be a whole number")
-    temperature = request.temperature
     if temperature is not None and (
         not isinstance(temperature, (int, float)) or isinstance(temperature, bool)
     ):
         raise RequestError("temperature must be a number")
     for name in ("google_search", "transparent", "svg", "upscale"):
-        value = getattr(request, name)
+        value = given[name]
         if not isinstance(value, bool):
             raise RequestError(f"{name} must be True or False, not {type(value).__name__}")
-    for ref in request.inputs:
-        if not isinstance(ref, (str, Path, Input)):
-            raise RequestError(f"An input must be a path or a URL, not {type(ref).__name__}")
-    if request.mask is not None and not isinstance(request.mask, (str, Path)):
-        raise RequestError(f"mask must be a path, not {type(request.mask).__name__}")
+    mask = given["mask"]
+    if mask is not None and not isinstance(mask, (str, Path)):
+        raise RequestError(f"mask must be a path, not {type(mask).__name__}")
 
 
 def _check_image_size(request: ImageRequest) -> None:
@@ -311,7 +347,7 @@ def _check_transparent(request: ImageRequest) -> None:
 
 
 def _check_inputs(request: ImageRequest) -> None:
-    inputs = request.parsed_inputs
+    inputs = request.inputs
     if len(inputs) > MAX_INPUTS:
         raise RequestError(f"At most {MAX_INPUTS} inputs are accepted, not {len(inputs)}")
     has_video = any(isinstance(item, (VideoFile, YouTubeVideo)) for item in inputs)
@@ -339,7 +375,7 @@ def _check_upscale(request: ImageRequest) -> None:
         raise RequestError(f"Upscaling is not supported by {request.label}")
     if request.prompt.strip():
         raise RequestError("Upscaling takes no prompt: it enlarges the inputs unchanged")
-    inputs = request.parsed_inputs
+    inputs = request.inputs
     if not inputs or not all(isinstance(item, ImageFile) for item in inputs):
         raise RequestError("Upscaling needs one or more image inputs")
     if request.image_size is None:

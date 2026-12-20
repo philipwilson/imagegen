@@ -58,7 +58,7 @@ def generate(
 
     client is the genai client to send it with, for a caller that has one or
     sends many requests. Left out, one is created from the environment (see
-    client.create_client) and closed afterwards.
+    create_client) and closed afterwards.
 
     Returns:
         The paths saved (with svg, the .svg files and their previews); empty
@@ -105,14 +105,15 @@ def _send(
 ) -> list[Path]:
     """Send contents request.number times, saving what each response holds.
 
-    A response that holds no image is warned about, with the reason it gives.
+    What the model says is logged, and a response that yields no image is
+    warned about, with the reason it gives.
     """
     log.info(_summary(request))
 
     files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
     config = _build_config(request, vertexai=bool(client.vertexai))
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        files.prepare()
         for i in range(request.number):
             which = f" {i + 1}/{request.number}" if request.number > 1 else ""
             if which:
@@ -120,31 +121,42 @@ def _send(
             response = client.models.generate_content(
                 model=request.model_id, contents=contents, config=config
             )
+            said = _said(response)
+            for text in said:
+                log.info("Model response: %s", text)
             if files.save_parts(response.parts) == 0:
-                log.warning("No image%s was returned: %s.", which, _no_image_reason(response))
+                log.warning("No image%s was saved: %s.", which, _no_image_reason(response, said))
     except _EXPECTED_FAILURES as e:
         # Some failures, a network timeout among them, carry no message.
         raise GenerationError(str(e) or type(e).__name__, files.saved) from e
     return list(files.saved)
 
 
-def _no_image_reason(response: types.GenerateContentResponse) -> str:
-    """Why a response holds no image, as far as the response says.
+def _said(response: types.GenerateContentResponse) -> list[str]:
+    """What the model said in words, its thoughts aside."""
+    return [part.text for part in response.parts or () if part.text and not part.thought]
+
+
+def _no_image_reason(response: types.GenerateContentResponse, said: list[str]) -> str:
+    """Why a response gave no image to save, as far as the response says.
 
     A blocked prompt names its reason in prompt_feedback, and a model that
     stopped early in the candidate's finish_reason. A model that answers in
-    words alone finishes normally (seen December 2026), and its words are
-    logged as they are read.
+    words alone finishes normally (seen December 2026).
     """
     feedback = response.prompt_feedback
     if feedback is not None and feedback.block_reason is not None:
         return _with_message(
             f"the prompt was blocked ({feedback.block_reason.name})", feedback.block_reason_message
         )
-    candidate = response.candidates[0] if response.candidates else None
-    finish_reason = candidate.finish_reason if candidate is not None else None
-    if candidate is not None and finish_reason not in (None, types.FinishReason.STOP):
-        return _with_message(f"the model stopped ({finish_reason.name})", candidate.finish_message)
+    for candidate in (response.candidates or ())[:1]:
+        reason = candidate.finish_reason
+        if reason is not None and reason is not types.FinishReason.STOP:
+            return _with_message(f"the model stopped ({reason.name})", candidate.finish_message)
+    if any(part.inline_data is not None for part in response.parts or ()):
+        return "what the model returned could not be read as an image"
+    if said:
+        return "the model answered in words alone"
     return "the model gave no reason"
 
 
@@ -155,7 +167,7 @@ def _with_message(reason: str, message: str | None) -> str:
 def _summary(request: ImageRequest) -> str:
     """What is about to be sent, one option per line."""
     if request.upscale:
-        lines = [f"Upscaling {len(request.parsed_inputs)} image(s)..."]
+        lines = [f"Upscaling {len(request.inputs)} image(s)..."]
     else:
         prompt = request.prompt
         lines = [
@@ -179,8 +191,8 @@ def _summary(request: ImageRequest) -> str:
         lines.append("  Output: layered SVG with raster preview")
     if request.mask is not None:
         lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
-    if request.parsed_inputs:
-        lines.append(f"  Inputs: {len(request.parsed_inputs)}")
+    if request.inputs:
+        lines.append(f"  Inputs: {len(request.inputs)}")
     return "\n".join(lines)
 
 
@@ -221,7 +233,7 @@ def _build_contents(request: ImageRequest) -> list[types.PartUnionDict]:
     Raises RequestError for an input file that is missing or cannot be used.
     """
     contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
-    inputs = request.parsed_inputs
+    inputs = request.inputs
     if request.mask_edit is not None:
         contents.extend(mask_edit_parts(*request.mask_edit))
         inputs = inputs[1:]

@@ -7,15 +7,15 @@ What changed since 0.1.0.
 ### Added
 
 - Models `flash-lite`, `nb21` and `nb3`. `nb3` is the default; it needs a paid-tier API key.
-- `--image-size` (`1K` to `8K`, or exact `WIDTHxHEIGHT` pixels with `nb3`), `--thinking`, `--search`, `--transparent`, `--svg`, `--mask` and `--upscale`, and the panoramic aspect ratios `1:4`, `4:1`, `1:8` and `8:1`. Which models take which is in the README.
+- `--image-size` (`1K` to `8K`, or exact `WIDTHxHEIGHT` pixels with `nb3`) and `--thinking`, both in any case, `--search`, `--transparent`, `--svg`, `--mask` and `--upscale`, and the panoramic aspect ratios `1:4`, `4:1`, `1:8` and `8:1`. Which models take which is in the README.
 - JPEG output (`--format jpeg`).
 - Inputs other than images: PDFs, local videos and YouTube URLs. `--input` is the option's name now; `--image` still works.
 - HEIC and HEIF photos are accepted as inputs.
 - Authentication with Application Default Credentials through Vertex AI. An API key is also read from `GOOGLE_API_KEY` and `GEMINI_API_KEY`, after `GOOGLE_GENERATIVE_AI_API_KEY`.
 - `gemini-imageinfo` prints the options embedded in a saved PNG, and `python -m gemini_imagegen` runs the main command.
 - Python API: `ImageRequest` holds and checks the options of one run, and `generate(request)` sends it. Both it and `generate_image()` take `client=`, a `google.genai.Client` to send with.
-- The model table and the option lists can be imported from `gemini_imagegen`: `MODEL_SPECS`, `ModelSpec`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `MAX_INPUTS`, `SVG_IMAGE_SIZES` and `UPSCALE_IMAGE_SIZES`. The package is typed (`py.typed`).
-- A response that holds no image is warned about, one warning per response, with the reason the API gives: why the prompt was blocked, or why the model stopped.
+- The model table and the option lists can be imported from `gemini_imagegen`: `MODEL_SPECS`, `ModelSpec`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `MAX_INPUTS`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN` and `CUSTOM_DIMENSION_MAX`. So can `create_client()`, which builds the client `generate()` uses, its `REQUEST_TIMEOUT_SECONDS`, and the classes a request stores its inputs as (`ImageFile`, `PdfFile`, `VideoFile`, `YouTubeVideo`). The package is typed (`py.typed`).
+- A response that yields no image is warned about, one warning per response, with the reason the API gives: why the prompt was blocked, why the model stopped, or that it answered in words alone.
 
 ### Changed
 
@@ -30,8 +30,10 @@ What changed since 0.1.0.
 - An input is classified by its file name: `.pdf` is a PDF, eleven extensions are videos, any other file is opened as an image, and any URL but a YouTube one is refused.
 - A request fails after ten minutes instead of waiting for ever on a stalled connection.
 - A run never overwrites a file: two runs started in the same second get different names.
+- The output directory is created, and checked for being writable, before anything is sent, so an image is not generated only to have nowhere to go.
+- A wrong value for `--model`, `--aspect` or `--format` is reported like every other mistake in a request: one `Error:` line saying what the choices are, without the usage text.
 - `--file` is read as UTF-8.
-- `MODELS` is replaced by `MODEL_SPECS`, and `ASPECT_RATIOS` and `OUTPUT_FORMATS` are tuples.
+- `MODELS` is replaced by `MODEL_SPECS`, a read-only mapping, and `ASPECT_RATIOS` and `OUTPUT_FORMATS` are tuples.
 - `GOOGLE_GENAI_USE_VERTEXAI` forces Vertex AI when it is `true` or `1`, the values the SDK itself takes.
 
 ### Fixed

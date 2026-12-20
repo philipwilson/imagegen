@@ -126,6 +126,19 @@ def test_create_client_raises_when_no_credentials():
         client.create_client()
 
 
+def test_forcing_vertex_ai_without_adc_does_not_suggest_an_api_key(monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "a-key")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    with (
+        patch(
+            "google.auth.default",
+            side_effect=google.auth.exceptions.DefaultCredentialsError("missing"),
+        ),
+        pytest.raises(CredentialsError, match="GOOGLE_GENAI_USE_VERTEXAI asks for Vertex AI"),
+    ):
+        client.create_client()
+
+
 def test_create_client_raises_when_adc_missing_project():
     with (
         patch("google.auth.default", return_value=(object(), None)),

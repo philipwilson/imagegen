@@ -78,6 +78,12 @@ def create_client() -> genai.Client:
     try:
         credentials, adc_project = google.auth.default()
     except google.auth.exceptions.DefaultCredentialsError as e:
+        if use_vertex:
+            raise CredentialsError(
+                "GOOGLE_GENAI_USE_VERTEXAI asks for Vertex AI, but no Application Default "
+                "Credentials were found. Run `gcloud auth application-default login`, or "
+                "unset it to use an API key."
+            ) from e
         raise CredentialsError(
             f"No credentials found. Either set {API_KEY_VARIABLES[0]} "
             "(get a key at https://aistudio.google.com/apikey) or run "

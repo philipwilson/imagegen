@@ -13,7 +13,7 @@ from gemini_imagegen import (
     generate_image,
     models,
 )
-from tests.helpers import fake_client, image_part, mask_files, numbered, response
+from tests.helpers import blob_part, fake_client, image_part, mask_files, numbered, response
 
 
 def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api):
@@ -215,7 +215,7 @@ def test_number_sends_the_request_that_many_times(tmp_path, fake_api, caplog):
 def test_a_response_without_an_image_saves_nothing_and_warns(tmp_path, fake_api, caplog):
     fake_api([response()])
     assert generate(ImageRequest("a cat"), tmp_path) == []
-    assert "No image was returned: the model gave no reason." in caplog.text
+    assert "No image was saved: the model gave no reason." in caplog.text
 
 
 def test_a_blocked_prompt_is_reported_with_the_reason_the_api_gives(tmp_path, fake_api, caplog):
@@ -224,7 +224,7 @@ def test_a_blocked_prompt_is_reported_with_the_reason_the_api_gives(tmp_path, fa
     )
     fake_api([types.GenerateContentResponse(prompt_feedback=feedback)])
     assert generate(ImageRequest("a cat"), tmp_path) == []
-    expected = "No image was returned: the prompt was blocked (PROHIBITED_CONTENT): Not allowed."
+    expected = "No image was saved: the prompt was blocked (PROHIBITED_CONTENT): Not allowed."
     assert expected in caplog.text
 
 
@@ -232,10 +232,10 @@ def test_a_model_that_stops_early_is_reported_with_its_finish_reason(tmp_path, f
     stopped = types.Candidate(finish_reason=types.FinishReason.IMAGE_SAFETY)
     fake_api([types.GenerateContentResponse(candidates=[stopped])])
     assert generate(ImageRequest("a cat"), tmp_path) == []
-    assert "No image was returned: the model stopped (IMAGE_SAFETY)." in caplog.text
+    assert "No image was saved: the model stopped (IMAGE_SAFETY)." in caplog.text
 
 
-def test_a_model_that_answers_in_words_alone_gives_no_reason(tmp_path, fake_api, caplog):
+def test_a_model_that_answers_in_words_alone_is_reported_as_that(tmp_path, fake_api, caplog):
     words = types.Candidate(
         content=types.Content(parts=[types.Part(text="I cannot draw that.")]),
         finish_reason=types.FinishReason.STOP,
@@ -243,7 +243,38 @@ def test_a_model_that_answers_in_words_alone_gives_no_reason(tmp_path, fake_api,
     fake_api([types.GenerateContentResponse(candidates=[words])])
     assert generate(ImageRequest("a cat"), tmp_path) == []
     assert "Model response: I cannot draw that." in caplog.text
-    assert "No image was returned: the model gave no reason." in caplog.text
+    assert "No image was saved: the model answered in words alone." in caplog.text
+
+
+def test_a_returned_part_that_is_no_image_is_reported_as_that(tmp_path, fake_api, caplog):
+    fake_api([response(blob_part(b"junk"))])
+    assert generate(ImageRequest("a cat"), tmp_path) == []
+    expected = "No image was saved: what the model returned could not be read as an image."
+    assert expected in caplog.text
+
+
+def test_what_the_model_says_is_logged_but_not_what_it_thinks(tmp_path, fake_api, caplog):
+    parts = [
+        types.Part(thought=True, text="planning layout..."),
+        types.Part(text="Here is your square."),
+        types.Part(text=""),
+        image_part("blue"),
+    ]
+    fake_api([response(*parts)])
+    assert numbered(generate(ImageRequest("a square"), tmp_path)) == ["1.png"]
+    assert "planning layout" not in caplog.text
+    assert caplog.text.count("Model response:") == 1
+    assert "Model response: Here is your square." in caplog.text
+
+
+def test_nothing_is_sent_if_the_output_directory_cannot_be_written_to(tmp_path, fake_api):
+    calls = fake_api()
+    read_only = tmp_path / "read_only"
+    read_only.mkdir(mode=0o555)
+    with pytest.raises(GenerationError, match="Permission denied") as raised:
+        generate(ImageRequest("a cat"), read_only)
+    assert calls == []
+    assert raised.value.saved_files == []
 
 
 def test_each_response_without_an_image_is_warned_about(tmp_path, fake_api, caplog):
@@ -251,7 +282,7 @@ def test_each_response_without_an_image_is_warned_about(tmp_path, fake_api, capl
     saved = generate(ImageRequest("three suns", number=3), tmp_path)
     assert numbered(saved) == ["1.png", "2.png"]
     assert caplog.text.count("No image") == 1
-    assert "No image 2/3 was returned" in caplog.text
+    assert "No image 2/3 was saved" in caplog.text
 
 
 def test_generate_image_rejects_an_option_that_is_not_a_field():

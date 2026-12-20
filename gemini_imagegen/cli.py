@@ -8,7 +8,7 @@ command line or an unusable input file), 130 if interrupted.
 import argparse
 import logging
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -80,6 +80,15 @@ def _models(predicate: Callable[[ModelSpec], bool]) -> str:
     return ", ".join(models_supporting(predicate))
 
 
+def _one_of(choices: Iterable[str]) -> str:
+    """How an option's values are shown in the usage line: {a,b,c}.
+
+    The values are for ImageRequest to check, like every other rule, so that
+    a mistake is reported one way whichever option it is in.
+    """
+    return f"{{{','.join(choices)}}}"
+
+
 def _has_panoramic_ratios(spec: ModelSpec) -> bool:
     return set(PANORAMIC_ASPECT_RATIOS) <= set(spec.aspect_ratios)
 
@@ -131,12 +140,12 @@ Examples:
         ),
     )
     parser.add_argument(
-        "--model", "-m", choices=tuple(MODEL_SPECS), default=DEFAULT_MODEL, help=_model_help()
+        "--model", "-m", metavar=_one_of(MODEL_SPECS), default=DEFAULT_MODEL, help=_model_help()
     )
     parser.add_argument(
         "--aspect",
         "-a",
-        choices=ASPECT_RATIOS,
+        metavar=_one_of(ASPECT_RATIOS),
         help=(
             f"Aspect ratio. Default: {DEFAULT_ASPECT_RATIO}. Not combinable with a custom "
             f"WIDTHxHEIGHT --image-size. Panoramic ratios ({', '.join(PANORAMIC_ASPECT_RATIOS)}) "
@@ -154,7 +163,7 @@ Examples:
     )
     parser.add_argument(
         "--format",
-        choices=OUTPUT_FORMATS,
+        metavar=_one_of(OUTPUT_FORMATS),
         default=DEFAULT_OUTPUT_FORMAT,
         help=(
             f"Output format. Default: {DEFAULT_OUTPUT_FORMAT}. jpeg is not combinable with "
@@ -170,7 +179,7 @@ Examples:
     )
     parser.add_argument(
         "--image-size",
-        metavar=f"{{{','.join(IMAGE_SIZES)},WIDTHxHEIGHT}}",
+        metavar=_one_of((*IMAGE_SIZES, "WIDTHxHEIGHT")),
         help=(
             f"Output image size. 8K is supported by: {_models(lambda s: '8K' in s.image_sizes)}. "
             f"Custom WIDTHxHEIGHT pixel dimensions ({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} "
@@ -180,8 +189,7 @@ Examples:
     )
     parser.add_argument(
         "--thinking",
-        type=str.lower,
-        choices=THINKING_LEVELS,
+        metavar=_one_of(THINKING_LEVELS),
         help=(
             "Reasoning depth. "
             + "; ".join(

@@ -167,7 +167,7 @@ def test_save_parts_returns_how_many_files_it_saved(tmp_path):
     assert files.save_parts(None) == 0
 
 
-def test_thoughts_are_skipped_and_text_is_logged(tmp_path, caplog):
+def test_thoughts_and_text_are_not_saved(tmp_path):
     thought_image = blob_part(png_bytes("yellow"))
     thought_image.thought = True
     files = OutputFiles(tmp_path, "png", {})
@@ -181,9 +181,6 @@ def test_thoughts_are_skipped_and_text_is_logged(tmp_path, caplog):
         ]
     )
     assert numbered(files.saved) == ["1.png"]
-    assert "planning layout" not in caplog.text
-    assert caplog.text.count("Model response:") == 1
-    assert "Model response: Here is your square." in caplog.text
 
 
 @pytest.mark.usefixtures("stopped_clock")

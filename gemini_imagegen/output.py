@@ -2,6 +2,7 @@
 
 import io
 import logging
+import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
@@ -84,16 +85,9 @@ def stores_alpha(output_format: str) -> bool:
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
-    """(data, MIME type) of each image among a response's parts.
-
-    The model's thoughts are skipped, and anything it says is logged.
-    """
+    """(data, MIME type) of each image among a response's parts, the model's thoughts aside."""
     for part in parts or ():
-        if part.thought:
-            continue
-        if part.text:
-            log.info("Model response: %s", part.text)
-        elif part.inline_data is not None and part.inline_data.data is not None:
+        if not part.thought and part.inline_data is not None and part.inline_data.data is not None:
             yield part.inline_data.data, part.inline_data.mime_type or ""
 
 
@@ -122,6 +116,16 @@ class OutputFiles:
         self._attempt = 1
         self._count = 0
 
+    def prepare(self) -> None:
+        """Create the directory and make sure a file can be written into it.
+
+        Called before anything is sent, so that an image is not generated
+        only to have nowhere to go. Raises OSError if it cannot be written to.
+        """
+        self._directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=self._directory):
+            pass
+
     def save_parts(self, parts: Iterable[types.Part] | None) -> int:
         """Save every image in one response's parts; returns how many files that made.
 
@@ -130,7 +134,10 @@ class OutputFiles:
         readable image is skipped with a warning.
         """
         saved_before = len(self.saved)
-        # Whether the part before this one was an SVG, which makes a raster its preview.
+        # Whether the part before this one was an SVG, which makes a raster its
+        # preview. That order is the only one the API has been seen to use
+        # (December 2026); a raster that came first would be saved as an
+        # image of its own.
         after_svg = False
         for data, mime_type in _returned_images(parts):
             is_svg = mime_type.startswith(SVG_MIME_TYPE)

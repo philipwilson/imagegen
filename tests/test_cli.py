@@ -89,7 +89,7 @@ def test_custom_dimensions(generate):
 
 
 def test_malformed_image_size_is_a_usage_error(generate, capsys):
-    assert run(["A cat", "--image-size", "1024X768"]) == 2
+    assert run(["A cat", "--image-size", "1024*768"]) == 2
     assert "WIDTHxHEIGHT" in capsys.readouterr().err
     generate.assert_not_called()
 
@@ -161,6 +161,24 @@ def test_exit_status_is_1_when_nothing_was_saved(generate):
     assert run(["A cat"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ("--model", "Error: Unknown model 'nope'"),
+        ("--aspect", "Error: Aspect ratio 'nope' is not supported"),
+        ("--format", "Error: Unknown output format 'nope'"),
+        ("--thinking", "Error: Thinking level 'nope' is not supported"),
+        ("--image-size", "Error: Image size 'NOPE' is not supported"),
+    ],
+)
+def test_a_wrong_value_is_reported_the_same_way_for_every_option(generate, capsys, option, message):
+    assert run(["A cat", option, "nope"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(message)
+    assert "usage:" not in err
+    generate.assert_not_called()
+
+
 def test_invalid_option_is_a_usage_error_reported_without_generating(generate, capsys):
     assert run(["A cat", "--model", "pro", "--thinking", "minimal"]) == 2
     assert "Error: Thinking level 'minimal' is not supported" in capsys.readouterr().err
@@ -216,7 +234,7 @@ def test_progress_goes_to_stdout_and_warnings_to_stderr(fake_api, tmp_path, caps
     assert "  Model: gemini-3.1-flash-lite-image" in captured.out
     assert f"Saved: {tmp_path}" in captured.out
     assert "Saved 1 file(s)" in captured.out
-    assert captured.err == "Warning: No image 2/2 was returned: the model gave no reason.\n"
+    assert captured.err == "Warning: No image 2/2 was saved: the model gave no reason.\n"
 
 
 def test_package_runs_as_a_module():

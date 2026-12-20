@@ -8,6 +8,8 @@ import re
 import shlex
 import subprocess
 import sys
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -27,12 +29,13 @@ from gemini_imagegen import (
     SavedImage,
     __version__,
     cli,
+    core,
     info,
     settings,
 )
 from gemini_imagegen.inputs import ImageFile, YouTubeVideo
 from gemini_imagegen.records import record_of
-from tests.helpers import image_part, refuse_to_create, response
+from tests.helpers import image_part, mask_files, png_bytes, refuse_to_create, response
 
 
 def run(argv):
@@ -45,13 +48,22 @@ def run(argv):
 
 @pytest.fixture
 def generate(tmp_path):
-    """cli.generate replaced by a mock that reports one saved file."""
+    """A mock called as generate() is, once for each run the CLI sends.
+
+    It stands where the CLI makes its runs ready (cli.prepared), and
+    reports one saved file.
+    """
     result = GenerationResult((ResponseOutcome((SavedImage(tmp_path / "gemini_1.png"),)),))
-    with (
-        patch.object(cli, "generate", return_value=result) as mock,
-        # The client a sweep shares; one run makes none here.
-        patch.object(cli, "create_client", return_value=Mock(name="the sweep's client")),
-    ):
+    mock = Mock(name="generate", return_value=result)
+
+    @contextmanager
+    def prepared(requests, output_dir, *, sidecar, on_saved):
+        yield tuple(
+            partial(mock, request, output_dir, name=name, sidecar=sidecar, on_saved=on_saved)
+            for request, name in requests
+        )
+
+    with patch.object(cli, "prepared", prepared):
         yield mock
 
 
@@ -86,15 +98,13 @@ def test_options_become_a_request(generate, tmp_path):
         thinking_level="high",
         google_search=True,
     )
-    generate.assert_called_once_with(
-        request, tmp_path, name=None, sidecar=False, client=None, on_saved=None
-    )
+    generate.assert_called_once_with(request, tmp_path, name=None, sidecar=False, on_saved=None)
 
 
 def test_defaults_match_the_librarys(generate):
     assert run(["A cat"]) == 0
     generate.assert_called_once_with(
-        ImageRequest("A cat"), Path("output"), name=None, sidecar=False, client=None, on_saved=None
+        ImageRequest("A cat"), Path("output"), name=None, sidecar=False, on_saved=None
     )
 
 
@@ -425,8 +435,7 @@ def test_the_librarys_log_is_as_quiet_afterwards_as_it_was_before(fake_api, tmp_
 def test_a_request_that_cannot_be_sent_is_not_announced_as_under_way(tmp_path, capsys):
     assert run(["A cat", "-i", str(tmp_path / "nope.jpg")]) == cli.EXIT_USAGE
     captured = capsys.readouterr()
-    assert captured.out.startswith("Request: 1 image\n")
-    assert "Sending" not in captured.out
+    assert captured.out == ""
     assert "Error: Image not found" in captured.err
 
 
@@ -1191,31 +1200,10 @@ def test_a_name_with_a_null_in_it_is_a_usage_error(generate):
     generate.assert_not_called()
 
 
-def test_the_runs_of_a_sweep_share_one_client(generate):
-    assert run(["A cat", "--sweep", "temperature=0.5,1.5"]) == 0
-    cli.create_client.assert_called_once_with()  # type: ignore[attr-defined]
-    shared = cli.create_client.return_value  # type: ignore[attr-defined]
-    assert [call.kwargs["client"] for call in generate.call_args_list] == [shared, shared]
-    shared.close.assert_called_once_with()
-
-
-def test_one_run_leaves_the_client_to_generate(generate):
-    assert run(["A cat"]) == 0
-    cli.create_client.assert_not_called()  # type: ignore[attr-defined]
-    assert generate.call_args.kwargs["client"] is None
-
-
 @pytest.mark.usefixtures("generate")
 def test_a_sweep_says_how_much_it_will_ask_for_before_it_asks(capsys):
     assert run(["A cat", "-n", "3", "--sweep", "model=pro,nb3"]) == 0
     assert capsys.readouterr().out.startswith("Sweep: 2 runs, 6 requests\nSweep 1/2: model=pro\n")
-
-
-def test_a_sweep_without_credentials_sends_nothing(generate, capsys):
-    cli.create_client.side_effect = CredentialsError("No credentials found.")  # type: ignore[attr-defined]
-    assert run(["A cat", "--sweep", "temperature=0.5,1.5"]) == cli.EXIT_FAILED
-    assert "Error: No credentials found." in capsys.readouterr().err
-    generate.assert_not_called()
 
 
 def test_a_failed_run_is_kept_when_reporting_it_is_interrupted(
@@ -1243,3 +1231,68 @@ def test_a_failed_run_is_kept_when_reporting_it_is_interrupted(
     assert document["error"] == "request failed"
     assert image.exists()
     assert sidecar.exists()
+
+
+def test_a_sweep_whose_names_do_not_all_fit_sends_nothing(fake_api, tmp_path, capsys):
+    calls = fake_api()
+    argv = ["A cat", "--name", "a" * 238, "--sweep", "model=pro,flash-lite", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_USAGE
+    assert "Cannot write to the output directory" in capsys.readouterr().err
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_sweep_reads_its_input_once(fake_api, tmp_path):
+    calls = fake_api()
+    source = tmp_path / "in.png"
+    source.write_bytes(png_bytes())
+    argv = ["A cat", "-i", str(source), "--sweep", "temperature=0.2,0.8", "-o", str(tmp_path)]
+    assert run(argv) == 0
+    first, second = (call["contents"][1] for call in calls)
+    assert first is second
+
+
+def test_a_sweep_without_credentials_sends_nothing(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(core, "create_client", Mock(side_effect=CredentialsError("None found.")))
+    argv = ["A cat", "--sweep", "temperature=0.5,1.5", "-o", str(tmp_path / "out")]
+    assert run(argv) == cli.EXIT_FAILED
+    assert "Error: None found." in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_an_output_directory_from_the_config_file_with_a_null_in_it_is_a_usage_error(
+    fake_api, config_home, capsys
+):
+    calls = fake_api()
+    config_home.parent.mkdir(parents=True)
+    # TOML's own spelling of a null character, which a path cannot hold.
+    null = chr(92) + "u0000"
+    config_home.write_text(f'output-dir = "here{null}dir"\n', encoding="utf-8")
+    assert run(["A cat", "--json"]) == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert "null character" in json.loads(captured.out)["error"]
+    assert calls == []
+
+
+def test_like_leaves_the_shape_of_a_mask_edit_to_its_input_whatever_the_config_says(
+    generate, tmp_path, config_home
+):
+    config_home.parent.mkdir(parents=True)
+    config_home.write_text('aspect = "16:9"\n', encoding="utf-8")
+    base, mask = mask_files(tmp_path)
+    image = tmp_path / "edited.png"
+    pnginfo = PngInfo()
+    for key, value in ImageRequest("Add a balloon", inputs=[base], mask=mask).metadata().items():
+        pnginfo.add_text(key, value)
+    Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
+    assert run(["--like", str(image), "-i", str(base), "--mask", str(mask)]) == 0
+    assert sent(generate).effective_aspect_ratio is None
+
+
+def test_a_sweep_whose_last_images_name_would_not_fit_sends_nothing(fake_api, tmp_path, capsys):
+    calls = fake_api()
+    argv = ["A cat", "--name", "a" * 242, "--sweep", "temperature=0.1,0.2", "-n", "1000"]
+    assert run([*argv, "--format", "webp", "-o", str(tmp_path)]) == cli.EXIT_USAGE
+    assert "Cannot write to the output directory" in capsys.readouterr().err
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []

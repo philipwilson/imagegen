@@ -180,7 +180,7 @@ Without `--quiet` or `--json`, the command first prints what the request asks fo
 
 Standard output carries the progress of the run; warnings and errors always go to standard error. Two options make the output something a program can read:
 
-- `--quiet` prints only the path of each file, as soon as it is saved, one to a line: `gemini-imagegen -q "A tin robot" | xargs open`. A run that is interrupted has already printed what it saved.
+- `--quiet` prints only the path of each file, as soon as it and its sidecar are saved, one to a line: `gemini-imagegen -q "A tin robot" | xargs open`. With `--sidecar` a path is printed once its sidecar is there, so a run that is interrupted between the two has saved an image it did not print; `--json` accounts for everything a run saved, however it ended.
 - `--json` prints one JSON document when the command ends. Its `files` are the paths saved; `runs` has one entry for the request (one for each combination of a sweep), with that run's `files`, the `sidecars` that were written beside them, the values its `sweep` gave it, its `responses`, each with its `images` (the `path` of each, with its `preview` and its `sidecar`, or `null`), the `text` the model said and the `no_image_reason` if it held no image, and its `error`, the message if it failed and `null` if not; the document's own `error` is the first error there was, or `null`. It is printed for a command that failed or was interrupted too, with what was saved and said before that, and for a command line that could not be understood, with no runs.
 
 ### Sweeps
@@ -192,7 +192,7 @@ gemini-imagegen --sweep model=pro,nb3 --sweep temperature=0.5,1.5 --name boat "A
 # boat_pro_0.5_1.jpg  boat_pro_1.5_1.jpg  boat_nb3_0.5_1.jpg  boat_nb3_1.5_1.jpg
 ```
 
-`OPTION` is `model`, `aspect`, `format`, `image-size`, `thinking` or `temperature`. Each run's files are named for its values, after `--name` or after one `gemini_<date>_<time>` for the whole sweep. Every combination is checked before any request is sent, so one the model cannot do costs nothing; so is a value listed twice, and an option that is both swept and given. The sweep then says how much it is about to ask for (`Sweep: 4 runs, 4 requests`) before it sends the first. A run that fails does not stop the ones after it: each failure is reported, and the command exits with status 1.
+`OPTION` is `model`, `aspect`, `format`, `image-size`, `thinking` or `temperature`. Each run's files are named for its values, after `--name` or after one `gemini_<date>_<time>` for the whole sweep. Every combination is checked before any request is sent, so one the model cannot do costs nothing; so is a value listed twice, and an option that is both swept and given. The sweep then says how much it is about to ask for (`Sweep: 4 runs, 4 requests`) before it sends the first. Each input file is read once, before the first request, so every run sends the same bytes. Every run's file name is claimed then too, and the directory is asked whether it has room for the name of the last image the run asks for; a response that holds more images than were asked for can still run past that. A run that fails does not stop the ones after it: each failure is reported, and the command exits with status 1.
 
 ### Config file
 

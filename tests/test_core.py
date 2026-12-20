@@ -615,3 +615,154 @@ def test_a_validation_error_that_is_not_the_responses_keeps_its_traceback(fake_a
     fake_api([raised.value])
     with pytest.raises(ValidationError):
         generate(ImageRequest("A cat"), tmp_path)
+
+
+def test_several_requests_share_one_client_which_is_closed_once(tmp_path, monkeypatch):
+    client, calls = fake_client()
+    monkeypatch.setattr(core, "create_client", Mock(return_value=client))
+    requests = [(ImageRequest("a cat", temperature=t), f"cat_{t}") for t in (0.5, 1.5)]
+    with core.prepared(requests, tmp_path) as sends:
+        files = [send().files for send in sends]
+        assert client.closed == 0
+    core.create_client.assert_called_once_with()  # type: ignore[attr-defined]
+    assert client.closed == 1
+    assert [call["config"].temperature for call in calls] == [0.5, 1.5]
+    assert files == [(tmp_path / "cat_0.5_1.jpg",), (tmp_path / "cat_1.5_1.jpg",)]
+
+
+def test_requests_prepared_together_send_the_same_bytes_of_a_file(tmp_path, fake_api):
+    calls = fake_api()
+    source = tmp_path / "in.png"
+    source.write_bytes(png_bytes("red"))
+    requests = [(ImageRequest("a cat", inputs=[source], temperature=t), None) for t in (0.2, 0.8)]
+    with core.prepared(requests, tmp_path / "out") as (first, second):
+        first()
+        source.write_bytes(png_bytes("blue"))
+        second()
+    sent = [call["contents"][1].inline_data.data for call in calls]
+    assert sent == [png_bytes("red"), png_bytes("red")]
+
+
+def test_a_file_several_requests_name_is_read_once(tmp_path, fake_api, monkeypatch):
+    fake_api()
+    source = tmp_path / "in.png"
+    source.write_bytes(png_bytes())
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def counted(self: Path) -> bytes:
+        reads.append(self)
+        return read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counted)
+    requests = [(ImageRequest("a cat", inputs=[source], temperature=t), None) for t in (0.2, 0.8)]
+    with core.prepared(requests, tmp_path / "out"):
+        pass
+    assert reads == [source]
+
+
+def test_a_name_that_cannot_be_claimed_stops_every_request_before_any_is_sent(tmp_path, fake_api):
+    calls = fake_api()
+    # Too long for a file name once the second request's part is added to it.
+    requests = [
+        (ImageRequest("a cat"), "a" * 238 + "_pro"),
+        (ImageRequest("a cat", temperature=1.0), "a" * 238 + "_flash-lite"),
+    ]
+    with pytest.raises(RequestError, match="Cannot write to the output directory"):
+        core.prepared(requests, tmp_path).__enter__()
+    assert calls == []
+    # The first request's claim went with the second's failure.
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure", [OSError("socket gone"), errors.ServerError(500, {})])
+def test_a_client_that_fails_to_close_does_not_replace_what_the_run_came_to(
+    tmp_path, monkeypatch, caplog, failure
+):
+    client, _ = fake_client([response(image_part()), OSError("request failed")])
+    client.close = Mock(side_effect=failure)
+    monkeypatch.setattr(core, "create_client", lambda: client)
+    result = generate(ImageRequest("a cat"), tmp_path, name="cat")
+    assert result.files == (tmp_path / "cat_1.png",)
+    assert "Could not close the connection to the API" in caplog.text
+    with pytest.raises(GenerationError, match="request failed"):
+        generate(ImageRequest("a cat"), tmp_path)
+
+
+def test_an_interrupt_survives_a_client_that_fails_to_close(tmp_path, monkeypatch):
+    client, _ = fake_client([response(image_part()), KeyboardInterrupt()])
+    client.close = Mock(side_effect=OSError("socket gone"))
+    monkeypatch.setattr(core, "create_client", lambda: client)
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
+    assert stopped.value.result.files == (tmp_path / "cat_1.png",)
+
+
+def test_a_bug_in_closing_the_client_is_not_hidden(tmp_path, monkeypatch):
+    client, _ = fake_client()
+    client.close = Mock(side_effect=TypeError("a bug"))
+    monkeypatch.setattr(core, "create_client", lambda: client)
+    with pytest.raises(TypeError, match="a bug"):
+        generate(ImageRequest("a cat"), tmp_path)
+
+
+def test_an_output_directory_with_a_null_in_its_name_is_a_request_error(fake_api):
+    calls = fake_api()
+    with pytest.raises(RequestError, match="null character"):
+        generate(ImageRequest("a cat"), "here\0dir")
+    assert calls == []
+
+
+def test_text_that_is_not_unicode_is_a_request_error():
+    half_a_pair = chr(0xD800)
+    with pytest.raises(RequestError, match="prompt holds text that is not valid Unicode") as e:
+        ImageRequest(f"a cat{half_a_pair}")
+    assert e.value.options == ("prompt",)
+
+
+def test_a_record_that_cannot_be_written_as_text_is_a_request_error(
+    tmp_path, fake_api, monkeypatch
+):
+    calls = fake_api()
+    # A path the disk holds as bytes that are not text comes out of Python like this.
+    monkeypatch.setattr(core, "record_of", lambda _request: {"mask": f"/tmp/{chr(0xDC80)}.png"})
+    with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
+        generate(ImageRequest("a cat"), tmp_path, sidecar=True)
+    assert calls == []
+
+
+def test_a_file_used_twice_in_one_request_is_read_once(tmp_path, fake_api, monkeypatch):
+    calls = fake_api()
+    base, mask = mask_files(tmp_path)
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def counted(self: Path) -> bytes:
+        reads.append(self)
+        return read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counted)
+    # The image the mask edit changes, and the same file again as a reference.
+    request = ImageRequest("Add a balloon", inputs=[base, base], mask=mask)
+    generate(request, tmp_path / "out")
+    assert reads == [base, mask]
+    _, edited, _, reference = calls[0]["contents"]
+    assert edited.inline_data.data == reference.inline_data.data
+
+
+def test_an_upscale_needs_room_for_an_image_of_each_input(tmp_path, fake_api):
+    calls = fake_api()
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(png_bytes())
+    # One request, but an image and a sidecar for every input: NAME_1000.json is too long.
+    request = ImageRequest(inputs=[photo] * 1000, upscale=True, image_size="4K")
+    with pytest.raises(RequestError, match="Cannot write to the output directory"):
+        generate(request, tmp_path / "out", name="a" * 246, sidecar=True)
+    assert calls == []
+    assert list((tmp_path / "out").iterdir()) == []
+    generate(
+        ImageRequest(inputs=[photo] * 999, upscale=True, image_size="4K"),
+        tmp_path / "out",
+        name="a" * 246,
+    )
+    assert len(calls) == 1

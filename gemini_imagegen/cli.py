@@ -20,17 +20,16 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, NoReturn
 
 from dotenv import dotenv_values, find_dotenv
-from google import genai
 
 from . import __version__
-from .client import API_KEY_VARIABLES, create_client
-from .core import DEFAULT_OUTPUT_DIR, generate
+from .client import API_KEY_VARIABLES
+from .core import DEFAULT_OUTPUT_DIR, prepared
 from .errors import GenerationError, GenerationInterrupted, ImagegenError, RequestError
 from .formats import OUTPUT_FORMATS, carries_metadata, stores_alpha
 from .inputs import YouTubeVideo
@@ -53,7 +52,7 @@ from .request import (
     ImageRequest,
 )
 from .result import GenerationResult
-from .settings import SWEPT, UNSETTABLE, Option, Plan, Run, listed, names_of, planned
+from .settings import SWEPT, UNSETTABLE, Option, Run, listed, names_of, planned
 
 __all__ = ["build_parser", "main"]
 
@@ -707,22 +706,31 @@ def _run(arguments: Sequence[str]) -> int:
         plan = planned(given, options)
         for notice in plan.notices:
             print(notice, file=sys.stderr)
-        is_sweep = len(plan.runs) > 1
-        if is_sweep and progress:
+        if len(plan.runs) > 1 and progress:
             # How much is about to be asked for, before any of it is.
             requests = sum(run.request.number for run in plan.runs)
             _say(f"Sweep: {len(plan.runs)} runs, {_counted(requests, 'request')}")
         with ExitStack() as stack:
             stack.enter_context(_library_log_sent_to(_Console(progress=progress)))
-            # The runs of a sweep share a client; one run leaves generate() to make its own.
-            client = stack.enter_context(closing(create_client())) if is_sweep else None
-            for number, run in enumerate(plan.runs, start=1):
+            # Every run is made ready before the first is sent: see prepared().
+            sends = stack.enter_context(
+                prepared(
+                    [(run.request, run.name) for run in plan.runs],
+                    plan.output_dir,
+                    sidecar=plan.sidecar,
+                    on_saved=_say if quiet else None,
+                )
+            )
+            for number, (run, send) in enumerate(zip(plan.runs, sends, strict=True), start=1):
                 if progress:
                     if run.swept:
                         _say(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
                     _say(_summary(run.request))
+                # A run that fails is not the end of the command: the next may fare better.
                 try:
-                    outcome = _execute(run, plan, client, _say if quiet else None)
+                    outcome = _RunOutcome(run, send())
+                except GenerationError as e:
+                    outcome = _RunOutcome(run, e.result, str(e))
                 except GenerationInterrupted as e:
                     outcomes.append(_RunOutcome(run, e.result, "Interrupted"))
                     raise
@@ -756,32 +764,6 @@ def _run(arguments: Sequence[str]) -> int:
     if progress:
         _say(f"\nSaved {_counted(saved, 'file')}")
     return 0
-
-
-def _execute(
-    run: Run,
-    plan: Plan,
-    client: genai.Client | None,
-    on_saved: Callable[[Path], None] | None,
-) -> _RunOutcome:
-    """Send run's request; returns what it came to, a failure included.
-
-    A run that fails is not the end of the command: the next one may fare
-    better. What generate() raises before anything is sent is raised here
-    too, and so is an interrupt.
-    """
-    try:
-        result = generate(
-            run.request,
-            plan.output_dir,
-            name=run.name,
-            sidecar=plan.sidecar,
-            client=client,
-            on_saved=on_saved,
-        )
-    except GenerationError as e:
-        return _RunOutcome(run, e.result, str(e))
-    return _RunOutcome(run, result)
 
 
 def _report_failure(outcome: _RunOutcome, progress: bool) -> None:

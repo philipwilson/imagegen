@@ -4,6 +4,7 @@ import io
 import logging
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -11,8 +12,15 @@ from pathlib import Path
 from google.genai import types
 from PIL import Image
 
-from ._images import UNREADABLE_IMAGE
-from .formats import FALLBACK_FORMAT, Format, format_named, format_of, media_type
+from ._images import UNREADABLE_IMAGE, upright
+from .formats import (
+    FALLBACK_FORMAT,
+    OUTPUT_FORMATS,
+    Format,
+    format_named,
+    format_of,
+    media_type,
+)
 from .records import SIDECAR_SUFFIX, sidecar_bytes
 from .result import SavedImage
 
@@ -23,6 +31,11 @@ log = logging.getLogger(__name__)
 _SVG_MIME_TYPE = "image/svg+xml"
 # What an SVG is saved under, by which a saved file is known to be one.
 SVG_SUFFIX = ".svg"
+# The longest ending a run's file can have: the room a name must leave.
+_LONGEST_SUFFIX = max(
+    (SVG_SUFFIX, SIDECAR_SUFFIX, *(f".{format_named(name).extension}" for name in OUTPUT_FORMATS)),
+    key=len,
+)
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
@@ -78,7 +91,9 @@ def _converted(data: bytes, target: Format, metadata: Mapping[str, str]) -> tupl
 
     Raises what Pillow does for data it cannot read.
     """
-    with Image.open(io.BytesIO(data)) as image:
+    with Image.open(io.BytesIO(data)) as stored:
+        # The copy has no EXIF data, so it is turned the way the original is displayed.
+        image = upright(stored)
         if target.max_side is not None and max(image.size) > target.max_side:
             # Never lose a generated image to an encoder limit.
             log.warning(
@@ -125,12 +140,19 @@ class OutputFiles:
     the object in a with statement. A run that is killed leaves it behind,
     which costs later runs of that name a suffix and nothing else.
 
+    expected is how many images the run is likely to save. The directory is
+    asked, as the name is claimed, whether it takes a file name as long as
+    the last of that many would have; OSError if it does not. A run can
+    still save more than expected, since one response can hold several
+    images, and a name that only just fits can fail then.
+
     output_format is one of OUTPUT_FORMATS to convert every image to, or None
     to save each one as the model returned it; metadata is what a format that
     records the request's options is given to record. record, if given, is
     written beside each image as a sidecar, <name>_<number>.json; an SVG and
     its preview share one. on_saved is called with the path of each image
-    file, previews included, as soon as it is written.
+    file, previews included, once it and its sidecar are written: a caller
+    told of an image finds the whole of it there.
     """
 
     def __init__(
@@ -140,6 +162,7 @@ class OutputFiles:
         metadata: Mapping[str, str],
         *,
         name: str | None = None,
+        expected: int = 1,
         record: Mapping[str, object] | None = None,
         started: datetime | None = None,
         on_saved: Callable[[Path], None] | None = None,
@@ -152,7 +175,10 @@ class OutputFiles:
         self._on_saved = on_saved
         self._images: list[SavedImage] = []
         self._count = 0
-        self._name, self._claim = self._claimed(timed_name(started) if name is None else name)
+        self._claim: Path | None
+        self._name, self._claim = self._claimed(
+            timed_name(started) if name is None else name, expected
+        )
 
     def __enter__(self) -> "OutputFiles":
         return self
@@ -165,14 +191,21 @@ class OutputFiles:
 
         A claim that cannot be removed is warned about and left: it costs a
         later run a suffix, which is no reason to lose what this run came to.
+        Closing again does nothing: by then the name may be another run's.
         """
+        claim, self._claim = self._claim, None
+        if claim is None:
+            return
         try:
-            self._claim.unlink(missing_ok=True)
+            claim.unlink(missing_ok=True)
         except OSError as e:
-            log.warning("Could not remove %s: %s.", self._claim, e.strerror or e)
+            log.warning("Could not remove %s: %s.", claim, e.strerror or e)
 
-    def _claimed(self, name: str) -> tuple[str, Path]:
+    def _claimed(self, name: str, expected: int) -> tuple[str, Path]:
         """The first of name, name-2, name-3... that is free, and the file that claims it.
+
+        Raises OSError if the directory has no room for the names of
+        expected images under the one claimed.
 
         The claim is created exclusively, so of two runs that want a name at
         the same moment only one gets it. A name with files under it is
@@ -193,12 +226,35 @@ class OutputFiles:
             # the sidecar of sun_1.png too. Where it does not, this costs a
             # suffix that was not needed, and nothing else.
             prefix = _as_compared(f"{run}_")
-            if any(
-                _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
-            ):
+            try:
+                taken = any(
+                    _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
+                )
+                if not taken:
+                    self._check_room_for(f"{run}_{expected}{_LONGEST_SUFFIX}")
+            except BaseException:  # an interrupt too; it is raised again
+                # Nothing holds the claim yet, so nothing else would give it up.
+                with suppress(OSError):
+                    claim.unlink(missing_ok=True)
+                raise
+            if taken:
                 claim.unlink()
                 continue
             return run, claim
+
+    def _check_room_for(self, file_name: str) -> None:
+        """Raise OSError unless the directory takes a file name as long as file_name.
+
+        How long a name may be, and whether in bytes or in characters, is
+        the disk's to say, so it is asked: with a hidden file whose name is
+        file_name's, a dot in place of its last character.
+        """
+        probe = self._directory / f".{file_name[:-1]}"
+        try:
+            probe.open("x").close()
+        except FileExistsError:
+            return  # left by a run that was killed; it fits
+        probe.unlink()
 
     @property
     def count(self) -> int:
@@ -250,14 +306,19 @@ class OutputFiles:
                 self._save_image(*file)
 
     def _save_image(self, suffix: str, data: bytes) -> None:
-        """Write the next image, and its sidecar if the run keeps them."""
+        """Write the next image, and its sidecar if the run keeps them.
+
+        The image is among images as soon as it is written, and announced
+        only when its sidecar is too.
+        """
         self._count += 1
         self._images.append(SavedImage(self._create(suffix, data)))
-        self._announce(self._images[-1].path)
         if self._sidecar is not None:
             sidecar = self._create(SIDECAR_SUFFIX, self._sidecar)
             self._images[-1] = replace(self._images[-1], sidecar=sidecar)
-            log.info("Recorded: %s", sidecar)
+        self._announce(self._images[-1].path)
+        if self._images[-1].sidecar is not None:
+            log.info("Recorded: %s", self._images[-1].sidecar)
 
     def _announce(self, path: Path, note: str = "") -> None:
         log.info("Saved: %s%s", path, note)

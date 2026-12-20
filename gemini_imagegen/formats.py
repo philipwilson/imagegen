@@ -46,14 +46,26 @@ def _encode_png(image: Image.Image, metadata: Mapping[str, str]) -> bytes:
     return _saved(image, "PNG", pnginfo=pnginfo)
 
 
+def _marks_a_colour_transparent(image: Image.Image) -> bool:
+    """Whether image has transparency without an alpha channel.
+
+    A PNG can mark one colour of an RGB or grey image, or entries of a
+    palette, as transparent. Pillow's PNG writer keeps the mark; its WebP and
+    JPEG writers drop it, and what was transparent comes out in that colour.
+    """
+    return "transparency" in image.info
+
+
 def _encode_webp(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
-    return _saved(image, "WEBP", icc_profile=image.info.get("icc_profile"), quality=_WEBP_QUALITY)
+    icc_profile = image.info.get("icc_profile")
+    if _marks_a_colour_transparent(image):
+        image = image.convert("RGBA")
+    return _saved(image, "WEBP", icc_profile=icc_profile, quality=_WEBP_QUALITY)
 
 
 def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
     icc_profile = image.info.get("icc_profile")
-    # A PNG can mark one colour of an RGB or grey image as transparent.
-    if image.mode not in ("RGB", "L") or "transparency" in image.info:
+    if image.mode not in ("RGB", "L") or _marks_a_colour_transparent(image):
         # JPEG has no alpha channel, so what is transparent is shown on white.
         rgba = image.convert("RGBA")
         image = Image.new("RGB", rgba.size, "white")

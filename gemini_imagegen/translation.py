@@ -4,8 +4,12 @@ Nothing here sends anything or writes a file: core.py does both, with what
 these functions build and read.
 """
 
+from collections.abc import Callable
+from pathlib import Path
+
 from google.genai import types
 
+from .inputs import Input
 from .parts import input_part, mask_edit_parts
 from .request import ImageRequest
 
@@ -51,17 +55,23 @@ def build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateCont
     return config
 
 
-def build_contents(request: ImageRequest) -> list[types.PartUnionDict]:
+def build_contents(
+    request: ImageRequest,
+    read_input: Callable[[Input], types.Part] = input_part,
+    read_mask_edit: Callable[[Path, Path], tuple[types.Part, types.Part]] = mask_edit_parts,
+) -> list[types.PartUnionDict]:
     """The prompt (none when upscaling) followed by the inputs, read from their files.
 
+    read_input and read_mask_edit do the reading; a caller with several
+    requests over the same files passes ones that remember what they read.
     Raises RequestError for an input file that is missing or cannot be used.
     """
     contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
     inputs = request.inputs
     if request.mask_edit is not None:
-        contents.extend(mask_edit_parts(*request.mask_edit))
+        contents.extend(read_mask_edit(*request.mask_edit))
         inputs = inputs[1:]
-    contents.extend(input_part(item) for item in inputs)
+    contents.extend(read_input(item) for item in inputs)
     return contents
 
 

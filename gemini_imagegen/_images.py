@@ -2,9 +2,12 @@
 
 import struct
 
-from PIL import Image
+from PIL import Image, ImageOps
 
-__all__ = ["UNREADABLE_IMAGE"]
+__all__ = ["UNREADABLE_IMAGE", "upright"]
+
+# The EXIF tag saying how a photo is to be turned for display; 1 is as stored.
+_EXIF_ORIENTATION = 0x0112
 
 # What Pillow raises for data it cannot open or decode as an image. Its
 # decoders report a damaged file in more ways than OSError: a broken PNG chunk
@@ -23,3 +26,14 @@ UNREADABLE_IMAGE = (
     NotImplementedError,
     Image.DecompressionBombError,
 )
+
+
+def upright(image: Image.Image) -> Image.Image:
+    """image turned the way its EXIF orientation says to display it.
+
+    For a copy that is to carry no EXIF data. An image stored the way it is
+    displayed is returned as it is, not copied.
+    """
+    if image.getexif().get(_EXIF_ORIENTATION, 1) == 1:
+        return image
+    return ImageOps.exif_transpose(image) or image  # older Pillow declares it may give None

@@ -19,8 +19,9 @@ What a run did is in what generate() returns or raises, never only in the log.
 
 import json
 import logging
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack, closing
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+from functools import cache, partial
 from pathlib import Path
 from time import sleep
 from typing import Unpack
@@ -30,7 +31,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import ValidationError
 
-from .client import CLIENT_ERRORS, create_client
+from .client import CLIENT_ERRORS, closed_afterwards, create_client
 from .errors import (
     GenerationError,
     GenerationInterrupted,
@@ -38,12 +39,13 @@ from .errors import (
     UnreadableResponseError,
 )
 from .output import SVG_SUFFIX, OutputFiles
+from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageOptions, ImageRequest
 from .result import GenerationResult, ResponseOutcome
 from .translation import build_config, build_contents, no_image_reason, response_text
 
-__all__ = ["DEFAULT_OUTPUT_DIR", "check_name", "generate", "generate_image"]
+__all__ = ["DEFAULT_OUTPUT_DIR", "check_name", "generate", "generate_image", "prepared"]
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +93,7 @@ def generate(
     result names its sidecar.
 
     on_saved is called with the path of each image file, previews included,
-    as soon as it is written: a way to follow a long run.
+    once it and its sidecar are written: a way to follow a long run.
 
     client is the genai client to send it with, for a caller that has one or
     sends many requests. Left out, one is created from the environment (see
@@ -113,16 +115,55 @@ def generate(
         GenerationInterrupted: the run was interrupted (it is a
             KeyboardInterrupt); its result is what the run came to before that.
     """
-    check_name(name)
-    contents = build_contents(request)
+    with prepared(
+        [(request, name)], output_dir, sidecar=sidecar, client=client, on_saved=on_saved
+    ) as (send,):
+        return send()
+
+
+@contextmanager
+def prepared(
+    requests: Sequence[tuple[ImageRequest, str | None]],
+    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+    *,
+    sidecar: bool = False,
+    client: genai.Client | None = None,
+    on_saved: Callable[[Path], None] | None = None,
+) -> Iterator[tuple[Callable[[], GenerationResult], ...]]:
+    """Several requests made ready, each with its files' name: a function to send each.
+
+    Each function sends its request as generate() does, and returns or
+    raises what generate() does once something is sent. The other arguments
+    are generate()'s.
+
+    What can be known to fail is known before the block starts, and so
+    before anything is sent. In order: every input file is read, once
+    however many requests name it and whatever they use it as, so that all
+    of them send the same bytes; the client is made, if none is given; and
+    each request's name is claimed in output_dir, with room for the names of
+    as many images as it asks for (see OutputFiles). After the block the
+    claims are given up and a client made here is closed.
+
+    Raises RequestError and CredentialsError as generate() does.
+    """
+    directory = Path(output_dir)
+    if "\0" in str(directory):
+        raise RequestError("The output directory's name cannot hold a null character")
+    for _, name in requests:
+        check_name(name)
+    # A file is read once whatever is made of it, and each thing made of it is made once.
+    read = reading_once()
+    read_input = cache(partial(input_part, read=read))
+    read_mask_edit = cache(partial(mask_edit_parts, read=read))
+    contents = [build_contents(request, read_input, read_mask_edit) for request, _ in requests]
     with ExitStack() as stack:
         if client is None:
-            client = stack.enter_context(closing(create_client()))
-        record = record_of(request) if sidecar else None
-        files = stack.enter_context(
-            _output_files(request, Path(output_dir), name, record, on_saved)
-        )
-        return _send(request, contents, client, files)
+            client = stack.enter_context(closed_afterwards(create_client()))
+        sends = []
+        for (request, name), content in zip(requests, contents, strict=True):
+            files = stack.enter_context(_output_files(request, directory, name, sidecar, on_saved))
+            sends.append(partial(_send, request, content, client, files))
+        yield tuple(sends)
 
 
 def generate_image(
@@ -165,7 +206,7 @@ def _output_files(
     request: ImageRequest,
     directory: Path,
     name: str | None,
-    record: Mapping[str, object] | None,
+    sidecar: bool,
     on_saved: Callable[[Path], None] | None,
 ) -> OutputFiles:
     """Where the run's images go, once the directory is known to take them.
@@ -179,13 +220,18 @@ def _output_files(
             request.output_format,
             request.metadata(),
             name=name,
-            record=record,
+            # An upscale is one request that returns an image for each input.
+            expected=len(request.inputs) if request.upscale else request.number,
+            record=record_of(request) if sidecar else None,
             on_saved=on_saved,
         )
     except OSError as e:
         raise RequestError(
             f"Cannot write to the output directory {directory}: {e.strerror or e}"
         ) from e
+    except UnicodeEncodeError as e:
+        # A path the disk holds as bytes that are not text, which JSON cannot hold.
+        raise RequestError(f"The request cannot be recorded in a sidecar: {e}") from e
 
 
 def _send(

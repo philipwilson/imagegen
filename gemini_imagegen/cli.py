@@ -1,26 +1,23 @@
 """Command-line interface for Gemini image generation.
 
-Exit status: 0 if at least one file was saved, 1 if the run failed or saved
-nothing, 2 for a request that could not be sent as written (a mistake on the
-command line or in the config file, an unusable input file or an output
-directory that cannot be written to), 130 if interrupted.
+Exit status: 0 if every request was answered and at least one file was saved,
+1 if a request failed or nothing was saved, 2 for a command that could not be
+run as written (a mistake on the command line or in the config file, an
+unusable input file or an output directory that cannot be written to), 130 if
+interrupted.
 
 Standard output carries the progress of the run, or with --quiet only the
-paths of the files saved, or with --json one JSON document; warnings and
-errors always go to standard error.
+path of each file as it is saved, or with --json one JSON document; warnings
+and errors always go to standard error.
 
-An option's value is the one given on the command line, else the one recorded
-with the image named by --like, else the config file's, else the default.
+Where an option gets its value, and the requests a command makes, are for
+settings.py.
 """
 
 import argparse
-import itertools
 import json
 import logging
-import os
-import re
 import sys
-import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
@@ -44,21 +41,19 @@ from .models import (
     ModelSpec,
     models_supporting,
 )
-from .output import timed_name
-from .records import read_record
+from .output import SAVED_FILE
+from .records import sidecar_of
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
     DEFAULT_ASPECT_RATIO,
     UPSCALE_IMAGE_SIZES,
-    ImageOptions,
     ImageRequest,
-    custom_dimensions_of,
-    options_from_record,
 )
-from .result import GenerationResult
+from .result import ResponseOutcome
+from .settings import SWEPT, UNSETTABLE, Run, listed, long_names, planned
 
-__all__ = ["CONFIG_VARIABLE", "build_parser", "main"]
+__all__ = ["build_parser", "main"]
 
 EXIT_FAILED = 1
 EXIT_USAGE = 2  # what argparse itself exits with
@@ -66,59 +61,50 @@ EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 # Given as the prompt, it stands for standard input, as it does for a file elsewhere.
 _STDIN = "-"
 
-# The config file is the one this variable names, which must exist, or else
-# gemini-imagegen/config.toml under $XDG_CONFIG_HOME (~/.config if unset).
-CONFIG_VARIABLE = "GEMINI_IMAGEGEN_CONFIG"
-_CONFIG_FILE = Path("gemini-imagegen", "config.toml")
-# An option as the command line spells it, without its dashes, and the field
-# of ImageRequest it sets. These are the options --sweep can vary.
-_SWEPT = {
-    "model": "model",
-    "aspect": "aspect_ratio",
-    "aspect-ratio": "aspect_ratio",
-    "format": "output_format",
-    "image-size": "image_size",
-    "thinking": "thinking_level",
-    "thinking-level": "thinking_level",
-    "temperature": "temperature",
-}
-# What the config file can set, spelt the same way, and where the value goes:
-# those, and three options that make sense as a standing choice.
-_SETTINGS = {**_SWEPT, "number": "number", "output-dir": "output_dir", "sidecar": "sidecar"}
-# The prompt and options a request is built from; the parser stores each
-# under the field's own name.
-_REQUEST_FIELDS = frozenset({"prompt", *ImageOptions.__annotations__})
-
 
 @dataclass(frozen=True)
-class _Run:
-    """One request of the command, and what its files are to be called."""
+class _Done:
+    """What a run came to, whether it ended, failed or was interrupted."""
 
-    request: ImageRequest
-    name: str | None  # None leaves the name to generate()
-    swept: Mapping[str, str]  # the values --sweep gave it, by option; empty without a sweep
+    run: Run
+    sidecar: bool  # whether each image has one
+    files: tuple[Path, ...]
+    responses: tuple[ResponseOutcome, ...]
+    error: str | None = None  # why it stopped early, if it did
+    interrupted: bool = False  # the user stopped it, and the command with it
 
 
-class _ConsoleHandler(logging.Handler):
-    """Print the library's log records: progress to stdout, if wanted, warnings to stderr."""
+class _Console(logging.Handler):
+    """Print the library's log records, and remember the files they say were saved.
 
-    def __init__(self, *, progress: bool) -> None:
+    Warnings go to stderr. To stdout goes the progress, if that is wanted,
+    or else, if paths are, the path of each file as it is saved.
+    """
+
+    def __init__(self, *, progress: bool, paths: bool) -> None:
         super().__init__()
         self._progress = progress
+        self._paths = paths
+        self.saved: list[Path] = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        saved = getattr(record, SAVED_FILE, None)
+        if saved is not None:
+            self.saved.append(saved)
         if record.levelno >= logging.WARNING:
             print(f"Warning: {record.getMessage()}", file=sys.stderr)
         elif self._progress:
             # Flushed, so that into a pipe it still comes before a later warning.
             print(record.getMessage(), flush=True)
+        elif self._paths and saved is not None:
+            # Flushed, so that whatever reads the paths has each as soon as its file is there.
+            print(saved, flush=True)
 
 
 @contextmanager
-def _library_log_printed(*, progress: bool) -> Iterator[None]:
-    """Show the library's warnings, and its progress if wanted, while the block runs."""
+def _library_log_sent_to(handler: logging.Handler) -> Iterator[None]:
+    """Give the library's log records to handler, and to nothing else, while the block runs."""
     logger = logging.getLogger(__package__)
-    handler = _ConsoleHandler(progress=progress)
     level, propagate = logger.level, logger.propagate
     # Printed here and nowhere else: a handler further up would print it again.
     logger.setLevel(logging.INFO)
@@ -256,6 +242,12 @@ def _summary(request: ImageRequest) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     """The command line's parser, with its help derived from MODEL_SPECS."""
+    return _parser()[0]
+
+
+def _parser() -> tuple[argparse.ArgumentParser, list[argparse.Action]]:
+    """The parser, and its options that have a value to set: see settings.py."""
+    settable: list[argparse.Action] = []
     parser = argparse.ArgumentParser(
         prog="gemini-imagegen",
         description="Generate images using Gemini (Nano Banana) image models",
@@ -289,6 +281,7 @@ Examples:
   %(prog)s -i report.pdf "Infographic of the key figures"
   %(prog)s --sidecar "A fox in fresh snow"
   %(prog)s --like output/gemini_20261219_123456_1.jpg --temperature 1.5
+  %(prog)s --like output/gemini_20261219_123456_1.jpg --unset temperature
   %(prog)s --sweep model=pro,nb3 --sweep temperature=0.5,1.5 "A paper boat"
   %(prog)s --quiet "A tin robot"
   %(prog)s --json "A tin robot"
@@ -311,49 +304,68 @@ Examples:
         metavar="FILE",
         help="Read the prompt from a UTF-8 text file",
     )
-    parser.add_argument(
-        "--input",
-        "--image",
-        "-i",
-        action="append",
-        dest="inputs",
-        metavar="INPUT",
-        help=(
-            "Input(s), repeatable: reference image(s) for editing, PDF "
-            "files, and video files or YouTube URLs. Video is supported by: "
-            f"{_models(lambda s: s.supports_video)}"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--input",
+            "--image",
+            "-i",
+            action="append",
+            dest="inputs",
+            metavar="INPUT",
+            help=(
+                "Input(s), repeatable: reference image(s) for editing, PDF "
+                "files, and video files or YouTube URLs. Video is supported by: "
+                f"{_models(lambda s: s.supports_video)}"
+            ),
+        )
     )
-    parser.add_argument("--model", "-m", metavar=_one_of(MODEL_SPECS), help=_model_help())
-    parser.add_argument(
-        "--aspect",
-        "--aspect-ratio",
-        "-a",
-        dest="aspect_ratio",
-        metavar=_one_of(ASPECT_RATIOS),
-        help=(
-            f"Aspect ratio. Default: {DEFAULT_ASPECT_RATIO}. Not combinable with a custom "
-            f"WIDTHxHEIGHT --image-size. Panoramic ratios ({', '.join(PANORAMIC_ASPECT_RATIOS)}) "
-            f"are supported by: {_models(lambda s: s.supports_panoramic)}"
-        ),
+    settable.append(
+        parser.add_argument("--model", "-m", metavar=_one_of(MODEL_SPECS), help=_model_help())
     )
-    parser.add_argument("--number", "-n", type=int, help="Number of images to generate. Default: 1")
-    parser.add_argument(
-        "--temperature",
-        "-t",
-        type=float,
-        help=f"Generation temperature, {TEMPERATURE_RANGE[0]}-{TEMPERATURE_RANGE[1]}",
+    settable.append(
+        parser.add_argument(
+            "--aspect",
+            "--aspect-ratio",
+            "-a",
+            dest="aspect_ratio",
+            metavar=_one_of(ASPECT_RATIOS),
+            help=(
+                f"Aspect ratio. Default: {DEFAULT_ASPECT_RATIO}. Not combinable with a custom "
+                "WIDTHxHEIGHT --image-size. Panoramic ratios "
+                f"({', '.join(PANORAMIC_ASPECT_RATIOS)}) are supported by: "
+                f"{_models(lambda s: s.supports_panoramic)}"
+            ),
+        )
     )
-    parser.add_argument(
-        "--format", dest="output_format", metavar=_one_of(OUTPUT_FORMATS), help=_format_help()
+    settable.append(
+        parser.add_argument(
+            "--number", "-n", type=int, help="Number of images to generate. Default: 1"
+        )
     )
-    parser.add_argument(
-        "--output-dir",
-        "--output",
-        "-o",
-        type=Path,
-        metavar="DIR",
-        help=f"Directory to save the files in, created if need be. Default: {DEFAULT_OUTPUT_DIR}",
+    settable.append(
+        parser.add_argument(
+            "--temperature",
+            "-t",
+            type=float,
+            help=f"Generation temperature, {TEMPERATURE_RANGE[0]}-{TEMPERATURE_RANGE[1]}",
+        )
+    )
+    settable.append(
+        parser.add_argument(
+            "--format", dest="output_format", metavar=_one_of(OUTPUT_FORMATS), help=_format_help()
+        )
+    )
+    settable.append(
+        parser.add_argument(
+            "--output-dir",
+            "--output",
+            "-o",
+            type=Path,
+            metavar="DIR",
+            help=(
+                f"Directory to save the files in, created if need be. Default: {DEFAULT_OUTPUT_DIR}"
+            ),
+        )
     )
     parser.add_argument(
         "--name",
@@ -363,82 +375,100 @@ Examples:
             "that is taken gains a suffix (NAME-2_1)"
         ),
     )
-    parser.add_argument(
-        "--image-size",
-        metavar=_one_of((*IMAGE_SIZES, "WIDTHxHEIGHT")),
-        help=(
-            f"Output image size. {_size_limits_help()} "
-            f"Custom WIDTHxHEIGHT pixel dimensions ({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} "
-            "per side, not combinable with --aspect) are supported by: "
-            f"{_models(lambda s: s.supports_custom_dimensions)}"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--image-size",
+            metavar=_one_of((*IMAGE_SIZES, "WIDTHxHEIGHT")),
+            help=(
+                f"Output image size. {_size_limits_help()} "
+                "Custom WIDTHxHEIGHT pixel dimensions "
+                f"({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} per side, not combinable "
+                "with --aspect) are supported by: "
+                f"{_models(lambda s: s.supports_custom_dimensions)}"
+            ),
+        )
     )
-    parser.add_argument(
-        "--thinking",
-        "--thinking-level",
-        dest="thinking_level",
-        metavar=_one_of(THINKING_LEVELS),
-        help=(
-            "Reasoning depth. "
-            + "; ".join(
-                f"{alias}: {'/'.join(spec.thinking_levels)}" for alias, spec in MODEL_SPECS.items()
-            )
-        ),
+    settable.append(
+        parser.add_argument(
+            "--thinking",
+            "--thinking-level",
+            dest="thinking_level",
+            metavar=_one_of(THINKING_LEVELS),
+            help=(
+                "Reasoning depth. "
+                + "; ".join(
+                    f"{alias}: {'/'.join(spec.thinking_levels)}"
+                    for alias, spec in MODEL_SPECS.items()
+                )
+            ),
+        )
     )
-    parser.add_argument(
-        "--search",
-        "--google-search",
-        dest="google_search",
-        action="store_true",
-        help=(
-            "Enable Google Search grounding for real-world/current facts. Supported by: "
-            f"{_models(lambda s: s.supports_search)}"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--search",
+            "--google-search",
+            dest="google_search",
+            action="store_true",
+            help=(
+                "Enable Google Search grounding for real-world/current facts. Supported by: "
+                f"{_models(lambda s: s.supports_search)}"
+            ),
+        )
     )
-    parser.add_argument(
-        "--transparent",
-        action="store_true",
-        help=(
-            "Generate on a transparent background (RGBA). Supported by: "
-            f"{_models(lambda s: s.supports_transparent)}"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--transparent",
+            action="store_true",
+            help=(
+                "Generate on a transparent background (RGBA). Supported by: "
+                f"{_models(lambda s: s.supports_transparent)}"
+            ),
+        )
     )
-    parser.add_argument(
-        "--svg",
-        action="store_true",
-        help=(
-            "Generate a layered SVG with editable text, saved as .svg plus a raster "
-            "preview. Not combinable with --search or --image-size 8K. "
-            f"Supported by: {_models(lambda s: s.supports_svg)}"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--svg",
+            action="store_true",
+            help=(
+                "Generate a layered SVG with editable text, saved as .svg plus a raster "
+                "preview. Not combinable with --search or --image-size 8K. "
+                f"Supported by: {_models(lambda s: s.supports_svg)}"
+            ),
+        )
     )
-    parser.add_argument(
-        "--mask",
-        type=Path,
-        help=(
-            "Binary PNG mask for the first --input: only its white area is edited. "
-            "Must match that image in pixel dimensions; the image must be opaque. "
-            f"Not combinable with --svg. Supported by: {_models(lambda s: s.supports_mask)}"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--mask",
+            type=Path,
+            help=(
+                "Binary PNG mask for the first --input: only its white area is edited. "
+                "Must match that image in pixel dimensions; the image must be opaque. "
+                f"Not combinable with --svg. Supported by: {_models(lambda s: s.supports_mask)}"
+            ),
+        )
     )
-    parser.add_argument(
-        "--upscale",
-        action="store_true",
-        help=(
-            "Enlarge the --input image(s) to --image-size "
-            f"({'/'.join(UPSCALE_IMAGE_SIZES)}) without changing their content; takes no "
-            "prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask or -n. "
-            f"Supported by: {_models(lambda s: s.supports_upscale)}"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--upscale",
+            action="store_true",
+            help=(
+                "Enlarge the --input image(s) to --image-size "
+                f"({'/'.join(UPSCALE_IMAGE_SIZES)}) without changing their content; takes no "
+                "prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask "
+                f"or -n. Supported by: {_models(lambda s: s.supports_upscale)}"
+            ),
+        )
     )
-    parser.add_argument(
-        "--sidecar",
-        action=argparse.BooleanOptionalAction,
-        help=(
-            "Record the prompt, the options and the names of the inputs in a .json file "
-            "beside each image, which --like and gemini-imageinfo read. It is how an image "
-            "saved as the model returned it keeps a record of what made it"
-        ),
+    settable.append(
+        parser.add_argument(
+            "--sidecar",
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Record the prompt, the options and the names of the inputs in a .json file "
+                "beside each image, which --like and gemini-imageinfo read. It is how an image "
+                "saved as the model returned it keeps a record of what made it"
+            ),
+        )
     )
     parser.add_argument(
         "--like",
@@ -447,7 +477,18 @@ Examples:
         help=(
             "Ask again for what made IMAGE: its prompt and options are read from its "
             "sidecar, or from the image if it is a PNG saved with --format png, which "
-            "records no inputs. Anything given on the command line replaces what is recorded"
+            "records no inputs. Anything given on the command line replaces what is "
+            "recorded, and --unset leaves something out"
+        ),
+    )
+    parser.add_argument(
+        "--unset",
+        action="append",
+        metavar="OPTION",
+        help=(
+            "Leave OPTION as it is by default, whatever the config file and the --like "
+            "record say of it; repeatable. OPTION is one of: "
+            f"{listed(long_names(settable, UNSETTABLE))}"
         ),
     )
     parser.add_argument(
@@ -457,7 +498,8 @@ Examples:
         help=(
             "Run once for each of the values of an option, the files of each run named "
             "for its value; repeatable, for every combination. Every request is checked "
-            f"before any is sent. OPTION is one of: {', '.join(_SWEPT)}"
+            "before any is sent, and a run that fails does not stop the ones after it. "
+            f"OPTION is one of: {listed(long_names(settable, SWEPT))}"
         ),
     )
     printed = parser.add_mutually_exclusive_group()
@@ -465,19 +507,19 @@ Examples:
         "--quiet",
         "-q",
         action="store_true",
-        help="Print only the paths of the files saved, one to a line",
+        help="Print only the path of each file, as it is saved, one to a line",
     )
     printed.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
         help=(
-            "Print one JSON document when the run ends, and nothing else: the files "
-            "saved, each response's files and text and why it held no image, and the error "
-            "if the run failed"
+            "Print one JSON document when the command ends, and nothing else: the files "
+            "saved, and for each run its files, its sidecars, each response's files and "
+            "text and why it held no image, and its error if it failed"
         ),
     )
-    return parser
+    return parser, settable
 
 
 def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -> str:
@@ -507,266 +549,124 @@ def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -
     return prompt or ""
 
 
-def _config_file() -> Path | None:
-    """The config file to read, if there is one. Raises RequestError if a named one is missing."""
-    named = os.environ.get(CONFIG_VARIABLE)
-    if named:
-        path = Path(named).expanduser()
-        if not path.is_file():
-            raise RequestError(f"The config file {CONFIG_VARIABLE} names is not there: {path}")
-        return path
-    home = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
-    path = home / _CONFIG_FILE
-    return path if path.is_file() else None
+def _document(done: Sequence[_Done], error: str | None) -> dict[str, object]:
+    """What --json prints: every file saved, what each run came to, and the first error if any."""
 
+    def paths(files: Iterable[Path]) -> list[str]:
+        return [str(path) for path in files]
 
-def _config() -> dict[str, object]:
-    """The config file's settings, each under the name the parser stores that option under.
+    def sidecars(files: Iterable[Path]) -> list[str]:
+        # An SVG and its preview share one.
+        return paths(dict.fromkeys(sidecar_of(path) for path in files))
 
-    Whether a value suits its option is for ImageRequest to say, as it is of
-    one from the command line. Raises RequestError for a file that cannot be
-    read or holds something it cannot set.
-    """
-    path = _config_file()
-    if path is None:
-        return {}
-    try:
-        written = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:  # ValueError: not UTF-8, or not TOML
-        raise RequestError(f"Cannot read the config file {path}: {e}") from e
-    config: dict[str, object] = {}
-    for key, value in written.items():
-        setting = key.replace("_", "-")
-        if setting not in _SETTINGS:
-            raise RequestError(
-                f"Unknown setting '{key}' in the config file {path}. "
-                f"Choose from: {', '.join(_SETTINGS)}"
-            )
-        config[_SETTINGS[setting]] = value
-    output_dir = config.get("output_dir")
-    if output_dir is not None:
-        if not isinstance(output_dir, str):
-            raise RequestError(f"output-dir must be a path, in the config file {path}")
-        # No shell has been at it.
-        config["output_dir"] = Path(output_dir).expanduser()
-    if not isinstance(config.get("sidecar", False), bool):
-        raise RequestError(f"sidecar must be true or false, in the config file {path}")
-    return config
-
-
-def _recorded(image: Path, given: Mapping[str, object]) -> dict[str, object]:
-    """The prompt and options recorded with image, for --like.
-
-    given is what the command line gives. Raises RequestError if nothing was
-    recorded, or if what was cannot make the request again.
-    """
-    record = read_record(image)
-    if not record:
-        raise RequestError(
-            f"No recorded options found for {image}: a sidecar (--sidecar) or a PNG "
-            "saved with --format png holds them"
-        )
-    options = options_from_record(record)
-    if record.get("mask_edit") == "true" and "mask" not in options and "mask" not in given:
-        raise RequestError(
-            f"{image} was a mask edit, and its record does not name the files: "
-            "give them again with --input and --mask"
-        )
-    return options
-
-
-def _over(lower: Mapping[str, object], upper: Mapping[str, object]) -> dict[str, object]:
-    """upper's values over lower's.
-
-    A custom image size and an aspect ratio cannot be combined, so one of the
-    two given in upper drops the other, where only lower gave it.
-    """
-    merged = {**lower, **upper}
-    size = merged.get("image_size")
-    is_custom = isinstance(size, str) and custom_dimensions_of(size) is not None
-    if is_custom and merged.get("aspect_ratio") is not None:
-        if "aspect_ratio" not in upper:
-            del merged["aspect_ratio"]
-        elif "image_size" not in upper:
-            del merged["image_size"]
-    return merged
-
-
-def _settings(given: Mapping[str, object]) -> dict[str, Any]:
-    """Every option's value, by the name the parser stores it under, wherever it comes from."""
-    settings = _over({"output_dir": Path(DEFAULT_OUTPUT_DIR), "sidecar": False}, _config())
-    like = given.get("like")
-    if isinstance(like, Path):
-        settings = _over(settings, _recorded(like, given))
-    return _over(settings, given)
-
-
-def _combinations(sweeps: Iterable[str]) -> list[dict[str, str]]:
-    """Each combination of the values that --sweep OPTION=VALUE,VALUE gave, by option.
-
-    One empty combination if there was no sweep. Raises RequestError for a
-    sweep that is not written that way.
-    """
-    values: dict[str, list[str]] = {}
-    for sweep in sweeps:
-        option, _, listed = sweep.partition("=")
-        option = option.strip()
-        chosen = [value.strip() for value in listed.split(",")]
-        if option not in _SWEPT or not all(chosen):
-            raise RequestError(
-                f"--sweep takes OPTION=VALUE,VALUE, not '{sweep}'. "
-                f"OPTION is one of: {', '.join(_SWEPT)}"
-            )
-        if any(_SWEPT[option] == _SWEPT[other] for other in values):
-            raise RequestError(f"--sweep was given '{option}' twice")
-        values[option] = chosen
-    return [
-        dict(zip(values, combination, strict=True))
-        for combination in itertools.product(*values.values())
-    ]
-
-
-def _request(options: Mapping[str, Any]) -> ImageRequest:
-    # The values come from the command line and from files, so their types
-    # are for ImageRequest to check, which it does.
-    return ImageRequest(**options)
-
-
-def _runs(settings: Mapping[str, Any]) -> list[_Run]:
-    """The requests the command makes: one, or one for each combination of a sweep.
-
-    All of them are built here, so that none is sent if one cannot be.
-    """
-    options = {key: value for key, value in settings.items() if key in _REQUEST_FIELDS}
-    name: str | None = settings.get("name")
-    combinations = _combinations(settings.get("sweep", ()))
-    if combinations == [{}]:
-        return [_Run(_request(options), name, {})]
-    # One name for the whole sweep, with each run's values after it.
-    base = timed_name() if name is None else name
-    runs = []
-    for swept in combinations:
-        varied: dict[str, object] = {}
-        for option, value in swept.items():
-            varied[_SWEPT[option]] = value
-        if "temperature" in varied:
-            try:
-                varied["temperature"] = float(str(varied["temperature"]))
-            except ValueError as e:
-                raise RequestError(
-                    f"A temperature in --sweep must be a number, not '{varied['temperature']}'"
-                ) from e
-        try:
-            request = _request(_over(options, varied))
-        except RequestError as e:
-            raise RequestError(f"{e} (in the sweep: {_described(swept)})") from e
-        spelt = "_".join(
-            re.sub(r"[^A-Za-z0-9.]+", "-", value).strip("-") for value in swept.values()
-        )
-        runs.append(_Run(request, f"{base}_{spelt}", swept))
-    return runs
-
-
-def _described(swept: Mapping[str, str]) -> str:
-    return ", ".join(f"{option}={value}" for option, value in swept.items())
-
-
-def _document(
-    done: Sequence[tuple[_Run, GenerationResult]], failure: ImagegenError | None
-) -> dict[str, object]:
-    """What --json prints: every file saved, each run's responses, and the error if any."""
     return {
-        "files": [str(path) for _, result in done for path in result.files],
+        "files": paths(path for run in done for path in run.files),
         "runs": [
             {
-                "sweep": dict(run.swept),
-                "files": [str(path) for path in result.files],
+                "sweep": dict(run.run.swept),
+                "files": paths(run.files),
+                "sidecars": sidecars(run.files) if run.sidecar else [],
                 "responses": [
                     {
-                        "files": [str(path) for path in response.files],
+                        "files": paths(response.files),
                         "text": list(response.text),
                         "no_image_reason": response.no_image_reason,
                     }
-                    for response in result.responses
+                    for response in run.responses
                 ],
+                "error": run.error,
             }
-            for run, result in done
+            for run in done
         ],
-        "error": None if failure is None else str(failure),
+        "error": error or next((run.error for run in done if run.error is not None), None),
     }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line (sys.argv if argv is None) and return the exit status."""
-    parser = build_parser()
+    parser, settable = _parser()
     given = vars(parser.parse_args(argv))
     prompt = _resolve_prompt(parser, given)
     given = {key: value for key, value in given.items() if key not in ("prompt", "prompt_file")}
     if prompt:
         given["prompt"] = prompt
     as_json: bool = given.get("as_json", False)
-    progress = not (as_json or given.get("quiet", False))
+    quiet: bool = given.get("quiet", False)
+    progress = not (as_json or quiet)
     # A .env file in the working directory, or the nearest one above it, can
     # supply the credentials.
     load_dotenv(find_dotenv(usecwd=True))
 
-    # What each run came to, a run that failed part-way included.
-    done: list[tuple[_Run, GenerationResult]] = []
-    failure: ImagegenError | None = None
+    console = _Console(progress=progress, paths=quiet)
+    done: list[_Done] = []
     try:
-        settings = _settings(given)
-        runs = _runs(settings)
-        with _library_log_printed(progress=progress):
-            for number, run in enumerate(runs, start=1):
+        plan = planned(given, settable)
+        with _library_log_sent_to(console):
+            for number, run in enumerate(plan.runs, start=1):
                 if progress:
                     if run.swept:
-                        print(f"Sweep {number}/{len(runs)}: {_described(run.swept)}")
+                        print(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
                     print(_summary(run.request), flush=True)
-                try:
-                    result = generate(
-                        run.request,
-                        settings["output_dir"],
-                        name=run.name,
-                        sidecar=settings["sidecar"],
-                    )
-                except GenerationError as e:
-                    done.append((run, e.result))
-                    raise
-                done.append((run, result))
+                done.append(_carried_out(run, plan.output_dir, plan.sidecar, console, progress))
+                if done[-1].interrupted:
+                    raise KeyboardInterrupt
     except ImagegenError as e:
-        failure = e
+        # Nothing a later run could do better: a mistake in the command, or no credentials.
+        if as_json:
+            _print_document(done, str(e))
+        print(f"Error: {e}", file=sys.stderr)
+        return EXIT_USAGE if isinstance(e, RequestError) else EXIT_FAILED
     except KeyboardInterrupt:
-        # Each file was reported as it was saved, so nothing more needs listing.
         print("\nInterrupted.", file=sys.stderr)
+        if as_json:
+            _print_document(done, None)
         return EXIT_INTERRUPTED
 
-    saved_files = [path for _, result in done for path in result.files]
     if as_json:
-        print(json.dumps(_document(done, failure), indent=2, ensure_ascii=False))
-    elif not progress:
-        for saved_file in saved_files:
-            print(saved_file)
-    if failure is not None:
-        return _failed(failure, saved_files if progress else ())
-    if not saved_files:
+        _print_document(done, None)
+    failed = sum(run.error is not None for run in done)
+    if failed:
+        if len(done) > 1:
+            print(f"{failed} of {_counted(len(done), 'run')} failed.", file=sys.stderr)
+        return EXIT_FAILED
+    saved = sum(len(run.files) for run in done)
+    if not saved:
         print("No image was saved.", file=sys.stderr)
         return EXIT_FAILED
     if progress:
-        print(f"\nSaved {_counted(len(saved_files), 'file')}")
+        print(f"\nSaved {_counted(saved, 'file')}")
     return 0
 
 
-def _failed(failure: ImagegenError, saved_files: Sequence[Path]) -> int:
-    """Report the error that ended the command, and the files it listed nowhere else."""
-    if not isinstance(failure, GenerationError):
-        print(f"Error: {failure}", file=sys.stderr)
-        return EXIT_USAGE if isinstance(failure, RequestError) else EXIT_FAILED
-    print(f"Error generating image: {failure}", file=sys.stderr)
-    if saved_files:
-        print(
-            f"The run stopped early, after saving {_counted(len(saved_files), 'file')}:",
-            file=sys.stderr,
-        )
-        for saved_file in saved_files:
-            print(f"  {saved_file}", file=sys.stderr)
-    return EXIT_FAILED
+def _carried_out(
+    run: Run, output_dir: Path, sidecar: bool, console: _Console, progress: bool
+) -> _Done:
+    """Send run's request and say what it came to, reporting it if it failed.
+
+    A run that fails is not the end of the command: the next one may fare
+    better. Raises what generate() does before anything is sent. An
+    interrupt is not raised but marked on what is returned.
+    """
+    saved_before = len(console.saved)
+    try:
+        result = generate(run.request, output_dir, name=run.name, sidecar=sidecar)
+    except GenerationError as e:
+        where = f" ({run.sweep})" if run.swept else ""
+        print(f"Error generating image{where}: {e}", file=sys.stderr)
+        if progress and e.result.files:
+            print(
+                f"The run stopped early, after saving {_counted(len(e.result.files), 'file')}:",
+                file=sys.stderr,
+            )
+            for saved_file in e.result.files:
+                print(f"  {saved_file}", file=sys.stderr)
+        return _Done(run, sidecar, e.result.files, e.result.responses, str(e))
+    except KeyboardInterrupt:
+        # The run returned nothing, so its files are the ones the log announced.
+        files = tuple(console.saved[saved_before:])
+        return _Done(run, sidecar, files, (), "Interrupted", interrupted=True)
+    return _Done(run, sidecar, result.files, result.responses)
+
+
+def _print_document(done: Sequence[_Done], error: str | None) -> None:
+    print(json.dumps(_document(done, error), indent=2, ensure_ascii=False))

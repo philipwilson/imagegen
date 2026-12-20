@@ -4,11 +4,12 @@
 
 ### Added
 
-- `--quiet` prints only the paths of the files saved, and `--json` one JSON document describing the run, so that a script can read the result. Progress lines are flushed as they are printed, so they keep their place among the warnings when piped.
-- `--sidecar` (`sidecar=True` in Python) writes a `.json` file beside each image with the prompt, the options and the names of the inputs. An image saved as the model returned it can now keep both its Content Credentials and a record of what made it. `gemini-imageinfo` shows a sidecar's contents for an image that has one.
-- `--like IMAGE` asks again for what made an image, reading its sidecar or what a PNG holds; anything on the command line replaces what is recorded.
-- `--sweep OPTION=VALUE,VALUE` runs the request once for each value, and for every combination when repeated, with each run's files named for its values.
-- A config file, `~/.config/gemini-imagegen/config.toml` or the one `GEMINI_IMAGEGEN_CONFIG` names, sets standing choices for the command line: the model, the output directory, sidecars and six more.
+- `--quiet` prints only the path of each file, as it is saved, and `--json` one JSON document describing the command, so that a script can read the result; both have said what was saved by the time a run is interrupted. Progress lines are flushed as they are printed, so they keep their place among the warnings when piped.
+- `--sidecar` (`sidecar=True` in Python) writes a `.json` file beside each image with the prompt, each option that was asked for and the full paths of the inputs. An image saved as the model returned it can now keep both its Content Credentials and a record of what made it. `gemini-imageinfo` shows a sidecar's contents for an image that has one.
+- `--like IMAGE` asks again for what made an image, reading its sidecar or what a PNG holds; anything on the command line replaces what is recorded, and it finds a sidecar's inputs from any directory.
+- `--sweep OPTION=VALUE,VALUE` runs the request once for each value, and for every combination when repeated, with each run's files named for its values. A run that fails does not stop the ones after it.
+- A config file, `~/.config/gemini-imagegen/config.toml` or the one `GEMINI_IMAGEGEN_CONFIG` names, sets standing choices for the command line: the model, the output directory, sidecars and six more. A choice gives way to an option that leaves it no room (an aspect ratio to `--upscale`), and an error about a value from the file names the file.
+- `--unset OPTION` leaves an option at its default, whatever the config file and the `--like` record say of it.
 - `--list-models` shows what each model can do.
 - `--name` (`name=` in Python) says what the files are called: `--name sunset` saves `sunset_1.jpg`. A name that is taken gains a suffix, so nothing is overwritten.
 - A prompt of `-` is read from standard input.

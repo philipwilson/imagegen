@@ -20,6 +20,7 @@ from gemini_imagegen import (
     generate_image,
     models,
 )
+from gemini_imagegen.records import record_of
 from tests.helpers import (
     blob_part,
     fake_client,
@@ -457,7 +458,7 @@ def test_a_sidecar_records_the_request_beside_each_image(tmp_path, fake_api):
     assert [path.name for path in saved] == ["tabby_1.jpg", "tabby_2.jpg"]
     for path in saved:
         record = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-        assert record == request.record()
+        assert record == record_of(request)
     assert generate_image("a cat", output_dir=tmp_path / "b", sidecar=True).files
     assert len(list((tmp_path / "b").glob("*.json"))) == 1
 

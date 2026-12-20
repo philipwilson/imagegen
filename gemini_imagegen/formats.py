@@ -52,7 +52,8 @@ def _encode_webp(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
 
 def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
     icc_profile = image.info.get("icc_profile")
-    if image.mode not in ("RGB", "L"):
+    # A PNG can mark one colour of an RGB or grey image as transparent.
+    if image.mode not in ("RGB", "L") or "transparency" in image.info:
         # JPEG has no alpha channel, so what is transparent is shown on white.
         rgba = image.convert("RGBA")
         image = Image.new("RGB", rgba.size, "white")

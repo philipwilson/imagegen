@@ -395,7 +395,7 @@ def test_write_failure_mid_response_keeps_the_earlier_files(tmp_path, fake_api, 
 
     def failing_open(self, *args, **kwargs):
         opened.append(self)
-        if len(opened) == 2:
+        if len(opened) == 3:  # after the claim on the name
             raise PermissionError("disk is read-only")
         return real_open(self, *args, **kwargs)
 
@@ -418,7 +418,7 @@ def test_an_unfinished_response_keeps_what_the_model_said(tmp_path, fake_api, mo
 
     def failing_open(self, *args, **kwargs):
         opened.append(self)
-        if len(opened) == 3:
+        if len(opened) == 4:  # after the claim on the name
             raise PermissionError("disk is read-only")
         return real_open(self, *args, **kwargs)
 
@@ -498,3 +498,10 @@ def test_a_bug_is_not_dressed_up_as_a_generation_error(tmp_path, fake_api):
     fake_api([RuntimeError("a bug")])
     with pytest.raises(RuntimeError, match="a bug"):
         generate(ImageRequest("a cat"), tmp_path)
+
+
+def test_an_input_whose_path_no_file_can_have_is_a_request_error(tmp_path, fake_api):
+    calls = fake_api()
+    with pytest.raises(RequestError, match="Cannot read"):
+        generate(ImageRequest("a cat", inputs=["a\0b.png"]), tmp_path)
+    assert calls == []

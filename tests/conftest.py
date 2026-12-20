@@ -2,6 +2,7 @@
 
 import logging
 
+import google.auth
 import pytest
 from google import genai
 
@@ -11,7 +12,7 @@ from tests.helpers import fake_client
 
 @pytest.fixture(autouse=True)
 def _no_real_credentials(monkeypatch):
-    """Fail loudly if a test would build a real genai client.
+    """Fail loudly if a test would build a real genai client or look for real credentials.
 
     The developer's .env holds a real key, and the CLI loads it. Without this
     a test that stops raising falls through to a real, billed API call. Tests
@@ -22,7 +23,9 @@ def _no_real_credentials(monkeypatch):
         raise AssertionError("test tried to create a real genai.Client")
 
     monkeypatch.setattr(genai, "Client", _blocked)
-    monkeypatch.setattr(cli, "load_dotenv", lambda *_args, **_kwargs: False)
+    # Looking for Application Default Credentials can ask the network who it is.
+    monkeypatch.setattr(google.auth, "default", _blocked)
+    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: "")
 
 
 @pytest.fixture(autouse=True)

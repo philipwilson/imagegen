@@ -20,7 +20,6 @@ __all__ = [
     "ImageOptions",
     "ImageRequest",
     "custom_dimensions_of",
-    "giving_way",
 ]
 
 DEFAULT_ASPECT_RATIO = "1:1"
@@ -51,6 +50,7 @@ METADATA_KEYS = (
     "svg_preview",
     "mask_edit",
     "upscale",
+    "inputs",
 )
 
 
@@ -170,15 +170,18 @@ class ImageRequest:
 
         # A message quotes a value as it was given, not as it is stored.
         if self.model not in MODEL_SPECS:
-            raise RequestError(f"Unknown model '{given['model']}'. {_choose_from(MODEL_SPECS)}")
+            raise RequestError(
+                f"Unknown model '{given['model']}'. {_choose_from(MODEL_SPECS)}", ("model",)
+            )
         if self.output_format is not None and self.output_format not in OUTPUT_FORMATS:
             raise RequestError(
-                f"Unknown output format '{given['output_format']}'. {_choose_from(OUTPUT_FORMATS)}"
+                f"Unknown output format '{given['output_format']}'. {_choose_from(OUTPUT_FORMATS)}",
+                ("output_format",),
             )
         if self.number < 1:
-            raise RequestError("number must be at least 1")
+            raise RequestError("number must be at least 1", ("number",))
         if not self.upscale and not self.prompt.strip():
-            raise RequestError("A prompt is required")
+            raise RequestError("A prompt is required", ("prompt",))
         _check_image_size(self, given["image_size"])
         _check_aspect_ratio(self)
         _check_thinking_level(self, given["thinking_level"])
@@ -243,6 +246,8 @@ class ImageRequest:
             "svg_preview": "true" if self.svg else None,
             "mask_edit": "true" if self.mask is not None else None,
             "upscale": "true" if self.upscale else None,
+            # How many, not which: a file's text travels with the image.
+            "inputs": str(len(self.inputs)) if self.inputs else None,
         }
         return {key: value for key, value in optional.items() if value is not None}
 
@@ -251,40 +256,6 @@ def custom_dimensions_of(image_size: str) -> tuple[int, int] | None:
     """(width, height) if image_size is a custom WIDTHxHEIGHT value, in any case, else None."""
     match = _CUSTOM_DIMENSIONS.fullmatch(image_size.lower())
     return (int(match[1]), int(match[2])) if match else None
-
-
-def giving_way(defaults: Mapping[str, object], asked: Mapping[str, object]) -> dict[str, object]:
-    """defaults without those that what was asked for leaves no room for.
-
-    For a caller that keeps standing choices under what each request asks
-    for: a default aspect ratio or number means nothing to an upscale, a
-    default aspect ratio and a custom size in pixels cannot both say the
-    shape, and a default format that stores no alpha cannot hold a transparent
-    image. ImageRequest refuses each pair; here the default is dropped,
-    unless it was asked for as well.
-    """
-    kept = dict(defaults)
-
-    def drop(name: str) -> None:
-        if name not in asked:
-            kept.pop(name, None)
-
-    if _is_custom_size(asked.get("image_size")):
-        drop("aspect_ratio")
-    if asked.get("aspect_ratio") is not None and _is_custom_size(kept.get("image_size")):
-        drop("image_size")
-    if asked.get("upscale") is True:
-        drop("aspect_ratio")
-        drop("number")
-    output_format = _in_lower_case(kept.get("output_format"))
-    holds_alpha = output_format not in OUTPUT_FORMATS or stores_alpha(str(output_format))
-    if asked.get("transparent") is True and not holds_alpha:
-        drop("output_format")
-    return kept
-
-
-def _is_custom_size(image_size: object) -> bool:
-    return isinstance(image_size, str) and custom_dimensions_of(image_size) is not None
 
 
 def _choose_from(choices: Iterable[str]) -> str:
@@ -296,12 +267,19 @@ def _classified(inputs: object) -> tuple[Input, ...]:
     """inputs as a tuple, whatever iterable it came in, each one classified."""
     # A lone string is iterable too, as its characters.
     if isinstance(inputs, (str, Path, Input)) or not isinstance(inputs, Iterable):
-        raise RequestError("inputs must be a list of paths or URLs, not a single value")
+        raise RequestError(
+            "inputs must be a list of paths or URLs, not a single value", ("inputs",)
+        )
     classified = []
     for ref in inputs:
         if not isinstance(ref, (str, Path, Input)):
-            raise RequestError(f"An input must be a path or a URL, not {type(ref).__name__}")
-        classified.append(parse_input(ref))
+            raise RequestError(
+                f"An input must be a path or a URL, not {type(ref).__name__}", ("inputs",)
+            )
+        try:
+            classified.append(parse_input(ref))
+        except RequestError as e:
+            raise RequestError(str(e), ("inputs",)) from e
     return tuple(classified)
 
 
@@ -329,22 +307,22 @@ def _check_types(given: Mapping[str, object]) -> None:
     for name in ("prompt", "model", *optional):
         value = given[name]
         if not isinstance(value, str) and not (value is None and name in optional):
-            raise RequestError(f"{name} must be a string, not {type(value).__name__}")
+            raise RequestError(f"{name} must be a string, not {type(value).__name__}", (name,))
     # bool is an int to isinstance, but True images or a temperature of False are mistakes.
     number, temperature = given["number"], given["temperature"]
     if not isinstance(number, int) or isinstance(number, bool):
-        raise RequestError("number must be a whole number")
+        raise RequestError("number must be a whole number", ("number",))
     if temperature is not None and (
         not isinstance(temperature, (int, float)) or isinstance(temperature, bool)
     ):
-        raise RequestError("temperature must be a number")
+        raise RequestError("temperature must be a number", ("temperature",))
     for name in ("google_search", "transparent", "svg", "upscale"):
         value = given[name]
         if not isinstance(value, bool):
-            raise RequestError(f"{name} must be True or False, not {type(value).__name__}")
+            raise RequestError(f"{name} must be True or False, not {type(value).__name__}", (name,))
     mask = given["mask"]
     if mask is not None and not isinstance(mask, (str, Path)):
-        raise RequestError(f"mask must be a path, not {type(mask).__name__}")
+        raise RequestError(f"mask must be a path, not {type(mask).__name__}", ("mask",))
 
 
 def _check_image_size(request: ImageRequest, given: object) -> None:
@@ -355,18 +333,22 @@ def _check_image_size(request: ImageRequest, given: object) -> None:
     dimensions = request.custom_dimensions
     if dimensions is not None:
         if not spec.supports_custom_dimensions:
-            raise RequestError(f"Custom dimensions are not supported by {label}")
+            raise RequestError(
+                f"Custom dimensions are not supported by {label}", ("image_size", "model")
+            )
         if not all(CUSTOM_DIMENSION_MIN <= side <= CUSTOM_DIMENSION_MAX for side in dimensions):
             raise RequestError(
                 f"Custom dimension '{given}' is out of range: each side must be "
-                f"between {CUSTOM_DIMENSION_MIN} and {CUSTOM_DIMENSION_MAX} pixels"
+                f"between {CUSTOM_DIMENSION_MIN} and {CUSTOM_DIMENSION_MAX} pixels",
+                ("image_size",),
             )
         return
     if image_size not in spec.image_sizes:
         custom = ", or WIDTHxHEIGHT in pixels" if spec.supports_custom_dimensions else ""
         raise RequestError(
             f"Image size '{given}' is not supported by {label}. "
-            f"{_choose_from(spec.image_sizes)}{custom}"
+            f"{_choose_from(spec.image_sizes)}{custom}",
+            ("image_size", "model"),
         )
 
 
@@ -375,11 +357,15 @@ def _check_aspect_ratio(request: ImageRequest) -> None:
     if aspect_ratio is None:
         return
     if request.custom_dimensions is not None:
-        raise RequestError("Custom dimensions cannot be combined with an aspect ratio")
+        raise RequestError(
+            "Custom dimensions cannot be combined with an aspect ratio",
+            ("image_size", "aspect_ratio"),
+        )
     if aspect_ratio not in request.spec.aspect_ratios:
         raise RequestError(
             f"Aspect ratio '{aspect_ratio}' is not supported by {request.label}. "
-            f"{_choose_from(request.spec.aspect_ratios)}"
+            f"{_choose_from(request.spec.aspect_ratios)}",
+            ("aspect_ratio", "model"),
         )
 
 
@@ -390,88 +376,119 @@ def _check_thinking_level(request: ImageRequest, given: object) -> None:
     if thinking_level not in request.spec.thinking_levels:
         raise RequestError(
             f"Thinking level '{given}' is not supported by {request.label}. "
-            f"{_choose_from(request.spec.thinking_levels)}"
+            f"{_choose_from(request.spec.thinking_levels)}",
+            ("thinking_level", "model"),
         )
 
 
 def _check_search(request: ImageRequest) -> None:
     if request.google_search and not request.spec.supports_search:
-        raise RequestError(f"Google Search grounding is not supported by {request.label}")
+        raise RequestError(
+            f"Google Search grounding is not supported by {request.label}",
+            ("google_search", "model"),
+        )
 
 
 def _check_svg(request: ImageRequest) -> None:
     if not request.svg:
         return
     if not request.spec.supports_svg:
-        raise RequestError(f"SVG output is not supported by {request.label}")
+        raise RequestError(f"SVG output is not supported by {request.label}", ("svg", "model"))
     # The Gemini API answered HTTP 400 to the pair (verified December 2026).
     if request.google_search:
-        raise RequestError("SVG output cannot be combined with Google Search grounding")
+        raise RequestError(
+            "SVG output cannot be combined with Google Search grounding", ("svg", "google_search")
+        )
     if request.image_size in _SIZES_REFUSED_WITH_SVG:
-        raise RequestError(f"Image size '{request.image_size}' is not supported with SVG output")
+        raise RequestError(
+            f"Image size '{request.image_size}' is not supported with SVG output",
+            ("image_size", "svg"),
+        )
 
 
 def _check_transparent(request: ImageRequest) -> None:
     if not request.transparent:
         return
     if not request.spec.supports_transparent:
-        raise RequestError(f"Transparent backgrounds are not supported by {request.label}")
+        raise RequestError(
+            f"Transparent backgrounds are not supported by {request.label}",
+            ("transparent", "model"),
+        )
     if request.output_format is not None and not stores_alpha(request.output_format):
         raise RequestError(
             f"{request.output_format.upper()} output cannot be combined with a transparent "
-            "background: the format cannot store an alpha channel"
+            "background: the format cannot store an alpha channel",
+            ("output_format", "transparent"),
         )
 
 
 def _check_inputs(request: ImageRequest) -> None:
     has_video = any(isinstance(item, (VideoFile, YouTubeVideo)) for item in request.inputs)
     if has_video and not request.spec.supports_video:
-        raise RequestError(f"Video inputs are not supported by {request.label}")
+        raise RequestError(
+            f"Video inputs are not supported by {request.label}", ("inputs", "model")
+        )
 
 
 def _check_mask(request: ImageRequest) -> None:
     if request.mask is None:
         return
     if not request.spec.supports_mask:
-        raise RequestError(f"Mask editing is not supported by {request.label}")
+        raise RequestError(f"Mask editing is not supported by {request.label}", ("mask", "model"))
     if request.upscale:
-        raise RequestError("Mask editing cannot be combined with upscaling")
+        raise RequestError("Mask editing cannot be combined with upscaling", ("mask", "upscale"))
     if request.svg:
-        raise RequestError("Mask editing cannot be combined with SVG output")
+        raise RequestError("Mask editing cannot be combined with SVG output", ("mask", "svg"))
     if request.mask_edit is None:
-        raise RequestError("Mask editing needs an image, the one to edit, as the first input")
+        raise RequestError(
+            "Mask editing needs an image, the one to edit, as the first input", ("mask", "inputs")
+        )
 
 
 def _check_upscale(request: ImageRequest) -> None:
     if not request.upscale:
         return
     if not request.spec.supports_upscale:
-        raise RequestError(f"Upscaling is not supported by {request.label}")
+        raise RequestError(f"Upscaling is not supported by {request.label}", ("upscale", "model"))
     if request.prompt.strip():
-        raise RequestError("Upscaling takes no prompt: it enlarges the inputs unchanged")
+        raise RequestError(
+            "Upscaling takes no prompt: it enlarges the inputs unchanged", ("upscale", "prompt")
+        )
     inputs = request.inputs
     if not inputs or not all(isinstance(item, ImageFile) for item in inputs):
-        raise RequestError("Upscaling needs one or more image inputs")
+        raise RequestError("Upscaling needs one or more image inputs", ("upscale", "inputs"))
     if request.image_size is None:
-        raise RequestError(f"Upscaling needs an image size. {_choose_from(UPSCALE_IMAGE_SIZES)}")
+        raise RequestError(
+            f"Upscaling needs an image size. {_choose_from(UPSCALE_IMAGE_SIZES)}",
+            ("upscale", "image_size"),
+        )
     if request.image_size not in UPSCALE_IMAGE_SIZES:
         raise RequestError(
             f"Image size '{request.image_size}' is not supported for upscaling. "
-            f"{_choose_from(UPSCALE_IMAGE_SIZES)}"
+            f"{_choose_from(UPSCALE_IMAGE_SIZES)}",
+            ("upscale", "image_size"),
         )
     if request.aspect_ratio is not None:
-        raise RequestError("Upscaling cannot be combined with an aspect ratio")
+        raise RequestError(
+            "Upscaling cannot be combined with an aspect ratio", ("upscale", "aspect_ratio")
+        )
     if request.google_search:
-        raise RequestError("Upscaling cannot be combined with Google Search grounding")
+        raise RequestError(
+            "Upscaling cannot be combined with Google Search grounding",
+            ("upscale", "google_search"),
+        )
     if request.svg:
-        raise RequestError("Upscaling cannot be combined with SVG output")
+        raise RequestError("Upscaling cannot be combined with SVG output", ("upscale", "svg"))
     if request.transparent:
         raise RequestError(
             "Upscaling cannot be combined with a transparent background: "
-            "the output keeps the input's background"
+            "the output keeps the input's background",
+            ("upscale", "transparent"),
         )
     if request.number != 1:
-        raise RequestError("Upscaling returns one image per input; number must be 1")
+        raise RequestError(
+            "Upscaling returns one image per input; number must be 1", ("upscale", "number")
+        )
 
 
 def _check_temperature(request: ImageRequest) -> None:
@@ -479,4 +496,4 @@ def _check_temperature(request: ImageRequest) -> None:
         return
     lo, hi = TEMPERATURE_RANGE
     if not (lo <= request.temperature <= hi):
-        raise RequestError(f"Temperature must be between {lo} and {hi}")
+        raise RequestError(f"Temperature must be between {lo} and {hi}", ("temperature",))

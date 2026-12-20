@@ -13,11 +13,11 @@ The first four know the rules and touch neither a file nor the network; the
 package's __init__ is its public interface.
 
 Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
-The record that announces a saved image carries its path (see output.SAVED_FILE).
+What a run did is in what generate() returns or raises, never only in the log.
 """
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from pathlib import Path
 from time import sleep
@@ -28,7 +28,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from .client import CLIENT_ERRORS, create_client
-from .errors import GenerationError, RequestError
+from .errors import GenerationError, GenerationInterrupted, RequestError
 from .output import SVG_SUFFIX, OutputFiles
 from .parts import input_part, mask_edit_parts
 from .records import record_of
@@ -43,6 +43,8 @@ DEFAULT_OUTPUT_DIR = "output"
 # What can stop a run for reasons outside this program: the API, the network,
 # and writing a file.
 _EXPECTED_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
+# What ends a run early and leaves a result to report: those, and the user.
+_STOPS: tuple[type[BaseException], ...] = (*_EXPECTED_FAILURES, KeyboardInterrupt)
 
 # The Gemini Developer API (API key) only accepts ImageConfig.background,
 # ImageConfig.task and Part.image_metadata (mask editing) on this API version;
@@ -67,28 +69,33 @@ def generate(
     name: str | None = None,
     sidecar: bool = False,
     client: genai.Client | None = None,
+    on_saved: Callable[[Path], None] | None = None,
 ) -> GenerationResult:
     """Send request and save the images it returns into output_dir.
 
     name is what the files are called, before their numbers and extensions:
     'sunset' gives sunset_1.jpg, sunset_2.jpg. Left out, they are named for
     the time the run started. No file is overwritten either way: a name that
-    is taken gains a suffix (sunset-2_1.jpg).
+    is taken, by files already there or by a run in progress, gains a suffix
+    (sunset-2_1.jpg).
 
     With sidecar, a record of the request is written beside each image as a
     JSON file of the same name (sunset_1.json): the prompt, the options and
     the paths of the inputs (see records.py). It is how an image saved as the
-    model returned it keeps a record of what made it. The sidecars are not
-    among the result's files.
+    model returned it keeps a record of what made it. Each image in the
+    result names its sidecar.
+
+    on_saved is called with the path of each image file, previews included,
+    as soon as it is written: a way to follow a long run.
 
     client is the genai client to send it with, for a caller that has one or
     sends many requests. Left out, one is created from the environment (see
     create_client) and closed afterwards.
 
     Returns:
-        What the run came to: its files are the paths saved (with svg, the
-        .svg files and their previews), empty if the model returned no image,
-        and its responses say what each response held or why it held nothing.
+        What the run came to: its responses say what each response held, the
+        images saved with their previews and sidecars, or why it held none.
+        Its files are every image file saved, empty if there was no image.
 
     Raises:
         RequestError: an input file is missing or unusable, name is not a
@@ -98,6 +105,8 @@ def generate(
             output_dir was not created.
         GenerationError: the run failed; its result is what the run came to
             before that, any images saved among it, and __cause__ is the failure.
+        GenerationInterrupted: the run was interrupted (it is a
+            KeyboardInterrupt); its result is what the run came to before that.
     """
     check_name(name)
     contents = _build_contents(request)
@@ -105,7 +114,9 @@ def generate(
         if client is None:
             client = stack.enter_context(closing(create_client()))
         record = record_of(request) if sidecar else None
-        files = _output_files(request, Path(output_dir), name, record)
+        files = stack.enter_context(
+            _output_files(request, Path(output_dir), name, record, on_saved)
+        )
         return _send(request, contents, client, files)
 
 
@@ -116,16 +127,19 @@ def generate_image(
     name: str | None = None,
     sidecar: bool = False,
     client: genai.Client | None = None,
+    on_saved: Callable[[Path], None] | None = None,
     **options: Unpack[ImageOptions],
 ) -> GenerationResult:
     """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
 
-    name, sidecar and client are passed on to generate() too. options are the fields
+    name, sidecar, client and on_saved are passed on to generate() too. options are the fields
     of ImageRequest, which documents them. Raises RequestError if one is not
     a field or is invalid for the model, and whatever generate() raises.
     """
     request = ImageRequest(prompt, **options)
-    return generate(request, output_dir, name=name, sidecar=sidecar, client=client)
+    return generate(
+        request, output_dir, name=name, sidecar=sidecar, client=client, on_saved=on_saved
+    )
 
 
 def check_name(name: object) -> None:
@@ -135,14 +149,18 @@ def check_name(name: object) -> None:
     if not isinstance(name, str):
         raise RequestError(f"The files' name must be a string, not {type(name).__name__}")
     # One part of a path, and not a name that means a directory.
-    if not name or Path(name).name != name or name == "..":
+    if not name or "\0" in name or Path(name).name != name or name == "..":
         raise RequestError(
             f"The files' name must be a plain file name, without a directory: '{name}'"
         )
 
 
 def _output_files(
-    request: ImageRequest, directory: Path, name: str | None, record: Mapping[str, object] | None
+    request: ImageRequest,
+    directory: Path,
+    name: str | None,
+    record: Mapping[str, object] | None,
+    on_saved: Callable[[Path], None] | None,
 ) -> OutputFiles:
     """Where the run's images go, once the directory is known to take them.
 
@@ -151,7 +169,12 @@ def _output_files(
     """
     try:
         return OutputFiles(
-            directory, request.output_format, request.metadata(), name=name, record=record
+            directory,
+            request.output_format,
+            request.metadata(),
+            name=name,
+            record=record,
+            on_saved=on_saved,
         )
     except OSError as e:
         raise RequestError(
@@ -173,32 +196,33 @@ def _send(
     """
     config = _build_config(request, vertexai=bool(client.vertexai))
     outcomes: list[ResponseOutcome] = []
-    try:
-        for i in range(request.number):
-            # What this response has given so far, should it fail part-way.
-            said: tuple[str, ...] = ()
-            saved_before = len(files.saved)
-            which = f" {i + 1}/{request.number}" if request.number > 1 else ""
-            log.info("Sending request%s...", which)
+    for i in range(request.number):
+        which = f" {i + 1}/{request.number}" if request.number > 1 else ""
+        log.info("Sending request%s...", which)
+        # None until the response is in hand.
+        said: tuple[str, ...] | None = None
+        try:
             response = _response(client, request.model_id, contents, config, which)
             said = _said(response)
             for text in said:
                 log.info("Model response: %s", text)
-            saved = files.save_parts(response.parts)
-            if request.svg and saved and all(path.suffix != SVG_SUFFIX for path in saved):
-                log.warning("Response%s held no SVG, only a raster image.", which)
-            reason = None if saved else _no_image_reason(response, said)
-            if reason is not None:
-                log.warning("Response%s held no image: %s.", which, reason)
-            outcomes.append(ResponseOutcome(saved, said, reason))
-    except _EXPECTED_FAILURES as e:
-        # What a response gave before the failure came in the middle of saving it.
-        unfinished = files.saved[saved_before:]
-        if unfinished:
-            outcomes.append(ResponseOutcome(unfinished, said))
-        # Some failures, a network timeout among them, carry no message.
-        message = str(e) or type(e).__name__
-        raise GenerationError(message, GenerationResult(tuple(outcomes))) from e
+            files.save_parts(response.parts)
+        except _STOPS as e:
+            # A response that was received is reported with whatever of it was saved.
+            if said is not None:
+                outcomes.append(ResponseOutcome(files.taken(), said))
+            result = GenerationResult(tuple(outcomes))
+            if isinstance(e, KeyboardInterrupt):
+                raise GenerationInterrupted(result) from e
+            # Some failures, a network timeout among them, carry no message.
+            raise GenerationError(str(e) or type(e).__name__, result) from e
+        images = files.taken()
+        if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
+            log.warning("Response%s held no SVG, only a raster image.", which)
+        reason = None if images else _no_image_reason(response, said)
+        if reason is not None:
+            log.warning("Response%s held no image: %s.", which, reason)
+        outcomes.append(ResponseOutcome(images, said, reason))
     return GenerationResult(tuple(outcomes))
 
 
@@ -253,7 +277,7 @@ def _no_image_reason(response: types.GenerateContentResponse, said: tuple[str, .
         return _with_message(
             f"the model stopped ({candidate.finish_reason.name})", candidate.finish_message
         )
-    if any(part.inline_data is not None for part in response.parts or ()):
+    if any(part.inline_data is not None and not part.thought for part in response.parts or ()):
         return "what the model returned could not be read as an image"
     if said:
         return "the model answered in words alone"

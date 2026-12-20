@@ -9,7 +9,13 @@ from importlib.metadata import version
 
 from .client import API_KEY_VARIABLES, REQUEST_TIMEOUT_SECONDS, create_client
 from .core import DEFAULT_OUTPUT_DIR, generate, generate_image
-from .errors import CredentialsError, GenerationError, ImagegenError, RequestError
+from .errors import (
+    CredentialsError,
+    GenerationError,
+    GenerationInterrupted,
+    ImagegenError,
+    RequestError,
+)
 from .formats import OUTPUT_FORMATS
 from .inputs import ImageFile, Input, PdfFile, VideoFile, YouTubeVideo, parse_input
 from .models import (
@@ -32,7 +38,7 @@ from .request import (
     ImageOptions,
     ImageRequest,
 )
-from .result import GenerationResult, ResponseOutcome
+from .result import GenerationResult, ResponseOutcome, SavedImage
 
 __version__ = version("gemini-imagegen")
 
@@ -56,6 +62,7 @@ __all__ = [
     "UPSCALE_IMAGE_SIZES",
     "CredentialsError",
     "GenerationError",
+    "GenerationInterrupted",
     "GenerationResult",
     "ImageFile",
     "ImageOptions",
@@ -66,6 +73,7 @@ __all__ = [
     "PdfFile",
     "RequestError",
     "ResponseOutcome",
+    "SavedImage",
     "VideoFile",
     "YouTubeVideo",
     "__version__",

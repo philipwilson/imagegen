@@ -5,12 +5,13 @@
 ### Added
 
 - `--quiet` prints only the path of each file, as it is saved, and `--json` one JSON document describing the command, so that a script can read the result; both have said what was saved by the time a run is interrupted. Progress lines are flushed as they are printed, so they keep their place among the warnings when piped.
-- `--sidecar` (`sidecar=True` in Python) writes a `.json` file beside each image with the prompt, each option that was asked for and the full paths of the inputs. An image saved as the model returned it can now keep both its Content Credentials and a record of what made it. `gemini-imageinfo` shows a sidecar's contents for an image that has one.
-- `--like IMAGE` asks again for what made an image, reading its sidecar or what a PNG holds; anything on the command line replaces what is recorded, and it finds a sidecar's inputs from any directory.
+- `--sidecar` (`sidecar=True` in Python) writes a `.json` file beside each image with the prompt, every option, and each input by its kind and full path. The file says that it is such a record and which version of the layout it has. An image saved as the model returned it can now keep both its Content Credentials and a record of what made it. `gemini-imageinfo` shows a sidecar's contents for an image that has one.
+- `--like IMAGE` asks again for what made an image, reading its sidecar or what a PNG holds; anything on the command line replaces what is recorded, and it finds a sidecar's inputs from any directory, saying which files it is about to send. A PNG says how many inputs a request had and whether it had a mask, and they must be given again or left out with `--unset`.
 - `--sweep OPTION=VALUE,VALUE` runs the request once for each value, and for every combination when repeated, with each run's files named for its values. A run that fails does not stop the ones after it.
-- A config file, `~/.config/gemini-imagegen/config.toml` or the one `GEMINI_IMAGEGEN_CONFIG` names, sets standing choices for the command line: the model, the output directory, sidecars and six more. A choice gives way to an option that leaves it no room (an aspect ratio to `--upscale`), and an error about a value from the file names the file.
+- A config file, `~/.config/gemini-imagegen/config.toml` or the one `GEMINI_IMAGEGEN_CONFIG` names, sets standing choices for the command line: the model, the output directory, sidecars and six more. A value from the file or from a record gives way to one from a higher place that leaves it no room (an aspect ratio to `--upscale`), and an error about a value from either names where it came from.
 - `--unset OPTION` leaves an option at its default, whatever the config file and the `--like` record say of it.
 - `--list-models` shows what each model can do.
+- Python: `generate()` and `generate_image()` take `on_saved=`, called with the path of each image file as it is saved. A run that is interrupted raises `GenerationInterrupted`, a `KeyboardInterrupt` that has the `result` so far. `RequestError.options` names the options at fault.
 - `--name` (`name=` in Python) says what the files are called: `--name sunset` saves `sunset_1.jpg`. A name that is taken gains a suffix, so nothing is overwritten.
 - A prompt of `-` is read from standard input.
 - `--aspect-ratio`, `--thinking-level` and `--google-search` are accepted beside `--aspect`, `--thinking` and `--search`, matching the Python names.
@@ -21,7 +22,25 @@
 - A HEIC or HEIF photo can be the base image of a mask edit. It is sent as it is, and whether the mask fits it is left to the API, since its size cannot be read here.
 - The summary `gemini-imagegen` prints names the format asked for with `--format`.
 
+### Changed
+
+- **Python: a `ResponseOutcome` has `images`**, each a `SavedImage` with its `path`, the `preview` of an SVG and the `sidecar` that was written for it. `files` on an outcome and on a `GenerationResult` still lists every image file, and `GenerationResult.sidecars` the sidecars.
+- A `.env` file sets only credentials: the API key variables and the four that point at Vertex AI. It used to set every variable in it, among them ones the SDK reads for the address it sends requests to.
+- A run holds its name with an empty `.NAME.claimed` file while it is going. Two runs started at the same moment could share a name when they saved different kinds of file, and one's sidecar could end up beside the other's image.
+- A PNG's text also says how many inputs the request had (`inputs`). Only a PNG that `--format png` asked for holds the prompt: an image that fell back to PNG, because WebP could not hold it or its format was not known, no longer does.
+- The summary lists each input by its path, where it gave a count.
+
 ### Fixed
+
+- An option given on the command line is no longer dropped without a word when a swept one cannot be combined with it (`--aspect 16:9 --sweep image-size=1280x720,4K`); it is an error, as it is without the sweep.
+- `--json` prints its document for a command line that cannot be parsed and for a prompt that cannot be read; it used to print nothing. The document names only the sidecars that were written, keeps the responses of a run that was interrupted, and its `error` is the first error, as documented.
+- A response that was received is in the result even when its first image could not be saved, with what the model said.
+- An image the model returned empty is skipped with a warning, where an empty file used to be saved.
+- A response whose only image was among the model's thoughts is said to hold no image, not to be "an image part that was not readable".
+- `--format jpeg` shows a PNG's single transparent colour on white, like any other transparency.
+- `--like` no longer takes another program's `.json` file for a sidecar because it has a `version`, reads only a PNG's text as a record (a GIF's `background` is not one), keeps a recorded 1:1 aspect ratio, and reports `--like .` as a mistake where it gave a traceback. An empty prompt given with it is no longer replaced by the recorded one.
+- An input's kind and MIME type come back from a sidecar as they were recorded.
+- A config file under a `~user` that does not exist, and an input path with a null in it, are reported as mistakes where they gave a traceback.
 
 - A damaged input image is reported as an error about that file (a `RequestError`) however the image library reports it; some gave a traceback.
 - A returned image that cannot be converted is saved as it came in those cases too, as promised, where the run used to stop with a traceback.

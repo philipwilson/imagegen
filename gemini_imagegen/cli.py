@@ -17,19 +17,22 @@ settings.py.
 import argparse
 import json
 import logging
+import os
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, NoReturn
 
-from dotenv import find_dotenv, load_dotenv
+from dotenv import dotenv_values, find_dotenv
 
 from . import __version__
+from .client import API_KEY_VARIABLES
 from .core import DEFAULT_OUTPUT_DIR, generate
-from .errors import GenerationError, ImagegenError, RequestError
+from .errors import GenerationError, GenerationInterrupted, ImagegenError, RequestError
 from .formats import OUTPUT_FORMATS, carries_metadata, stores_alpha
+from .inputs import YouTubeVideo
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
@@ -41,8 +44,6 @@ from .models import (
     ModelSpec,
     models_supporting,
 )
-from .output import SAVED_FILE
-from .records import sidecar_of
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
@@ -50,8 +51,8 @@ from .request import (
     UPSCALE_IMAGE_SIZES,
     ImageRequest,
 )
-from .result import ResponseOutcome
-from .settings import SWEPT, UNSETTABLE, Run, listed, long_names, planned
+from .result import GenerationResult
+from .settings import SWEPT, UNSETTABLE, Option, Plan, Run, listed, names_of, planned
 
 __all__ = ["build_parser", "main"]
 
@@ -60,45 +61,67 @@ EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 # Given as the prompt, it stands for standard input, as it does for a file elsewhere.
 _STDIN = "-"
+# What a .env file can set: where the credentials are, and nothing else. The
+# SDK reads other variables too, the address it sends requests to among
+# them, and a file found in whatever directory the command runs in is not
+# to be trusted with those.
+_ENV_FILE_VARIABLES = (
+    *API_KEY_VARIABLES,
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+)
 
 
 @dataclass(frozen=True)
-class _Done:
-    """What a run came to, whether it ended, failed or was interrupted."""
+class _RunOutcome:
+    """What a run came to, whether it finished, failed or was interrupted."""
 
     run: Run
-    sidecar: bool  # whether each image has one
-    files: tuple[Path, ...]
-    responses: tuple[ResponseOutcome, ...]
+    result: GenerationResult
     error: str | None = None  # why it stopped early, if it did
-    interrupted: bool = False  # the user stopped it, and the command with it
+
+
+class _UsageError(Exception):
+    """The command line cannot be parsed, or names a prompt that cannot be read."""
+
+
+class _OutputClosedError(BaseException):
+    """Whatever was reading standard output has gone; there is no one left to run for."""
+
+
+class _Parser(argparse.ArgumentParser):
+    """A parser that raises _UsageError where argparse would print and exit."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _UsageError(message)
+
+
+def _say(line: object) -> None:
+    """Print a line to standard output at once.
+
+    At once, so that into a pipe it keeps its place among the warnings, and
+    whatever reads it has it as soon as it is true.
+    """
+    try:
+        print(line, flush=True)
+    except BrokenPipeError as e:
+        raise _OutputClosedError from e
 
 
 class _Console(logging.Handler):
-    """Print the library's log records, and remember the files they say were saved.
+    """Print the library's log records: warnings to stderr, and progress, if wanted, to stdout."""
 
-    Warnings go to stderr. To stdout goes the progress, if that is wanted,
-    or else, if paths are, the path of each file as it is saved.
-    """
-
-    def __init__(self, *, progress: bool, paths: bool) -> None:
+    def __init__(self, *, progress: bool) -> None:
         super().__init__()
         self._progress = progress
-        self._paths = paths
-        self.saved: list[Path] = []
 
     def emit(self, record: logging.LogRecord) -> None:
-        saved = getattr(record, SAVED_FILE, None)
-        if saved is not None:
-            self.saved.append(saved)
         if record.levelno >= logging.WARNING:
             print(f"Warning: {record.getMessage()}", file=sys.stderr)
         elif self._progress:
-            # Flushed, so that into a pipe it still comes before a later warning.
-            print(record.getMessage(), flush=True)
-        elif self._paths and saved is not None:
-            # Flushed, so that whatever reads the paths has each as soon as its file is there.
-            print(saved, flush=True)
+            _say(record.getMessage())
 
 
 @contextmanager
@@ -235,8 +258,11 @@ def _summary(request: ImageRequest) -> str:
         lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
     if request.output_format is not None:
         lines.append(f"  Format: {request.output_format.upper()}")
-    if request.inputs:
-        lines.append(f"  Inputs: {len(request.inputs)}")
+    # Each by name: with --like they come from a record, and are sent all the same.
+    lines.extend(
+        f"  Input: {item.url if isinstance(item, YouTubeVideo) else item.path}"
+        for item in request.inputs
+    )
     return "\n".join(lines)
 
 
@@ -245,15 +271,32 @@ def build_parser() -> argparse.ArgumentParser:
     return _parser()[0]
 
 
-def _parser() -> tuple[argparse.ArgumentParser, list[argparse.Action]]:
+def _options(actions: Iterable[argparse.Action]) -> tuple[Option, ...]:
+    """The parser's actions as settings.py knows options."""
+    return tuple(
+        Option(
+            action.dest,
+            # A flag's --no- form is not a name of its own.
+            tuple(
+                name.removeprefix("--")
+                for name in action.option_strings
+                if name.startswith("--") and not name.startswith("--no-")
+            ),
+            action.type if callable(action.type) else None,
+        )
+        for action in actions
+    )
+
+
+def _parser() -> tuple[argparse.ArgumentParser, tuple[Option, ...]]:
     """The parser, and its options that have a value to set: see settings.py."""
     settable: list[argparse.Action] = []
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="gemini-imagegen",
         description="Generate images using Gemini (Nano Banana) image models",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         # An option that is not given is left out of the result, so that what
-        # was given can be told from a default: see _settings().
+        # was given can be told from a default.
         argument_default=argparse.SUPPRESS,
         epilog="""
 Examples:
@@ -488,7 +531,7 @@ Examples:
         help=(
             "Leave OPTION as it is by default, whatever the config file and the --like "
             "record say of it; repeatable. OPTION is one of: "
-            f"{listed(long_names(settable, UNSETTABLE))}"
+            f"{listed(names_of(_options(settable), UNSETTABLE))}"
         ),
     )
     parser.add_argument(
@@ -499,7 +542,7 @@ Examples:
             "Run once for each of the values of an option, the files of each run named "
             "for its value; repeatable, for every combination. Every request is checked "
             "before any is sent, and a run that fails does not stop the ones after it. "
-            f"OPTION is one of: {listed(long_names(settable, SWEPT))}"
+            f"OPTION is one of: {listed(names_of(_options(settable), SWEPT))}"
         ),
     )
     printed = parser.add_mutually_exclusive_group()
@@ -519,14 +562,15 @@ Examples:
             "text and why it held no image, and its error if it failed"
         ),
     )
-    return parser, settable
+    return parser, _options(settable)
 
 
-def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -> str:
-    """The prompt from the command line, standard input or --prompt-file, or none.
+def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -> str | None:
+    """The prompt from the command line, standard input or --prompt-file; None if none was given.
 
-    Exits if the place named cannot supply one. Whether the run needs a
-    prompt is for ImageRequest to say.
+    Raises _UsageError if the place named cannot supply one. Whether the run
+    needs a prompt, and whether an empty one will do, is for ImageRequest to
+    say.
     """
     prompt: str | None = given.get("prompt")
     file: Path | None = given.get("prompt_file")
@@ -546,111 +590,169 @@ def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -
             parser.error(f"Cannot read the prompt from standard input: {e}")
         if not prompt:
             parser.error("Standard input held no prompt")
-    return prompt or ""
+    return prompt
 
 
-def _document(done: Sequence[_Done], error: str | None) -> dict[str, object]:
-    """What --json prints: every file saved, what each run came to, and the first error if any."""
+def _load_credentials_file() -> None:
+    """Take credentials from a .env file in the working directory, or the nearest one above it.
+
+    Only the variables that say where the credentials are, and only those
+    the environment does not set already.
+    """
+    path = find_dotenv(usecwd=True)
+    if not path:
+        return
+    for name, value in dotenv_values(path).items():
+        if name in _ENV_FILE_VARIABLES and value:
+            os.environ.setdefault(name, value)
+
+
+def _document(outcomes: Sequence[_RunOutcome], stopped: str | None) -> dict[str, object]:
+    """What --json prints: every file saved, what each run came to, and the first error if any.
+
+    stopped is the error that ended the command, if one did; the runs' own
+    errors came before it.
+    """
 
     def paths(files: Iterable[Path]) -> list[str]:
         return [str(path) for path in files]
 
-    def sidecars(files: Iterable[Path]) -> list[str]:
-        # An SVG and its preview share one.
-        return paths(dict.fromkeys(sidecar_of(path) for path in files))
+    def shown(path: Path | None) -> str | None:
+        return None if path is None else str(path)
 
+    errors = [outcome.error for outcome in outcomes if outcome.error is not None]
     return {
-        "files": paths(path for run in done for path in run.files),
+        "files": paths(path for outcome in outcomes for path in outcome.result.files),
         "runs": [
             {
-                "sweep": dict(run.run.swept),
-                "files": paths(run.files),
-                "sidecars": sidecars(run.files) if run.sidecar else [],
+                "sweep": dict(outcome.run.swept),
+                "files": paths(outcome.result.files),
+                "sidecars": paths(outcome.result.sidecars),
                 "responses": [
                     {
-                        "files": paths(response.files),
+                        "images": [
+                            {
+                                "path": str(image.path),
+                                "preview": shown(image.preview),
+                                "sidecar": shown(image.sidecar),
+                            }
+                            for image in response.images
+                        ],
                         "text": list(response.text),
                         "no_image_reason": response.no_image_reason,
                     }
-                    for response in run.responses
+                    for response in outcome.result.responses
                 ],
-                "error": run.error,
+                "error": outcome.error,
             }
-            for run in done
+            for outcome in outcomes
         ],
-        "error": error or next((run.error for run in done if run.error is not None), None),
+        "error": next(iter(errors), stopped),
     }
+
+
+def _print_document(outcomes: Sequence[_RunOutcome], stopped: str | None) -> None:
+    _say(json.dumps(_document(outcomes, stopped), indent=2, ensure_ascii=False))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line (sys.argv if argv is None) and return the exit status."""
-    parser, settable = _parser()
-    given = vars(parser.parse_args(argv))
-    prompt = _resolve_prompt(parser, given)
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    try:
+        return _run(arguments)
+    except _OutputClosedError:
+        # Nothing more can be printed there, at exit either.
+        with suppress(OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return EXIT_FAILED
+
+
+def _run(arguments: Sequence[str]) -> int:
+    parser, options = _parser()
+    try:
+        given = vars(parser.parse_args(arguments))
+        prompt = _resolve_prompt(parser, given)
+    except _UsageError as e:
+        # Not parsed, so --json is looked for as it is written in full.
+        if "--json" in arguments:
+            _print_document([], str(e))
+        parser.print_usage(sys.stderr)
+        print(f"{parser.prog}: error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return EXIT_INTERRUPTED
     given = {key: value for key, value in given.items() if key not in ("prompt", "prompt_file")}
-    if prompt:
+    if prompt is not None:
         given["prompt"] = prompt
     as_json: bool = given.get("as_json", False)
     quiet: bool = given.get("quiet", False)
     progress = not (as_json or quiet)
-    # A .env file in the working directory, or the nearest one above it, can
-    # supply the credentials.
-    load_dotenv(find_dotenv(usecwd=True))
+    _load_credentials_file()
 
-    console = _Console(progress=progress, paths=quiet)
-    done: list[_Done] = []
+    outcomes: list[_RunOutcome] = []
     try:
-        plan = planned(given, settable)
-        with _library_log_sent_to(console):
+        plan = planned(given, options)
+        for notice in plan.notices:
+            print(notice, file=sys.stderr)
+        with _library_log_sent_to(_Console(progress=progress)):
             for number, run in enumerate(plan.runs, start=1):
                 if progress:
                     if run.swept:
-                        print(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
-                    print(_summary(run.request), flush=True)
-                done.append(_carried_out(run, plan.output_dir, plan.sidecar, console, progress))
-                if done[-1].interrupted:
-                    raise KeyboardInterrupt
+                        _say(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
+                    _say(_summary(run.request))
+                _execute(run, plan, outcomes, on_saved=_say if quiet else None, progress=progress)
     except ImagegenError as e:
         # Nothing a later run could do better: a mistake in the command, or no credentials.
         if as_json:
-            _print_document(done, str(e))
+            _print_document(outcomes, str(e))
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_USAGE if isinstance(e, RequestError) else EXIT_FAILED
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         if as_json:
-            _print_document(done, None)
+            _print_document(outcomes, "Interrupted")
         return EXIT_INTERRUPTED
 
     if as_json:
-        _print_document(done, None)
-    failed = sum(run.error is not None for run in done)
+        _print_document(outcomes, None)
+    failed = sum(outcome.error is not None for outcome in outcomes)
     if failed:
-        if len(done) > 1:
-            print(f"{failed} of {_counted(len(done), 'run')} failed.", file=sys.stderr)
+        if len(outcomes) > 1:
+            print(f"{failed} of {_counted(len(outcomes), 'run')} failed.", file=sys.stderr)
         return EXIT_FAILED
-    saved = sum(len(run.files) for run in done)
+    saved = sum(len(outcome.result.files) for outcome in outcomes)
     if not saved:
         print("No image was saved.", file=sys.stderr)
         return EXIT_FAILED
     if progress:
-        print(f"\nSaved {_counted(saved, 'file')}")
+        _say(f"\nSaved {_counted(saved, 'file')}")
     return 0
 
 
-def _carried_out(
-    run: Run, output_dir: Path, sidecar: bool, console: _Console, progress: bool
-) -> _Done:
-    """Send run's request and say what it came to, reporting it if it failed.
+def _execute(
+    run: Run,
+    plan: Plan,
+    outcomes: list[_RunOutcome],
+    *,
+    on_saved: Callable[[Path], None] | None,
+    progress: bool,
+) -> None:
+    """Send run's request and add what it came to to outcomes, reporting it if it failed.
 
     A run that fails is not the end of the command: the next one may fare
-    better. Raises what generate() does before anything is sent. An
-    interrupt is not raised but marked on what is returned.
+    better. What generate() raises before anything is sent is raised here
+    too, and so is an interrupt, once what the run had come to is added.
     """
-    saved_before = len(console.saved)
     try:
-        result = generate(run.request, output_dir, name=run.name, sidecar=sidecar)
+        result = generate(
+            run.request, plan.output_dir, name=run.name, sidecar=plan.sidecar, on_saved=on_saved
+        )
+    except GenerationInterrupted as e:
+        outcomes.append(_RunOutcome(run, e.result, "Interrupted"))
+        raise
     except GenerationError as e:
+        outcomes.append(_RunOutcome(run, e.result, str(e)))
         where = f" ({run.sweep})" if run.swept else ""
         print(f"Error generating image{where}: {e}", file=sys.stderr)
         if progress and e.result.files:
@@ -660,13 +762,5 @@ def _carried_out(
             )
             for saved_file in e.result.files:
                 print(f"  {saved_file}", file=sys.stderr)
-        return _Done(run, sidecar, e.result.files, e.result.responses, str(e))
-    except KeyboardInterrupt:
-        # The run returned nothing, so its files are the ones the log announced.
-        files = tuple(console.saved[saved_before:])
-        return _Done(run, sidecar, files, (), "Interrupted", interrupted=True)
-    return _Done(run, sidecar, result.files, result.responses)
-
-
-def _print_document(done: Sequence[_Done], error: str | None) -> None:
-    print(json.dumps(_document(done, error), indent=2, ensure_ascii=False))
+    else:
+        outcomes.append(_RunOutcome(run, result))

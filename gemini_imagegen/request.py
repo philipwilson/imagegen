@@ -2,8 +2,9 @@
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from .errors import RequestError
 from .inputs import ImageFile, Input, VideoFile, YouTubeVideo, parse_input
@@ -17,7 +18,6 @@ __all__ = [
     "SVG_IMAGE_SIZES",
     "UPSCALE_IMAGE_SIZES",
     "ImageRequest",
-    "parse_custom_dimensions",
 ]
 
 DEFAULT_ASPECT_RATIO = "1:1"
@@ -33,12 +33,6 @@ CUSTOM_DIMENSION_MAX = 2048
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
 
 
-def parse_custom_dimensions(image_size: str | None) -> tuple[int, int] | None:
-    """(width, height) if image_size is a custom WIDTHxHEIGHT value, else None."""
-    match = _CUSTOM_DIMENSIONS.fullmatch(image_size) if image_size else None
-    return (int(match[1]), int(match[2])) if match else None
-
-
 @dataclass(frozen=True)
 class ImageRequest:
     """Everything one run asks for.
@@ -49,8 +43,8 @@ class ImageRequest:
     RequestError for one it cannot use.
 
     Three fields are stored in one form whatever form they were given in:
-    inputs as a tuple, thinking_level in lower case, and parsed_inputs, which
-    is not given at all.
+    inputs as a tuple with each one classified (see inputs.parse_input), mask
+    as a Path, and thinking_level in lower case.
 
     Attributes:
         prompt: Text description of the image to generate. Required, except
@@ -62,8 +56,7 @@ class ImageRequest:
             shape. Not combinable with a custom WIDTHxHEIGHT image_size.
         inputs: At most MAX_INPUTS of: reference image paths, PDF paths and,
             with spec.supports_video, video paths or YouTube URLs. Each is
-            classified by its name (see inputs.parse_input). Local videos and
-            PDFs are sent inline.
+            classified by its name. Local videos and PDFs are sent inline.
         number: How many times to send the request; each normally yields one image.
         temperature: Within TEMPERATURE_RANGE.
         output_format: One of OUTPUT_FORMATS. 'jpeg' cannot hold transparent output.
@@ -83,13 +76,12 @@ class ImageRequest:
             without changing its content (spec.supports_upscale). Takes no
             prompt, aspect_ratio, google_search, svg, transparent or mask, and
             number must be 1.
-        parsed_inputs: inputs, each classified (see inputs.py).
     """
 
     prompt: str = ""
     model: str = DEFAULT_MODEL
     aspect_ratio: str | None = None
-    inputs: Iterable[Path | str] = ()  # kept as a tuple
+    inputs: Iterable[Path | str | Input] = ()
     number: int = 1
     temperature: float | None = None
     output_format: str = DEFAULT_OUTPUT_FORMAT
@@ -100,16 +92,16 @@ class ImageRequest:
     svg: bool = False
     mask: Path | str | None = None
     upscale: bool = False
-    parsed_inputs: tuple[Input, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # Frozen, so the normalised fields are set the way dataclasses do it.
         object.__setattr__(self, "inputs", _as_tuple(self.inputs))
         _check_types(self)
+        object.__setattr__(self, "inputs", tuple(parse_input(ref) for ref in self.inputs))
+        if self.mask is not None:
+            object.__setattr__(self, "mask", Path(self.mask))
         if self.thinking_level is not None:
             object.__setattr__(self, "thinking_level", self.thinking_level.lower())
-        parsed_inputs = tuple(parse_input(ref) for ref in self.inputs)
-        object.__setattr__(self, "parsed_inputs", parsed_inputs)
 
         if self.model not in MODEL_SPECS:
             raise RequestError(f"Unknown model '{self.model}'. {_choose_from(MODEL_SPECS)}")
@@ -128,10 +120,8 @@ class ImageRequest:
         _check_transparent(self)
         _check_svg(self)
         _check_inputs(self)
-        if self.mask is not None:
-            _check_mask_options(self)
-        if self.upscale:
-            _check_upscale(self)
+        _check_mask(self)
+        _check_upscale(self)
         _check_temperature(self)
 
     @property
@@ -148,9 +138,15 @@ class ImageRequest:
         return f"'{self.model}' ({self.model_id})"
 
     @property
+    def parsed_inputs(self) -> tuple[Input, ...]:
+        """inputs, under the type it is stored with."""
+        return cast(tuple[Input, ...], self.inputs)
+
+    @property
     def custom_dimensions(self) -> tuple[int, int] | None:
         """(width, height) if image_size is a custom WIDTHxHEIGHT value, else None."""
-        return parse_custom_dimensions(self.image_size)
+        match = _CUSTOM_DIMENSIONS.fullmatch(self.image_size or "")
+        return (int(match[1]), int(match[2])) if match else None
 
     @property
     def effective_aspect_ratio(self) -> str | None:
@@ -168,11 +164,10 @@ class ImageRequest:
     @property
     def mask_edit(self) -> tuple[Path, Path] | None:
         """(base image, mask) of a mask edit: the first input and the mask."""
-        if self.mask is None:
-            return None
-        base = self.parsed_inputs[0]
-        assert isinstance(base, ImageFile)  # checked when the request was built
-        return base.path, Path(self.mask)
+        match self.parsed_inputs:
+            case (ImageFile(base), *_) if self.mask is not None:
+                return base, Path(self.mask)
+        return None
 
     def metadata(self) -> dict[str, str]:
         """The options as text, for embedding in the output (read back by gemini-imageinfo)."""
@@ -200,7 +195,7 @@ def _choose_from(choices: Iterable[str]) -> str:
 def _as_tuple(inputs: object) -> tuple[object, ...]:
     """inputs as a tuple, whatever iterable it came in."""
     # A lone string is iterable too, as its characters.
-    if isinstance(inputs, (str, Path)) or not isinstance(inputs, Iterable):
+    if isinstance(inputs, (str, Path, Input)) or not isinstance(inputs, Iterable):
         raise RequestError("inputs must be a list of paths or URLs, not a single value")
     return tuple(inputs)
 
@@ -231,9 +226,11 @@ def _check_types(request: ImageRequest) -> None:
         value = getattr(request, name)
         if not isinstance(value, bool):
             raise RequestError(f"{name} must be True or False, not {type(value).__name__}")
-    for ref in (*request.inputs, request.mask):
-        if ref is not None and not isinstance(ref, (str, Path)):
+    for ref in request.inputs:
+        if not isinstance(ref, (str, Path, Input)):
             raise RequestError(f"An input must be a path or a URL, not {type(ref).__name__}")
+    if request.mask is not None and not isinstance(request.mask, (str, Path)):
+        raise RequestError(f"mask must be a path, not {type(request.mask).__name__}")
 
 
 def _check_image_size(request: ImageRequest) -> None:
@@ -250,12 +247,11 @@ def _check_image_size(request: ImageRequest) -> None:
                 f"between {CUSTOM_DIMENSION_MIN} and {CUSTOM_DIMENSION_MAX} pixels"
             )
         return
-    if not spec.image_sizes:
-        raise RequestError(f"Image sizes are not supported by {label}")
     if image_size not in spec.image_sizes:
+        custom = ", or WIDTHxHEIGHT in pixels" if spec.supports_custom_dimensions else ""
         raise RequestError(
             f"Image size '{image_size}' is not supported by {label}. "
-            f"{_choose_from(spec.image_sizes)}"
+            f"{_choose_from(spec.image_sizes)}{custom}"
         )
 
 
@@ -276,8 +272,6 @@ def _check_thinking_level(request: ImageRequest) -> None:
     thinking_level = request.thinking_level
     if thinking_level is None:
         return
-    if not request.spec.thinking_levels:
-        raise RequestError(f"Thinking levels are not supported by {request.label}")
     if thinking_level not in request.spec.thinking_levels:
         raise RequestError(
             f"Thinking level '{thinking_level}' is not supported by {request.label}. "
@@ -325,19 +319,22 @@ def _check_inputs(request: ImageRequest) -> None:
         raise RequestError(f"Video inputs are not supported by {request.label}")
 
 
-def _check_mask_options(request: ImageRequest) -> None:
+def _check_mask(request: ImageRequest) -> None:
+    if request.mask is None:
+        return
     if not request.spec.supports_mask:
         raise RequestError(f"Mask editing is not supported by {request.label}")
     if request.upscale:
         raise RequestError("Mask editing cannot be combined with upscaling")
     if request.svg:
         raise RequestError("Mask editing cannot be combined with SVG output")
-    first = request.parsed_inputs[0] if request.parsed_inputs else None
-    if not isinstance(first, ImageFile):
+    if request.mask_edit is None:
         raise RequestError("Mask editing needs an image, the one to edit, as the first input")
 
 
 def _check_upscale(request: ImageRequest) -> None:
+    if not request.upscale:
+        return
     if not request.spec.supports_upscale:
         raise RequestError(f"Upscaling is not supported by {request.label}")
     if request.prompt.strip():

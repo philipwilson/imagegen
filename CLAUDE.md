@@ -4,7 +4,7 @@ CLI and Python API for Google's Gemini image models. `README.md` documents every
 
 ## Checks
 
-`pytest --cov`, `ruff check .`, `ruff format --check .` and `mypy` must all pass before a commit (`pip install -e ".[dev]"` provides them). `.github/workflows/checks.yml` runs the same four on pull requests. mypy also checks the bodies of the tests; a new test module must be added to the override list in `pyproject.toml`. A change users can see gets a line in `CHANGELOG.md`.
+`pytest --cov`, `ruff check .`, `ruff format --check .` and `mypy` must all pass before a commit (`pip install -e ".[dev]"` provides them). `.github/workflows/checks.yml` runs the same four on pull requests. mypy also checks the bodies of the tests. A change users can see gets a line in `CHANGELOG.md`.
 
 ## Capabilities come from the live API
 
@@ -26,4 +26,4 @@ The repo's `.env` holds a real key, and the CLI loads it. `tests/conftest.py` bl
 - **Error messages in the library name the feature, not the CLI flag** ("Upscaling takes no prompt", not "--upscale takes no prompt"): Python callers read them too.
 - **Errors:** everything raised on purpose is in `errors.py`. `generate()` wraps the failures listed in `_EXPECTED_FAILURES` (`core.py`) in `GenerationError`; anything else is a bug and must keep its traceback, so do not widen an `except`.
 - **Add an output format:** one entry in `_FORMATS` in `output.py`, which holds everything known about a format (extension, encoder, alpha, size limit). Validation and the CLI's choices derive from it; no other code names a format.
-- **Deprecate a model:** set `ModelSpec.deprecated` when Google deprecates it; delete the entry once the model is shut down.
+- **Remove a model:** delete its entry when Google deprecates it and its replacement is in the table, and name the replacement in `CHANGELOG.md` and the README. Nothing marks a model as deprecated in between.

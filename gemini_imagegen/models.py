@@ -7,25 +7,22 @@ from functools import partial
 __all__ = [
     "ASPECT_RATIOS",
     "DEFAULT_MODEL",
-    "EXTREME_ASPECT_RATIOS",
-    "GEMINI3_ASPECT_RATIOS",
-    "GEMINI_ASPECT_RATIOS",
     "IMAGE_SIZES",
     "MAX_INPUTS",
     "MODEL_SPECS",
+    "PANORAMIC_ASPECT_RATIOS",
+    "STANDARD_ASPECT_RATIOS",
     "TEMPERATURE_RANGE",
     "THINKING_LEVELS",
     "ModelSpec",
     "models_supporting",
 ]
 
-GEMINI_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
-# Wide/tall panoramic ratios. Accepted by gemini-3.1-flash-image,
-# gemini-3.1-flash-lite-image, gemini-nano-banana-2.1 and gemini-nano-banana-3;
-# rejected (HTTP 400) by gemini-2.5-flash-image and gemini-3-pro-image as of
-# October 2026.
-EXTREME_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
-GEMINI3_ASPECT_RATIOS = GEMINI_ASPECT_RATIOS + EXTREME_ASPECT_RATIOS
+STANDARD_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
+# Wide and tall panoramic ratios. Accepted by gemini-3.1-flash-lite-image,
+# gemini-nano-banana-2.1 and gemini-nano-banana-3; rejected (HTTP 400) by
+# gemini-3-pro-image as of October 2026.
+PANORAMIC_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
 
 # Every model accepts a temperature in this range and this many inputs of any
 # kind (reference images, PDFs, videos) per request.
@@ -40,13 +37,11 @@ class ModelSpec:
     model_id: str
     description: str
     aspect_ratios: tuple[str, ...]
-    image_sizes: tuple[str, ...] = ()  # the named sizes accepted; empty: none
-    # Google's deprecation note; shown in help and warned about at run time.
-    deprecated: str | None = None
+    image_sizes: tuple[str, ...]  # the named sizes accepted
+    thinking_levels: tuple[str, ...]
     # Modalities requested per generate_content call. TEXT lets a model explain
     # a refusal, but some models misbehave when it is requested.
     response_modalities: tuple[str, ...] = ("TEXT", "IMAGE")
-    thinking_levels: tuple[str, ...] = ()  # the levels accepted; empty: none
     supports_search: bool = False  # Google Search grounding
     supports_transparent: bool = False  # transparent (RGBA) output
     supports_svg: bool = False  # layered SVG output
@@ -56,11 +51,11 @@ class ModelSpec:
     supports_video: bool = False  # video inputs (file or YouTube URL)
 
 
-# A Gemini 3 family model: what the family shares, which an entry overrides
-# by field name where it differs.
+# A Gemini 3 family model, which every model here is: what the family shares,
+# which an entry overrides by field name where it differs.
 _gemini3 = partial(
     ModelSpec,
-    aspect_ratios=GEMINI3_ASPECT_RATIOS,
+    aspect_ratios=STANDARD_ASPECT_RATIOS + PANORAMIC_ASPECT_RATIOS,
     image_sizes=("1K", "2K", "4K"),
     thinking_levels=("minimal", "high"),
     supports_search=True,
@@ -69,18 +64,6 @@ _gemini3 = partial(
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
-    # The original Nano Banana: no image sizes, panoramic ratios, thinking or search.
-    "flash": ModelSpec(
-        model_id="gemini-2.5-flash-image",
-        description="Nano Banana - original model",
-        aspect_ratios=GEMINI_ASPECT_RATIOS,
-        deprecated="shutdown 2027-03-15, use flash-lite or nb21",
-    ),
-    "flash2": _gemini3(
-        model_id="gemini-3.1-flash-image",
-        description="Nano Banana 2",
-        deprecated="since 2026-10-06, no shutdown date yet, use nb21 or nb3",
-    ),
     "flash-lite": _gemini3(
         model_id="gemini-3.1-flash-lite-image",
         description="Nano Banana 2 Lite",
@@ -91,7 +74,7 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "pro": _gemini3(
         model_id="gemini-3-pro-image",
         description="Nano Banana Pro - higher quality",
-        aspect_ratios=GEMINI_ASPECT_RATIOS,
+        aspect_ratios=STANDARD_ASPECT_RATIOS,
         thinking_levels=("low", "high"),
         supports_video=False,
     ),

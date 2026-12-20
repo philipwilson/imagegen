@@ -1,11 +1,11 @@
 """Authentication precedence, and the failures a client call is expected to raise."""
 
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import google.auth.exceptions
 import pytest
 from google import genai
-from google.genai import errors
+from google.genai import errors, types
 
 from gemini_imagegen import CredentialsError, client
 from gemini_imagegen.client import API_KEY_VARIABLES, CLIENT_ERRORS
@@ -42,7 +42,9 @@ def test_create_client_prefers_api_key(monkeypatch):
     with patch.object(genai, "Client") as mock_client:
         client.create_client()
 
-    mock_client.assert_called_once_with(api_key="test-key")
+    mock_client.assert_called_once_with(
+        api_key="test-key", http_options=types.HttpOptions(timeout=600_000)
+    )
 
 
 @pytest.mark.parametrize(
@@ -60,7 +62,7 @@ def test_the_first_api_key_variable_that_is_set_wins(monkeypatch, variables, exp
     with patch.object(genai, "Client") as mock_client:
         client.create_client()
 
-    mock_client.assert_called_once_with(api_key=f"key-from-{expected}")
+    mock_client.assert_called_once_with(api_key=f"key-from-{expected}", http_options=ANY)
 
 
 def test_create_client_forces_vertex_when_env_set(monkeypatch):
@@ -81,7 +83,18 @@ def test_create_client_forces_vertex_when_env_set(monkeypatch):
         project="my-proj",
         location="us-central1",
         credentials=fake_creds,
+        http_options=types.HttpOptions(timeout=600_000),
     )
+
+
+def test_only_the_values_the_sdk_takes_for_yes_force_vertex(monkeypatch):
+    monkeypatch.setenv("GOOGLE_GENERATIVE_AI_API_KEY", "test-key")
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "yes")
+
+    with patch.object(genai, "Client") as mock_client:
+        client.create_client()
+
+    mock_client.assert_called_once_with(api_key="test-key", http_options=ANY)
 
 
 def test_create_client_falls_back_to_adc_project_and_global_location():
@@ -98,6 +111,7 @@ def test_create_client_falls_back_to_adc_project_and_global_location():
         project="adc-proj",
         location="global",
         credentials=fake_creds,
+        http_options=types.HttpOptions(timeout=600_000),
     )
 
 

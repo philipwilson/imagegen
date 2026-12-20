@@ -10,7 +10,7 @@ from PIL import Image
 from gemini_imagegen import RequestError, models
 from gemini_imagegen.inputs import ImageFile, PdfFile, VideoFile, YouTubeVideo
 from gemini_imagegen.request import ImageRequest
-from helpers import mask_files
+from tests.helpers import mask_files
 
 
 def test_aspect_ratio_defaults_to_square():
@@ -83,26 +83,23 @@ def test_non_positive_number_raises():
         ImageRequest("a cat", number=0)
 
 
-@pytest.mark.parametrize("model", ["flash2", "flash-lite", "pro", "nb21"])
+@pytest.mark.parametrize("model", ["flash-lite", "pro", "nb21"])
 def test_8k_rejected_for_models_without_it(model):
     with pytest.raises(RequestError, match="Image size '8K' is not supported"):
         ImageRequest("a cat", model=model, image_size="8K")
 
 
-@pytest.mark.parametrize("model", ["flash", "pro"])
-def test_panoramic_aspect_ratio_rejected_for_unsupported_models(model):
+def test_panoramic_aspect_ratio_rejected_for_pro():
     with pytest.raises(RequestError, match="Aspect ratio '8:1' is not supported"):
-        ImageRequest("a skyline", model=model, aspect_ratio="8:1")
-
-
-def test_image_size_rejected_for_flash():
-    with pytest.raises(RequestError, match="Image sizes are not supported"):
-        ImageRequest("a cat", model="flash", image_size="2K")
+        ImageRequest("a skyline", model="pro", aspect_ratio="8:1")
 
 
 def test_invalid_image_size_rejected():
-    with pytest.raises(RequestError, match="Image size '16K' is not supported"):
+    message = "Image size '16K' is not supported.* Choose from: 1K, 2K, 4K, 8K, or WIDTHxHEIGHT"
+    with pytest.raises(RequestError, match=message):
         ImageRequest("a cat", model="nb3", image_size="16K")
+    with pytest.raises(RequestError, match=r"Choose from: 1K, 2K, 4K$"):
+        ImageRequest("a cat", model="pro", image_size="16K")
 
 
 def test_too_many_inputs_rejected(tmp_path):
@@ -117,11 +114,6 @@ def test_temperature_out_of_range_rejected(temp):
         ImageRequest("a cat", temperature=temp)
 
 
-def test_thinking_rejected_for_flash():
-    with pytest.raises(RequestError, match="Thinking levels are not supported"):
-        ImageRequest("a cat", model="flash", thinking_level="high")
-
-
 @pytest.mark.parametrize(
     ("model", "level"),
     [
@@ -129,7 +121,7 @@ def test_thinking_rejected_for_flash():
         ("nb3", "low"),
         ("pro", "minimal"),
         ("pro", "medium"),
-        ("flash2", "medium"),
+        ("flash-lite", "medium"),
         ("flash-lite", "low"),
     ],
 )
@@ -138,10 +130,9 @@ def test_unsupported_thinking_level_rejected(model, level):
         ImageRequest("a cat", model=model, thinking_level=level)
 
 
-@pytest.mark.parametrize("model", ["flash", "flash-lite"])
-def test_google_search_rejected_for_unsupported_models(model):
+def test_google_search_rejected_for_flash_lite():
     with pytest.raises(RequestError, match="Google Search grounding is not supported"):
-        ImageRequest("today's weather", model=model, google_search=True)
+        ImageRequest("today's weather", model="flash-lite", google_search=True)
 
 
 @pytest.mark.parametrize("model", [m for m in models.MODEL_SPECS if m != "nb3"])
@@ -234,14 +225,13 @@ def test_upscale_invalid_combinations_rejected(tmp_path, kwargs, message):
         ImageRequest(**{**valid, **kwargs})
 
 
-@pytest.mark.parametrize("model", ["flash", "pro"])
-def test_video_rejected_for_unsupported_models(tmp_path, model):
+def test_video_rejected_for_pro(tmp_path):
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"x")
     with pytest.raises(RequestError, match="Video inputs are not supported"):
-        ImageRequest("a poster", model=model, inputs=[clip])
+        ImageRequest("a poster", model="pro", inputs=[clip])
     with pytest.raises(RequestError, match="Video inputs are not supported"):
-        ImageRequest("a poster", model=model, inputs=["https://youtu.be/abc123"])
+        ImageRequest("a poster", model="pro", inputs=["https://youtu.be/abc123"])
 
 
 @pytest.mark.parametrize(
@@ -274,7 +264,7 @@ def test_building_a_request_reads_nothing_from_disk(tmp_path):
 def test_inputs_are_classified_by_name():
     url = "https://youtu.be/abc123"
     request = ImageRequest("a poster", inputs=["a.png", Path("b.PDF"), "c.MOV", url])
-    assert request.inputs == ("a.png", Path("b.PDF"), "c.MOV", url)
+    assert request.inputs == request.parsed_inputs
     assert request.parsed_inputs == (
         ImageFile(Path("a.png")),
         PdfFile(Path("b.PDF")),
@@ -291,8 +281,23 @@ def test_any_other_name_is_taken_for_an_image(name):
 
 def test_inputs_may_be_any_iterable():
     request = ImageRequest("a cat", inputs=iter(["a.png", "b.png"]))
-    assert request.inputs == ("a.png", "b.png")
-    assert len(request.parsed_inputs) == 2
+    assert request.inputs == (ImageFile(Path("a.png")), ImageFile(Path("b.png")))
+
+
+def test_inputs_and_mask_are_stored_in_one_form_however_they_were_given():
+    as_text = ImageRequest("add a balloon", inputs=["a.png"], mask="sky.png")
+    as_paths = ImageRequest("add a balloon", inputs=[Path("a.png")], mask=Path("sky.png"))
+    as_inputs = ImageRequest("add a balloon", inputs=as_text.inputs, mask="sky.png")
+    assert as_text == as_paths == as_inputs
+    assert as_text.mask == Path("sky.png")
+
+
+@pytest.mark.parametrize("field", dataclasses.fields(ImageRequest), ids=lambda field: field.name)
+def test_every_field_is_checked_for_its_type(field):
+    # A field added without a check in _check_types would fail here.
+    options: dict[str, Any] = {"prompt": "a cat", field.name: object()}
+    with pytest.raises(RequestError):
+        ImageRequest(**options)
 
 
 def test_custom_dimensions_are_ascii_digits():
@@ -329,7 +334,7 @@ def test_request_errors_are_value_errors():
         ({"inputs": Path("photo.jpg")}, "inputs must be a list"),
         ({"inputs": None}, "inputs must be a list"),
         ({"inputs": [3]}, "An input must be a path or a URL, not int"),
-        ({"mask": 3}, "An input must be a path or a URL, not int"),
+        ({"mask": 3}, "mask must be a path, not int"),
         ({"number": 1.5}, "number must be a whole number"),
         ({"number": "2"}, "number must be a whole number"),
         ({"number": True}, "number must be a whole number"),

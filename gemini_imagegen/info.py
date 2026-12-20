@@ -1,18 +1,16 @@
 """Display the metadata gemini-imagegen embeds in the PNG files it saves.
 
-Exit status: 0 if the file was read, 2 if it is missing or not an image.
+Exit status: 0 if the file was read, 2 (argparse's usage error) if it is
+missing or not an image.
 """
 
 import argparse
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from PIL import Image
 
 __all__ = ["main"]
-
-EXIT_USAGE = 2  # what argparse itself exits with
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -29,11 +27,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             # about the file itself (DPI, ICC profile, JFIF fields).
             metadata = {key: value for key, value in img.info.items() if isinstance(value, str)}
     except FileNotFoundError:
-        print(f"Error: File not found: {args.image}", file=sys.stderr)
-        return EXIT_USAGE
+        parser.error(f"File not found: {args.image}")
     except (OSError, Image.DecompressionBombError) as e:
-        print(f"Error: Cannot read {args.image} as an image: {e}", file=sys.stderr)
-        return EXIT_USAGE
+        parser.error(f"Cannot read {args.image} as an image: {e}")
 
     if not metadata:
         print("No metadata found.")

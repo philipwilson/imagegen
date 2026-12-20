@@ -1,6 +1,7 @@
 """Reading the input files: what is sent for each, and which are refused before a client exists."""
 
 import io
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -104,12 +105,21 @@ def test_directory_is_not_an_input(tmp_path):
         sent(tmp_path, "a cat", inputs=[tmp_path])
 
 
-def test_image_too_large_to_open_rejected(tmp_path, monkeypatch):
+def test_an_image_too_large_to_convert_is_rejected(tmp_path, monkeypatch):
+    big = tmp_path / "big.bmp"
+    Image.new("RGB", (8, 8), "green").save(big)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10)
+    with pytest.raises(RequestError, match=r"Cannot read image .*big\.bmp"):
+        sent(tmp_path, "a cat", inputs=[big])
+
+
+def test_an_image_sent_as_it_is_is_not_opened_so_has_no_size_limit_here(tmp_path, monkeypatch):
     big = tmp_path / "big.png"
     Image.new("RGB", (8, 8), "green").save(big)
     monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10)
-    with pytest.raises(RequestError, match=r"Cannot read image .*big\.png"):
-        sent(tmp_path, "a cat", inputs=[big])
+    monkeypatch.setattr(Image, "open", Mock(side_effect=AssertionError("opened")))
+    [part] = sent(tmp_path, "a cat", inputs=[big])
+    assert part.inline_data.data == big.read_bytes()
 
 
 def test_file_that_cannot_be_read_rejected(tmp_path, monkeypatch):

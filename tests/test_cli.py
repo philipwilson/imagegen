@@ -1,5 +1,7 @@
 """The gemini-imagegen and gemini-imageinfo command lines."""
 
+import logging
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -225,6 +227,57 @@ def test_bugs_keep_their_traceback(generate, bug):
         cli.main(["A cat"])
 
 
+def _examples(text, command):
+    """The arguments of each line of text that runs command."""
+    lines = (line.strip() for line in text.splitlines())
+    return [shlex.split(line)[1:] for line in lines if line.startswith(f"{command} ")]
+
+
+_EXAMPLES = [
+    *_examples(cli._build_parser().format_help(), "gemini-imagegen"),
+    *_examples(
+        (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8"), "gemini-imagegen"
+    ),
+]
+
+
+@pytest.mark.parametrize("argv", _EXAMPLES, ids=" ".join)
+def test_every_example_in_the_help_and_the_readme_is_a_valid_request(generate, tmp_path, argv):
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("A cat", encoding="utf-8")
+    argv = [str(prompt_file) if arg == "prompt.txt" else arg for arg in argv]
+    assert run(argv) == 0
+    generate.assert_called_once()
+
+
+def test_there_are_examples_to_check():
+    assert len(_EXAMPLES) > 40
+
+
+def test_an_unwritable_output_directory_is_a_usage_error(fake_api, tmp_path, capsys):
+    calls = fake_api()
+    blocker = tmp_path / "a_file"
+    blocker.write_text("in the way")
+    assert run(["A cat", "-o", str(blocker / "out")]) == cli.EXIT_USAGE
+    assert "Error: Cannot write to the output directory" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_the_librarys_log_is_printed_once_whatever_handlers_the_program_has(
+    fake_api, tmp_path, capsys
+):
+    fake_api()
+    root = logging.getLogger()
+    extra = logging.StreamHandler(sys.stdout)
+    root.addHandler(extra)
+    try:
+        assert run(["A cat", "-o", str(tmp_path)]) == 0
+    finally:
+        root.removeHandler(extra)
+    assert capsys.readouterr().out.count("Saved: ") == 1
+    assert logging.getLogger("gemini_imagegen").propagate
+
+
 def test_progress_goes_to_stdout_and_warnings_to_stderr(fake_api, tmp_path, capsys):
     calls = fake_api([response(image_part()), response()])
     assert run(["A cat", "--model", "flash-lite", "-n", "2", "-o", str(tmp_path)]) == 0
@@ -269,16 +322,22 @@ def test_info_on_an_image_without_metadata(tmp_path, capsys):
 
 
 def test_info_missing_file(tmp_path, capsys):
-    with pytest.raises(SystemExit) as exit_:
-        info.main([str(tmp_path / "nope.png")])
-    assert exit_.value.code == 2
-    assert "File not found" in capsys.readouterr().err
+    assert info.main([str(tmp_path / "nope.png")]) == 2
+    assert capsys.readouterr().err == f"Error: File not found: {tmp_path / 'nope.png'}\n"
 
 
 def test_info_file_that_is_not_an_image(tmp_path, capsys):
     bad = tmp_path / "not_an_image.png"
     bad.write_text("garbage")
+    assert info.main([str(bad)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"Error: Cannot read {bad} as an image")
+    assert "usage" not in err
+
+
+@pytest.mark.parametrize("command", [cli, info])
+def test_both_commands_report_the_version(command, capsys):
     with pytest.raises(SystemExit) as exit_:
-        info.main([str(bad)])
-    assert exit_.value.code == 2
-    assert "not_an_image.png as an image" in capsys.readouterr().err
+        command.main(["--version"])
+    assert exit_.value.code == 0
+    assert __version__ in capsys.readouterr().out

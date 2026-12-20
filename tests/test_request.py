@@ -115,10 +115,24 @@ def test_invalid_image_size_rejected():
         ImageRequest("a cat", model="pro", image_size="16K")
 
 
-def test_too_many_inputs_rejected(tmp_path):
-    refs = [tmp_path / f"img_{i}.png" for i in range(models.MAX_INPUTS + 1)]
-    with pytest.raises(RequestError, match="At most 14 inputs are accepted, not 15"):
-        ImageRequest("a cat", inputs=refs)
+def test_the_number_of_inputs_is_left_to_the_api(tmp_path):
+    # Google's docs say 14 at most; the API took 15 (December 2026).
+    refs = [tmp_path / f"img_{i}.png" for i in range(15)]
+    assert len(ImageRequest("a cat", inputs=refs).inputs) == 15
+
+
+def test_with_no_output_format_images_are_kept_as_the_model_returns_them():
+    assert ImageRequest("a cat").output_format is None
+    assert ImageRequest("a cat", transparent=True).output_format is None
+
+
+def test_custom_dimensions_are_stored_without_leading_zeros():
+    assert ImageRequest("a cat", image_size="0640X0512").image_size == "640x512"
+
+
+def test_a_video_built_by_hand_needs_a_mime_type_in_words():
+    with pytest.raises(RequestError, match="VideoFile takes a MIME type, not int"):
+        VideoFile(Path("clip.mp4"), 5)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("temp", [-0.1, 2.1])

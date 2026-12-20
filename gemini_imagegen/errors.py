@@ -14,7 +14,7 @@ class ImagegenError(Exception):
 
 
 class RequestError(ImagegenError, ValueError):
-    """An option or an input file cannot be used. Nothing was sent."""
+    """An option, an input file or the output directory cannot be used. Nothing was sent."""
 
 
 class CredentialsError(ImagegenError):
@@ -25,8 +25,8 @@ class GenerationError(ImagegenError):
     """A run failed once it was under way.
 
     The API refused or failed a request, the network failed, or a file could
-    not be written. saved_files lists the images saved before the
-    failure, often none; __cause__ is the underlying error.
+    not be written. saved_files lists the images saved before the failure,
+    often none; __cause__ is the underlying error.
     """
 
     def __init__(self, message: str, saved_files: Sequence[Path] = ()) -> None:

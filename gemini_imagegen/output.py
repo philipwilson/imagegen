@@ -1,4 +1,4 @@
-"""Saving what the model returned: SVG, JPEG passthrough, and encoded rasters."""
+"""Saving what the model returned: as it came, or converted to the format asked for."""
 
 import io
 import logging
@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 from google.genai import types
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-__all__ = ["DEFAULT_OUTPUT_FORMAT", "OUTPUT_FORMATS", "OutputFiles", "stores_alpha"]
+__all__ = ["OUTPUT_FORMATS", "OutputFiles", "carries_metadata", "stores_alpha"]
 
 log = logging.getLogger(__name__)
 
@@ -64,24 +64,40 @@ class _Format(NamedTuple):
     embeds_metadata: bool = False  # the encoder writes the request's metadata
 
 
-# The one place to add an output format. 'jpeg' is produced by converting the
-# returned image locally: the SDK rejects ImageConfig.image_output_options
-# (native JPEG output) outside Gemini Enterprise Agent Platform mode, so it is
-# unavailable with an API key (verified December 2026).
+# The one place to add an output format. Every format is produced by
+# converting the returned image locally: the SDK rejects
+# ImageConfig.image_output_options (a format chosen by the API) outside Gemini
+# Enterprise Agent Platform mode, so it is unavailable with an API key
+# (verified December 2026).
+#
+# Left to itself, every model in MODEL_SPECS returns a JPEG, and nb3 a PNG for
+# a transparent background, each carrying Google's Content Credentials (a C2PA
+# manifest; verified December 2026). Converting an image loses them, and so
+# would writing anything into the file, which is why a run that names no
+# format saves the bytes as they came.
 _FORMATS = {
     "png": _Format("png", "image/png", _encode_png, embeds_metadata=True),
     "webp": _Format("webp", "image/webp", _encode_webp, max_side=WEBP_MAX_DIMENSION),
     "jpeg": _Format("jpg", "image/jpeg", _encode_jpeg, has_alpha=False),
 }
 OUTPUT_FORMATS = tuple(_FORMATS)
-DEFAULT_OUTPUT_FORMAT = "png"
-# What an image too large for the chosen format is saved as: it has no side limit.
+_BY_MIME_TYPE = {known.mime_type: known for known in _FORMATS.values()}
+# What an image is converted to when the format asked for cannot hold it, or
+# when none was asked for and it came in a format not in the table: this one
+# has no side limit and loses nothing.
 _UNLIMITED_FORMAT = "png"
+# What Pillow raises for data it cannot decode as an image.
+_UNREADABLE_IMAGE = (OSError, Image.DecompressionBombError)
 
 
 def stores_alpha(output_format: str) -> bool:
     """Whether output_format (one of OUTPUT_FORMATS) can hold a transparent image."""
     return _FORMATS[output_format].has_alpha
+
+
+def carries_metadata(output_format: str) -> bool:
+    """Whether files in output_format (one of OUTPUT_FORMATS) record the request's options."""
+    return _FORMATS[output_format].embeds_metadata
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
@@ -97,12 +113,15 @@ class OutputFiles:
     Files are named gemini_<run>_<number>.<extension>, where <run> is the
     time the run started. saved lists each path as soon as it is written, so
     it stays accurate if a later response fails.
+
+    output_format is one of OUTPUT_FORMATS to convert every image to, or None
+    to save each one as the model returned it.
     """
 
     def __init__(
         self,
         directory: Path,
-        output_format: str,
+        output_format: str | None,
         metadata: Mapping[str, str],
         *,
         svg: bool = False,
@@ -130,29 +149,37 @@ class OutputFiles:
         """Save every image in one response's parts; returns how many files that made.
 
         With svg a response holds the SVG followed by a flattened raster
-        preview, and the pair shares one file number. A part that is not a
-        readable image is skipped with a warning.
+        preview, and the pair shares one file number. Nothing the model
+        returned is lost to a conversion: an image that cannot be converted
+        is saved as it came, with a warning. Only a part that is neither a
+        format in the table nor readable as an image is skipped.
         """
         saved_before = len(self.saved)
-        # Whether the part before this one was an SVG, which makes a raster its
-        # preview. That order is the only one the API has been seen to use
-        # (December 2026); a raster that came first would be saved as an
-        # image of its own.
-        after_svg = False
+        # A raster that follows an SVG is its preview. That order is the only
+        # one the API has been seen to use (December 2026); a raster that came
+        # first would be saved as an image of its own.
+        previous_was_svg = False
         for data, mime_type in _returned_images(parts):
             is_svg = mime_type.startswith(SVG_MIME_TYPE)
-            is_preview, after_svg = after_svg and not is_svg, is_svg
+            is_preview = previous_was_svg and not is_svg
+            previous_was_svg = is_svg
             if is_svg:
                 extension, encoded = "svg", data
             else:
+                returned = _BY_MIME_TYPE.get(mime_type.partition(";")[0].strip())
                 try:
-                    extension, encoded = self._encode(data, mime_type)
-                except UnidentifiedImageError:
+                    extension, encoded = self._file(data, returned)
+                except _UNREADABLE_IMAGE as e:
+                    if returned is None:
+                        log.warning(
+                            "Skipped a returned part of type '%s' that is not a readable image.",
+                            mime_type,
+                        )
+                        continue
                     log.warning(
-                        "Skipped a returned part of type '%s' that is not a readable image.",
-                        mime_type,
+                        "A returned image could not be converted (%s); saving it as it came.", e
                     )
-                    continue
+                    extension, encoded = returned.extension, data
             if not is_preview:
                 self._count += 1
                 if self._svg and not is_svg:
@@ -160,12 +187,20 @@ class OutputFiles:
             self._write(extension, encoded, note=" (SVG preview)" if is_preview else "")
         return len(self.saved) - saved_before
 
-    def _encode(self, data: bytes, mime_type: str) -> tuple[str, bytes]:
-        """One returned raster image in the run's output format: (file extension, bytes)."""
-        chosen = _FORMATS[self._format]
-        if mime_type.startswith(chosen.mime_type) and not chosen.embeds_metadata:
-            # Already in the format asked for: keep the bytes instead of re-encoding.
-            return chosen.extension, data
+    def _file(self, data: bytes, returned: _Format | None) -> tuple[str, bytes]:
+        """One returned raster image as it is to be saved: (file extension, bytes).
+
+        returned is the format the model sent it in, None if that is not one
+        in the table. Raises what Pillow does for data it cannot convert.
+        """
+        asked = None if self._format is None else _FORMATS[self._format]
+        # The bytes are kept as they came if no format was asked for, or the
+        # one asked for is the one they are in and has nothing to add to them.
+        if returned is not None and (
+            asked is None or (asked is returned and not asked.embeds_metadata)
+        ):
+            return returned.extension, data
+        chosen = asked or _FORMATS[_UNLIMITED_FORMAT]
         with Image.open(io.BytesIO(data)) as image:
             if chosen.max_side is not None and max(image.size) > chosen.max_side:
                 # Never lose a generated image to an encoder limit.
@@ -173,7 +208,7 @@ class OutputFiles:
                     "%dx%d exceeds the %d-pixel limit of %s; saving as %s instead.",
                     *image.size,
                     chosen.max_side,
-                    self._format.upper(),
+                    chosen.extension.upper(),
                     _UNLIMITED_FORMAT.upper(),
                 )
                 chosen = _FORMATS[_UNLIMITED_FORMAT]

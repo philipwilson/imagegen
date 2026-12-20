@@ -2,7 +2,8 @@
 
 Exit status: 0 if at least one file was saved, 1 if the run failed or saved
 nothing, 2 for a request that could not be sent as written (a mistake on the
-command line or an unusable input file), 130 if interrupted.
+command line, an unusable input file or an output directory that cannot be
+written to), 130 if interrupted.
 """
 
 import argparse
@@ -21,7 +22,6 @@ from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
     IMAGE_SIZES,
-    MAX_INPUTS,
     MODEL_SPECS,
     PANORAMIC_ASPECT_RATIOS,
     TEMPERATURE_RANGE,
@@ -29,7 +29,7 @@ from .models import (
     ModelSpec,
     models_supporting,
 )
-from .output import DEFAULT_OUTPUT_FORMAT, OUTPUT_FORMATS
+from .output import OUTPUT_FORMATS, carries_metadata, stores_alpha
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
@@ -60,14 +60,16 @@ def _library_log_printed() -> Iterator[None]:
     """Show the library's progress and warnings on the console while the block runs."""
     logger = logging.getLogger(__package__)
     handler = _ConsoleHandler()
-    previous_level = logger.level
+    previous = logger.level, logger.propagate
+    # Printed here and nowhere else: a handler further up would print it again.
     logger.setLevel(logging.INFO)
+    logger.propagate = False
     logger.addHandler(handler)
     try:
         yield
     finally:
         logger.removeHandler(handler)
-        logger.setLevel(previous_level)
+        logger.level, logger.propagate = previous
 
 
 def _model_help() -> str:
@@ -93,6 +95,49 @@ def _has_panoramic_ratios(spec: ModelSpec) -> bool:
     return set(PANORAMIC_ASPECT_RATIOS) <= set(spec.aspect_ratios)
 
 
+def _format_help() -> str:
+    opaque = ", ".join(name for name in OUTPUT_FORMATS if not stores_alpha(name))
+    recording = ", ".join(name for name in OUTPUT_FORMATS if carries_metadata(name))
+    return (
+        "Convert each image to this format. Default: save it as the model returned it "
+        "(a JPEG, or a PNG with --transparent), which keeps Google's Content Credentials; "
+        f"a converted image has none. {opaque} is not combinable with --transparent; "
+        f"{recording} files record the prompt and options"
+    )
+
+
+def _summary(request: ImageRequest) -> str:
+    """What is about to be sent, one option per line."""
+    if request.upscale:
+        lines = [f"Upscaling {len(request.inputs)} image(s)..."]
+    else:
+        prompt = request.prompt
+        lines = [
+            f"Generating {request.number} image(s)...",
+            f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
+        ]
+    lines.append(f"  Model: {request.model_id}")
+    if request.effective_aspect_ratio is not None:
+        lines.append(f"  Aspect ratio: {request.effective_aspect_ratio}")
+    if request.temperature is not None:
+        lines.append(f"  Temperature: {request.temperature}")
+    if request.image_size is not None:
+        lines.append(f"  Image size: {request.image_size}")
+    if request.thinking_level is not None:
+        lines.append(f"  Thinking level: {request.thinking_level}")
+    if request.google_search:
+        lines.append("  Google Search grounding: enabled")
+    if request.transparent:
+        lines.append("  Background: transparent")
+    if request.svg:
+        lines.append("  Output: layered SVG with raster preview")
+    if request.mask is not None:
+        lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
+    if request.inputs:
+        lines.append(f"  Inputs: {len(request.inputs)}")
+    return "\n".join(lines)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gemini-imagegen",
@@ -107,7 +152,7 @@ Examples:
   %(prog)s -i photo.jpg "Convert to watercolor painting"
   %(prog)s -n 4 "Generate four variations"
   %(prog)s -t 1.5 "More creative output"
-  %(prog)s --format webp "Save as WebP"
+  %(prog)s --format webp "Convert to WebP"
   %(prog)s --model nb21 --image-size 4K "Ultra high-res poster"
   %(prog)s --model nb21 --aspect 8:1 --image-size 2K "Panoramic skyline banner"
   %(prog)s --thinking high "Detailed infographic explaining solar eclipses"
@@ -115,7 +160,7 @@ Examples:
   %(prog)s --model nb3 --image-size 8K "Print-resolution botanical poster"
   %(prog)s --transparent "Die-cut sticker of a smiling red apple"
   %(prog)s --svg "Flat coffee shop logo with the text HELLO BREW"
-  %(prog)s --format jpeg "Photo of a lighthouse at dusk"
+  %(prog)s --format png "Photo of a lighthouse at dusk"
   %(prog)s --image-size 1280x720 "Video thumbnail of a rocket launch"
   %(prog)s -i photo.jpg --mask sky.png "Add a hot air balloon"
   %(prog)s --upscale -i photo.jpg --image-size 4K
@@ -134,7 +179,7 @@ Examples:
         dest="inputs",
         metavar="INPUT",
         help=(
-            f"Input(s), max {MAX_INPUTS}, repeatable: reference image(s) for editing, PDF "
+            "Input(s), repeatable: reference image(s) for editing, PDF "
             "files, and video files or YouTube URLs. Video is supported by: "
             f"{_models(lambda s: s.supports_video)}"
         ),
@@ -161,15 +206,7 @@ Examples:
         type=float,
         help="Generation temperature, {}-{}".format(*TEMPERATURE_RANGE),
     )
-    parser.add_argument(
-        "--format",
-        metavar=_one_of(OUTPUT_FORMATS),
-        default=DEFAULT_OUTPUT_FORMAT,
-        help=(
-            f"Output format. Default: {DEFAULT_OUTPUT_FORMAT}. jpeg is not combinable with "
-            "--transparent; only png files carry prompt metadata"
-        ),
-    )
+    parser.add_argument("--format", metavar=_one_of(OUTPUT_FORMATS), help=_format_help())
     parser.add_argument(
         "--output",
         "-o",
@@ -289,6 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mask=args.mask,
             upscale=args.upscale,
         )
+        print(_summary(request))
         with _library_log_printed():
             saved_files = generate(request, args.output)
     except GenerationError as e:

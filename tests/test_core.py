@@ -1,5 +1,8 @@
 """generate() against a fake client: what is sent, what comes back, and how a run fails."""
 
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 from google.genai import errors, types
 from PIL import Image
@@ -13,7 +16,15 @@ from gemini_imagegen import (
     generate_image,
     models,
 )
-from tests.helpers import blob_part, fake_client, image_part, mask_files, numbered, response
+from tests.helpers import (
+    blob_part,
+    fake_client,
+    image_part,
+    mask_files,
+    numbered,
+    png_bytes,
+    response,
+)
 
 
 def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api):
@@ -45,7 +56,7 @@ def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api
 
 def test_the_requests_metadata_is_embedded_in_the_png(tmp_path, fake_api):
     fake_api()
-    request = ImageRequest("a golden mountain", model="nb21", temperature=0.7)
+    request = ImageRequest("a golden mountain", model="nb21", temperature=0.7, output_format="png")
     saved = generate(request, tmp_path)
     with Image.open(saved[0]) as img:
         assert {key: img.info[key] for key in request.metadata()} == request.metadata()
@@ -247,7 +258,7 @@ def test_a_model_that_answers_in_words_alone_is_reported_as_that(tmp_path, fake_
 
 
 def test_a_returned_part_that_is_no_image_is_reported_as_that(tmp_path, fake_api, caplog):
-    fake_api([response(blob_part(b"junk"))])
+    fake_api([response(blob_part(b"junk", "application/octet-stream"))])
     assert generate(ImageRequest("a cat"), tmp_path) == []
     expected = "No image was saved: what the model returned could not be read as an image."
     assert expected in caplog.text
@@ -271,10 +282,9 @@ def test_nothing_is_sent_if_the_output_directory_cannot_be_written_to(tmp_path, 
     calls = fake_api()
     read_only = tmp_path / "read_only"
     read_only.mkdir(mode=0o555)
-    with pytest.raises(GenerationError, match="Permission denied") as raised:
+    with pytest.raises(RequestError, match=r"Cannot write to the output directory .*read_only"):
         generate(ImageRequest("a cat"), read_only)
     assert calls == []
-    assert raised.value.saved_files == []
 
 
 def test_each_response_without_an_image_is_warned_about(tmp_path, fake_api, caplog):
@@ -310,16 +320,16 @@ def test_failure_before_saving_reports_no_saved_files(tmp_path, fake_api):
 
 def test_write_failure_mid_response_keeps_the_earlier_files(tmp_path, fake_api, monkeypatch):
     fake_api([response(image_part("red"), image_part("blue"))])
-    real_save = Image.Image.save
-    saves = []
+    real_open = Path.open
+    opened = []
 
-    def failing_save(self, fp, *args, **kwargs):
-        saves.append(fp)
-        if len(saves) == 2:
+    def failing_open(self, *args, **kwargs):
+        opened.append(self)
+        if len(opened) == 2:
             raise PermissionError("disk is read-only")
-        return real_save(self, fp, *args, **kwargs)
+        return real_open(self, *args, **kwargs)
 
-    monkeypatch.setattr(Image.Image, "save", failing_save)
+    monkeypatch.setattr(Path, "open", failing_open)
     with pytest.raises(GenerationError, match="read-only") as exc:
         generate(ImageRequest("two squares"), tmp_path)
     assert numbered(exc.value.saved_files) == ["1.png"]
@@ -338,14 +348,25 @@ def test_network_failure_is_a_generation_error(tmp_path, fake_api):
         generate(ImageRequest("a cat"), tmp_path)
 
 
-def test_unusable_output_directory_is_a_generation_error(tmp_path, fake_api):
-    calls = fake_api()
+def test_an_output_directory_that_cannot_be_made_is_a_request_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "create_client", Mock(side_effect=AssertionError("too early")))
     blocker = tmp_path / "a_file"
     blocker.write_text("in the way")
-    with pytest.raises(GenerationError) as exc:
+    with pytest.raises(RequestError, match="Cannot write to the output directory") as exc:
         generate(ImageRequest("a cat"), blocker / "out")
     assert isinstance(exc.value.__cause__, OSError)
-    assert calls == []
+
+
+def test_a_returned_image_that_cannot_be_converted_does_not_stop_the_run(
+    tmp_path, fake_api, caplog
+):
+    truncated = png_bytes(size=(64, 64))[:60]
+    calls = fake_api([response(blob_part(truncated)), response(image_part())])
+    saved = generate(ImageRequest("a cat", number=2, output_format="webp"), tmp_path)
+    assert numbered(saved) == ["1.png", "2.webp"]
+    assert saved[0].read_bytes() == truncated
+    assert len(calls) == 2
+    assert "could not be converted" in caplog.text
 
 
 def test_a_bug_is_not_dressed_up_as_a_generation_error(tmp_path, fake_api):

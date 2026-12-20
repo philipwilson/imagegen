@@ -8,7 +8,6 @@ __all__ = [
     "ASPECT_RATIOS",
     "DEFAULT_MODEL",
     "IMAGE_SIZES",
-    "MAX_INPUTS",
     "MODEL_SPECS",
     "PANORAMIC_ASPECT_RATIOS",
     "STANDARD_ASPECT_RATIOS",
@@ -24,10 +23,11 @@ STANDARD_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16
 # gemini-3-pro-image as of October 2026.
 PANORAMIC_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
 
-# Every model accepts a temperature in this range and this many inputs of any
-# kind (reference images, PDFs, videos) per request.
+# Every model accepts a temperature in this range; flash-lite and nb3 answered
+# HTTP 400 just outside either end (verified December 2026). The number of
+# inputs is not limited here: Google's docs give 14 as the most, but both
+# models took 15 (December 2026).
 TEMPERATURE_RANGE = (0.0, 2.0)
-MAX_INPUTS = 14
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,7 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
         # (verified October 2026) or video inputs (verified December 2026).
         "pro": ModelSpec(
             model_id="gemini-3-pro-image",
-            description="Nano Banana Pro - higher quality",
+            description="Nano Banana Pro",
             aspect_ratios=STANDARD_ASPECT_RATIOS,
             image_sizes=_SIZES_TO_4K,
             thinking_levels=("low", "high"),
@@ -99,7 +99,7 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
         # were verified against the Gemini API in December 2026.
         "nb3": ModelSpec(
             model_id="gemini-nano-banana-3",
-            description="Nano Banana 3 - latest, up to 8K",
+            description="Nano Banana 3",
             aspect_ratios=_ALL_ASPECT_RATIOS,
             image_sizes=(*_SIZES_TO_4K, "8K"),
             thinking_levels=("minimal", "medium", "high"),

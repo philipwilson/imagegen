@@ -29,8 +29,8 @@
 - **Python: a keyword that `ImageRequest` or `generate_image()` does not take is a `TypeError`**, as for any function; it was a `RequestError`. `ImageRequest` now has an ordinary signature, which an editor can show.
 - A sweep says how many runs and requests it will make before it sends the first, and its runs share one client.
 - `--help` lists the options under four headings.
-- Every run of a sweep is made ready before the first is sent. Each input file is read once, so all the runs send the same bytes even if the file changes meanwhile, and every run's name is claimed, so a name too long for the disk is a mistake that costs nothing; it used to stop the sweep after the runs before it had been paid for. An input that cannot be read is now reported before the request's summary is printed.
-- A file is announced (`on_saved`, `--quiet`) once its sidecar is written too, so whatever acts on the path finds the record there.
+- Every run of a sweep is made ready before the first is sent. Each input file is read once, so all the runs send the same bytes even if the file changes meanwhile, and every run's name is claimed, with room for the name of its last image, so a name too long for the disk is a mistake that costs nothing; it used to stop the sweep after the runs before it had been paid for. An input that cannot be read is now reported before the request's summary is printed.
+- A file is announced (`on_saved`, `--quiet`) once its sidecar is written too, so whatever acts on the path finds the record there. A run interrupted between the two has saved an image it did not announce; the result and `--json` have it.
 
 ### Fixed
 

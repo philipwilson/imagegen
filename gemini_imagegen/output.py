@@ -13,7 +13,14 @@ from google.genai import types
 from PIL import Image
 
 from ._images import UNREADABLE_IMAGE, upright
-from .formats import FALLBACK_FORMAT, Format, format_named, format_of, media_type
+from .formats import (
+    FALLBACK_FORMAT,
+    OUTPUT_FORMATS,
+    Format,
+    format_named,
+    format_of,
+    media_type,
+)
 from .records import SIDECAR_SUFFIX, sidecar_bytes
 from .result import SavedImage
 
@@ -24,6 +31,11 @@ log = logging.getLogger(__name__)
 _SVG_MIME_TYPE = "image/svg+xml"
 # What an SVG is saved under, by which a saved file is known to be one.
 SVG_SUFFIX = ".svg"
+# The longest ending a run's file can have: the room a name must leave.
+_LONGEST_SUFFIX = max(
+    (SVG_SUFFIX, SIDECAR_SUFFIX, *(f".{format_named(name).extension}" for name in OUTPUT_FORMATS)),
+    key=len,
+)
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
@@ -128,6 +140,12 @@ class OutputFiles:
     the object in a with statement. A run that is killed leaves it behind,
     which costs later runs of that name a suffix and nothing else.
 
+    expected is how many images the run is likely to save. The directory is
+    asked, as the name is claimed, whether it takes a file name as long as
+    the last of that many would have; OSError if it does not. A run can
+    still save more than expected, since one response can hold several
+    images, and a name that only just fits can fail then.
+
     output_format is one of OUTPUT_FORMATS to convert every image to, or None
     to save each one as the model returned it; metadata is what a format that
     records the request's options is given to record. record, if given, is
@@ -144,6 +162,7 @@ class OutputFiles:
         metadata: Mapping[str, str],
         *,
         name: str | None = None,
+        expected: int = 1,
         record: Mapping[str, object] | None = None,
         started: datetime | None = None,
         on_saved: Callable[[Path], None] | None = None,
@@ -157,7 +176,9 @@ class OutputFiles:
         self._images: list[SavedImage] = []
         self._count = 0
         self._claim: Path | None
-        self._name, self._claim = self._claimed(timed_name(started) if name is None else name)
+        self._name, self._claim = self._claimed(
+            timed_name(started) if name is None else name, expected
+        )
 
     def __enter__(self) -> "OutputFiles":
         return self
@@ -180,8 +201,11 @@ class OutputFiles:
         except OSError as e:
             log.warning("Could not remove %s: %s.", claim, e.strerror or e)
 
-    def _claimed(self, name: str) -> tuple[str, Path]:
+    def _claimed(self, name: str, expected: int) -> tuple[str, Path]:
         """The first of name, name-2, name-3... that is free, and the file that claims it.
+
+        Raises OSError if the directory has no room for the names of
+        expected images under the one claimed.
 
         The claim is created exclusively, so of two runs that want a name at
         the same moment only one gets it. A name with files under it is
@@ -206,6 +230,8 @@ class OutputFiles:
                 taken = any(
                     _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
                 )
+                if not taken:
+                    self._check_room_for(f"{run}_{expected}{_LONGEST_SUFFIX}")
             except BaseException:  # an interrupt too; it is raised again
                 # Nothing holds the claim yet, so nothing else would give it up.
                 with suppress(OSError):
@@ -215,6 +241,20 @@ class OutputFiles:
                 claim.unlink()
                 continue
             return run, claim
+
+    def _check_room_for(self, file_name: str) -> None:
+        """Raise OSError unless the directory takes a file name as long as file_name.
+
+        How long a name may be, and whether in bytes or in characters, is
+        the disk's to say, so it is asked: with a hidden file whose name is
+        file_name's, a dot in place of its last character.
+        """
+        probe = self._directory / f".{file_name[:-1]}"
+        try:
+            probe.open("x").close()
+        except FileExistsError:
+            return  # left by a run that was killed; it fits
+        probe.unlink()
 
     @property
     def count(self) -> int:

@@ -39,7 +39,7 @@ from .errors import (
     UnreadableResponseError,
 )
 from .output import SVG_SUFFIX, OutputFiles
-from .parts import input_part, mask_edit_parts
+from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageOptions, ImageRequest
 from .result import GenerationResult, ResponseOutcome
@@ -138,10 +138,11 @@ def prepared(
 
     What can be known to fail is known before the block starts, and so
     before anything is sent. In order: every input file is read, once
-    however many requests name it, so that all of them send the same bytes;
-    the client is made, if none is given; and each request's name is claimed
-    in output_dir. After the block the claims are given up and a client made
-    here is closed.
+    however many requests name it and whatever they use it as, so that all
+    of them send the same bytes; the client is made, if none is given; and
+    each request's name is claimed in output_dir, with room for the names of
+    as many images as it has requests (see OutputFiles). After the block the
+    claims are given up and a client made here is closed.
 
     Raises RequestError and CredentialsError as generate() does.
     """
@@ -150,7 +151,10 @@ def prepared(
         raise RequestError("The output directory's name cannot hold a null character")
     for _, name in requests:
         check_name(name)
-    read_input, read_mask_edit = cache(input_part), cache(mask_edit_parts)
+    # A file is read once whatever is made of it, and each thing made of it is made once.
+    read = reading_once()
+    read_input = cache(partial(input_part, read=read))
+    read_mask_edit = cache(partial(mask_edit_parts, read=read))
     contents = [build_contents(request, read_input, read_mask_edit) for request, _ in requests]
     with ExitStack() as stack:
         if client is None:
@@ -216,6 +220,7 @@ def _output_files(
             request.output_format,
             request.metadata(),
             name=name,
+            expected=request.number,
             record=record_of(request) if sidecar else None,
             on_saved=on_saved,
         )

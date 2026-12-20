@@ -1287,3 +1287,12 @@ def test_like_leaves_the_shape_of_a_mask_edit_to_its_input_whatever_the_config_s
     Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
     assert run(["--like", str(image), "-i", str(base), "--mask", str(mask)]) == 0
     assert sent(generate).effective_aspect_ratio is None
+
+
+def test_a_sweep_whose_last_images_name_would_not_fit_sends_nothing(fake_api, tmp_path, capsys):
+    calls = fake_api()
+    argv = ["A cat", "--name", "a" * 242, "--sweep", "temperature=0.1,0.2", "-n", "1000"]
+    assert run([*argv, "--format", "webp", "-o", str(tmp_path)]) == cli.EXIT_USAGE
+    assert "Cannot write to the output directory" in capsys.readouterr().err
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []

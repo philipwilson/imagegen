@@ -729,3 +729,22 @@ def test_a_record_that_cannot_be_written_as_text_is_a_request_error(
     with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
         generate(ImageRequest("a cat"), tmp_path, sidecar=True)
     assert calls == []
+
+
+def test_a_file_used_twice_in_one_request_is_read_once(tmp_path, fake_api, monkeypatch):
+    calls = fake_api()
+    base, mask = mask_files(tmp_path)
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def counted(self: Path) -> bytes:
+        reads.append(self)
+        return read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counted)
+    # The image the mask edit changes, and the same file again as a reference.
+    request = ImageRequest("Add a balloon", inputs=[base, base], mask=mask)
+    generate(request, tmp_path / "out")
+    assert reads == [base, mask]
+    _, edited, _, reference = calls[0]["contents"]
+    assert edited.inline_data.data == reference.inline_data.data

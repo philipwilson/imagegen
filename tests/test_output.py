@@ -580,7 +580,7 @@ def test_webp_keeps_a_colour_marked_transparent_as_transparent(
     files.save_parts([blob_part(buffer.getvalue())])
     with Image.open(saved(files)[0]) as img:
         assert img.format == "WEBP"
-        assert img.convert("RGBA").getpixel((0, 0))[3] == 0
+        assert img.convert("RGBA").getchannel("A").getpixel((0, 0)) == 0
 
 
 def on_its_side_jpeg() -> bytes:
@@ -646,3 +646,22 @@ def test_closing_twice_does_not_give_up_another_runs_claim(tmp_path):
     with OutputFiles(tmp_path, None, {}, name="tabby"):
         first.close()
         assert [path.name for path in tmp_path.iterdir()] == [".tabby.claimed"]
+
+
+def test_a_name_must_leave_room_for_the_last_image_expected(tmp_path):
+    # NAME_999.json is as long as a file name gets on most disks; NAME_1000.json is not.
+    name = "a" * 246
+    with pytest.raises(OSError, match="too long"):
+        OutputFiles(tmp_path, None, {}, name=name, expected=1000)
+    assert list(tmp_path.iterdir()) == []
+    with OutputFiles(tmp_path, None, {}, name=name, expected=999):
+        assert [path.name for path in tmp_path.iterdir()] == [f".{name}.claimed"]
+
+
+def test_asking_the_directory_for_room_survives_what_a_killed_run_left(tmp_path):
+    left_behind = tmp_path / ".tabby_1.jso"
+    left_behind.touch()
+    with OutputFiles(tmp_path, None, {}, name="tabby") as files:
+        files.save_parts([jpeg_part()])
+    assert left_behind.exists()
+    assert left_in(tmp_path) == ["tabby_1.jpg"]

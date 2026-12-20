@@ -1,7 +1,7 @@
 """The inputs as they are sent: each file read once, into the part the request carries."""
 
 import io
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -12,7 +12,11 @@ from ._images import UNREADABLE_IMAGE, upright
 from .errors import RequestError
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
 
-__all__ = ["input_part", "mask_edit_parts"]
+__all__ = ["Reader", "input_part", "mask_edit_parts", "reading_once"]
+
+# Gives a file's bytes; the second argument says what the file is, for the
+# RequestError it raises if there are none.
+Reader = Callable[[Path, str], bytes]
 
 _YOUTUBE_MIME_TYPE = "video/mp4"
 _PDF_MIME_TYPE = "application/pdf"
@@ -52,41 +56,65 @@ _ACCEPTED_INPUTS = (
 )
 
 
-def input_part(item: Input) -> types.Part:
-    """item as it is sent, its file read once. Raises RequestError if it cannot be used."""
+def reading_once() -> Reader:
+    """A reader that reads each file once and gives those bytes for it from then on.
+
+    For the requests of one command: whatever they make of a file, as an
+    input or as the image a mask edit changes, they make it of the same bytes.
+    """
+    held: dict[Path, bytes] = {}
+
+    def read(path: Path, noun: str) -> bytes:
+        if path not in held:
+            held[path] = _read(path, noun)
+        return held[path]
+
+    return read
+
+
+def input_part(item: Input, read: Reader | None = None) -> types.Part:
+    """item as it is sent. Raises RequestError if it cannot be used.
+
+    read gives its file's bytes; left out, the file is read.
+    """
+    read = read or _read
     match item:
         case YouTubeVideo(url):
             file_data = types.FileData(file_uri=url, mime_type=_YOUTUBE_MIME_TYPE)
             return types.Part(file_data=file_data)
         case ImageFile(path):
-            data, mime_type = _sent_image(path)
+            data, mime_type = _sent_image(path, read)
         case PdfFile(path):
-            data, mime_type = _read(path, "PDF"), _PDF_MIME_TYPE
+            data, mime_type = read(path, "PDF"), _PDF_MIME_TYPE
         case VideoFile(path, mime_type):
-            data = _read(path, "video")
+            data = read(path, "video")
     return types.Part(inline_data=types.Blob(data=data, mime_type=mime_type))
 
 
-def mask_edit_parts(base_path: Path, mask_path: Path) -> tuple[types.Part, types.Part]:
+def mask_edit_parts(
+    base_path: Path, mask_path: Path, read: Reader | None = None
+) -> tuple[types.Part, types.Part]:
     """The base image and the mask of a mask edit, each labelled with its role.
 
     Raises RequestError if the pair breaks a rule the API enforces: the base
     image is opaque, and the mask is a PNG with the base image's pixel
     dimensions and some white in it. A HEIC or HEIF base image cannot be
     opened here, so what the mask is checked against is left to the API.
+    read is as for input_part().
     """
-    base, base_size = _base_image_part(base_path)
-    return base, _mask_part(mask_path, base_size)
+    read = read or _read
+    base, base_size = _base_image_part(base_path, read)
+    return base, _mask_part(mask_path, base_size, read)
 
 
-def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int] | None]:
+def _base_image_part(path: Path, read: Reader) -> tuple[types.Part, tuple[int, int] | None]:
     """The image a mask edit changes, and its size as displayed, which its mask must have.
 
     The size is None for a HEIC or HEIF photo, which Pillow does not read: the
     Gemini API took one as the base image (verified December 2026) and makes
     the checks itself.
     """
-    data, mime_type = _sent_image(path)
+    data, mime_type = _sent_image(path, read)
     size = None
     if mime_type not in _HEIF_MIME_TYPES.values():
         with _decoded(data, path, "image") as image:
@@ -101,9 +129,9 @@ def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int] | None]:
     return _labelled(blob, types.ImageReferenceType.BASE_IMAGE), size
 
 
-def _mask_part(path: Path, base_size: tuple[int, int] | None) -> types.Part:
+def _mask_part(path: Path, base_size: tuple[int, int] | None, read: Reader) -> types.Part:
     """The mask of a mask edit on an image of base_size, if that is known."""
-    data = _read(path, "mask")
+    data = read(path, "mask")
     with _decoded(data, path, "mask") as mask:
         if mask.format != "PNG":
             raise RequestError(f"The mask must be a PNG file, got {mask.format}: {path}")
@@ -154,12 +182,12 @@ def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Ima
         raise RequestError(f"Cannot read {noun} {path}: {e}") from e
 
 
-def _sent_image(path: Path) -> tuple[bytes, str]:
+def _sent_image(path: Path, read: Reader) -> tuple[bytes, str]:
     """(bytes, MIME type) an image file is sent as: its own, or a PNG copy's.
 
     The copy is for a format that is not sent as it is.
     """
-    data = _read(path, "image")
+    data = read(path, "image")
     mime_type = _own_mime_type(data)
     if mime_type is not None:
         return data, mime_type

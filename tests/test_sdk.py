@@ -55,7 +55,7 @@ def answer(*parts: dict[str, Any], **rest: Any) -> dict[str, Any]:
 
 
 @pytest.fixture
-def api():
+def api(monkeypatch):
     """A client whose requests are answered here; returns (connect, requests seen).
 
     connect(*answers) gives the client. Each answer is a status and a JSON
@@ -63,6 +63,8 @@ def api():
     """
     seen: list[tuple[str, dict[str, Any]]] = []
     clients: list[Client] = []
+    # Where the SDK would send instead, if the environment named a place.
+    monkeypatch.delenv("GOOGLE_GEMINI_BASE_URL", raising=False)
 
     def connect(*answers: Any) -> Client:
         waiting = iter(answers)

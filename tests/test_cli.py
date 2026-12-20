@@ -14,8 +14,10 @@ from PIL.PngImagePlugin import PngInfo
 from gemini_imagegen import (
     CredentialsError,
     GenerationError,
+    GenerationResult,
     ImageRequest,
     RequestError,
+    ResponseOutcome,
     __version__,
     cli,
     info,
@@ -35,7 +37,8 @@ def run(argv):
 @pytest.fixture
 def generate(tmp_path):
     """cli.generate replaced by a mock that reports one saved file."""
-    with patch.object(cli, "generate", return_value=[tmp_path / "gemini_1.png"]) as mock:
+    result = GenerationResult((ResponseOutcome((tmp_path / "gemini_1.png",)),))
+    with patch.object(cli, "generate", return_value=result) as mock:
         yield mock
 
 
@@ -159,7 +162,7 @@ def test_empty_prompt_file_is_a_usage_error(tmp_path, capsys):
 
 
 def test_exit_status_is_1_when_nothing_was_saved(generate):
-    generate.return_value = []
+    generate.return_value = GenerationResult((ResponseOutcome(()),))
     assert run(["A cat"]) == 1
 
 
@@ -209,7 +212,7 @@ def test_files_saved_before_a_failure_are_listed(generate, tmp_path, capsys):
     assert run(["A cat", "-n", "3"]) == 1
     err = capsys.readouterr().err
     assert "Error generating image: 503 overloaded" in err
-    assert "2 file(s) were saved before the failure" in err
+    assert "The run stopped early, after saving 2 files:" in err
     assert str(saved[0]) in err
     assert str(saved[1]) in err
 
@@ -234,7 +237,7 @@ def _examples(text, command):
 
 
 _EXAMPLES = [
-    *_examples(cli._build_parser().format_help(), "gemini-imagegen"),
+    *_examples(cli.build_parser().format_help(), "gemini-imagegen"),
     *_examples(
         (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8"), "gemini-imagegen"
     ),
@@ -278,16 +281,37 @@ def test_the_librarys_log_is_printed_once_whatever_handlers_the_program_has(
     assert logging.getLogger("gemini_imagegen").propagate
 
 
+def test_the_librarys_log_is_as_quiet_afterwards_as_it_was_before(fake_api, tmp_path):
+    fake_api()
+    library = logging.getLogger("gemini_imagegen")
+    level = library.level
+    library.setLevel(logging.WARNING)
+    try:
+        assert run(["A cat", "-o", str(tmp_path)]) == 0
+        assert not logging.getLogger("gemini_imagegen.core").isEnabledFor(logging.INFO)
+    finally:
+        library.setLevel(level)
+
+
+def test_a_request_that_cannot_be_sent_is_not_announced_as_under_way(tmp_path, capsys):
+    assert run(["A cat", "-i", str(tmp_path / "nope.jpg")]) == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out.startswith("Request: 1 image\n")
+    assert "Sending" not in captured.out
+    assert "Error: Image not found" in captured.err
+
+
 def test_progress_goes_to_stdout_and_warnings_to_stderr(fake_api, tmp_path, capsys):
     calls = fake_api([response(image_part()), response()])
     assert run(["A cat", "--model", "flash-lite", "-n", "2", "-o", str(tmp_path)]) == 0
     assert calls[0]["contents"] == ["A cat"]
     captured = capsys.readouterr()
-    assert "Generating 2 image(s)..." in captured.out
+    assert captured.out.startswith("Request: 2 images\n")
+    assert "Sending request 1/2..." in captured.out
     assert "  Model: gemini-3.1-flash-lite-image" in captured.out
     assert f"Saved: {tmp_path}" in captured.out
-    assert "Saved 1 file(s)" in captured.out
-    assert captured.err == "Warning: No image 2/2 was saved: the model gave no reason.\n"
+    assert captured.out.endswith("\nSaved 1 file\n")
+    assert captured.err == "Warning: Response 2/2 held no image: the model gave no reason.\n"
 
 
 def test_package_runs_as_a_module():
@@ -308,6 +332,7 @@ def test_info_prints_the_embedded_options(tmp_path, capsys):
     meta = PngInfo()
     meta.add_text("prompt", "a teapot")
     meta.add_text("image_size", "4K")
+    meta.add_text("Software", "another program's entry")
     Image.new("RGB", (4, 4), "white").save(img_path, pnginfo=meta, dpi=(72, 72))
 
     assert info.main([str(img_path)]) == 0
@@ -318,7 +343,7 @@ def test_info_on_an_image_without_metadata(tmp_path, capsys):
     img_path = tmp_path / "plain.jpg"
     Image.new("RGB", (4, 4), "white").save(img_path)
     assert info.main([str(img_path)]) == 0
-    assert capsys.readouterr().out == "No metadata found.\n"
+    assert capsys.readouterr().out == "No recorded options found.\n"
 
 
 def test_info_missing_file(tmp_path, capsys):

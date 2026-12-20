@@ -1,15 +1,16 @@
 """ImageRequest: validation against the model table."""
 
 import dataclasses
+import inspect
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 from PIL import Image
 
 from gemini_imagegen import RequestError, models
 from gemini_imagegen.inputs import ImageFile, PdfFile, VideoFile, YouTubeVideo
-from gemini_imagegen.request import ImageRequest
+from gemini_imagegen.request import METADATA_KEYS, ImageOptions, ImageRequest
 from tests.helpers import mask_files
 
 
@@ -126,6 +127,21 @@ def test_with_no_output_format_images_are_kept_as_the_model_returns_them():
     assert ImageRequest("a cat", transparent=True).output_format is None
 
 
+def test_an_absurdly_long_size_is_a_request_error():
+    with pytest.raises(RequestError, match="is not supported"):
+        ImageRequest("a cat", image_size="1" * 5000 + "x1")
+
+
+def test_generate_images_keywords_are_the_requests_own():
+    # ImageOptions restates the signature so that a type checker can read it.
+    parameters = get_type_hints(ImageRequest.__init__)
+    del parameters["prompt"], parameters["return"]
+    assert get_type_hints(ImageOptions) == parameters
+    assert (
+        list(ImageOptions.__annotations__) == list(inspect.signature(ImageRequest).parameters)[1:]
+    )
+
+
 def test_custom_dimensions_are_stored_without_leading_zeros():
     assert ImageRequest("a cat", image_size="0640X0512").image_size == "640x512"
 
@@ -170,11 +186,11 @@ def test_transparent_and_svg_rejected_for_unsupported_models(model):
         ImageRequest("a logo", model=model, svg=True)
 
 
-def test_svg_rejects_search_and_large_sizes():
+def test_svg_rejects_search_and_8k():
     with pytest.raises(RequestError, match="SVG output cannot be combined with Google Search"):
         ImageRequest("a logo", model="nb3", svg=True, google_search=True)
-    with pytest.raises(RequestError, match="Image size '4K' is not supported with SVG output"):
-        ImageRequest("a logo", model="nb3", svg=True, image_size="4K")
+    with pytest.raises(RequestError, match="Image size '8K' is not supported with SVG output"):
+        ImageRequest("a logo", model="nb3", svg=True, image_size="8k")
 
 
 def test_jpeg_rejected_with_transparent():
@@ -201,9 +217,9 @@ def test_custom_dimensions_rejected_for_unsupported_models(model):
         ImageRequest("a cat", model=model, image_size="1024x768")
 
 
-def test_custom_dimensions_rejected_with_svg():
-    with pytest.raises(RequestError, match="'1024x768' is not supported with SVG output"):
-        ImageRequest("a logo", model="nb3", svg=True, image_size="1024x768")
+@pytest.mark.parametrize("size", ["1K", "4K", "1024x768"])
+def test_svg_takes_every_size_the_api_was_seen_to_take(size):
+    assert ImageRequest("a logo", model="nb3", svg=True, image_size=size).image_size == size
 
 
 def test_mask_requirements(tmp_path):
@@ -403,3 +419,15 @@ def test_metadata_lists_only_the_options_in_use(tmp_path):
         "background": "transparent",
         "mask_edit": "true",
     }
+
+
+def test_metadata_is_written_under_the_listed_keys(tmp_path):
+    base, mask = mask_files(tmp_path)
+    requests = [
+        ImageRequest("a cat", temperature=1.0, thinking_level="high", google_search=True),
+        ImageRequest("a cat", transparent=True, inputs=[base], mask=mask, aspect_ratio="1:1"),
+        ImageRequest("a cat", svg=True),
+        ImageRequest(inputs=[base], upscale=True, image_size="4K"),
+    ]
+    written = [key for request in requests for key in request.metadata()]
+    assert set(written) == set(METADATA_KEYS)

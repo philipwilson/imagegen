@@ -1,5 +1,6 @@
 """The README keeps up with the model table and the command line."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ def _capability_row(alias):
     """The model's row of the README's capability table, as MODEL_SPECS has it."""
     spec = models.MODEL_SPECS[alias]
     flags = [
-        set(models.PANORAMIC_ASPECT_RATIOS) <= set(spec.aspect_ratios),
+        spec.supports_panoramic,
         spec.supports_search,
         spec.supports_video,
         spec.supports_transparent,
@@ -34,7 +35,7 @@ def _capability_row(alias):
 @pytest.mark.parametrize("alias", models.MODEL_SPECS)
 def test_readme_lists_every_model_as_the_table_describes_it(alias):
     spec = models.MODEL_SPECS[alias]
-    assert f"| `--model {alias}` | `{spec.model_id}` | {spec.description} |" in README
+    assert f"| `--model {alias}` | `{spec.model_id}` | {spec.name} |" in README
 
 
 @pytest.mark.parametrize("alias", models.MODEL_SPECS)
@@ -47,12 +48,8 @@ def test_readme_names_the_default_model():
 
 
 def test_readme_documents_every_option():
-    options = [
-        option
-        for action in cli._build_parser()._actions
-        for option in action.option_strings
-        if option.startswith("--") and option not in ("--help", "--version")
-    ]
-    assert options
+    options = set(re.findall(r"--[a-z][a-z-]+", cli.build_parser().format_usage()))
+    options -= {"--version"}
+    assert len(options) > 10
     missing = [option for option in options if f"`{option}`" not in README]
     assert missing == []

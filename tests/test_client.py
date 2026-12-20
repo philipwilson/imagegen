@@ -1,5 +1,7 @@
 """Authentication precedence, and the failures a client call is expected to raise."""
 
+import importlib
+import importlib.util
 from unittest.mock import ANY, patch
 
 import google.auth.exceptions
@@ -29,11 +31,16 @@ def test_client_errors_cover_the_sdk_auth_and_transport():
         errors.UnknownApiResponseError,
         errors.ContinuationInterruptedError,
         google.auth.exceptions.RefreshError,
-        *client._transport_errors(),
     ):
         assert issubclass(expected, CLIENT_ERRORS)
-    assert client._transport_errors()
     assert not issubclass(RuntimeError, CLIENT_ERRORS)
+
+
+def test_client_errors_cover_whichever_transport_the_sdk_has():
+    names = [name for name in ("httpx2", "httpx") if importlib.util.find_spec(name)]
+    assert names
+    for name in names:
+        assert issubclass(importlib.import_module(name).ConnectError, CLIENT_ERRORS)
 
 
 def test_create_client_prefers_api_key(monkeypatch):

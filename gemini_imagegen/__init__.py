@@ -19,10 +19,11 @@ from .output import OUTPUT_FORMATS
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
-    SVG_IMAGE_SIZES,
     UPSCALE_IMAGE_SIZES,
+    ImageOptions,
     ImageRequest,
 )
+from .result import GenerationResult, ResponseOutcome
 
 __version__ = version("gemini-imagegen")
 
@@ -36,19 +37,21 @@ __all__ = [
     "MODEL_SPECS",
     "OUTPUT_FORMATS",
     "REQUEST_TIMEOUT_SECONDS",
-    "SVG_IMAGE_SIZES",
     "TEMPERATURE_RANGE",
     "THINKING_LEVELS",
     "UPSCALE_IMAGE_SIZES",
     "CredentialsError",
     "GenerationError",
+    "GenerationResult",
     "ImageFile",
+    "ImageOptions",
     "ImageRequest",
     "ImagegenError",
     "Input",
     "ModelSpec",
     "PdfFile",
     "RequestError",
+    "ResponseOutcome",
     "VideoFile",
     "YouTubeVideo",
     "__version__",

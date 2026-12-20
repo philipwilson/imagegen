@@ -3,18 +3,17 @@
 generate() sends an ImageRequest; generate_image() builds the request from
 keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
 request.py (ImageRequest and its checks), inputs.py (reading the input files),
-client.py (authentication), output.py (saving results) and errors.py (what
-all of them raise).
+client.py (authentication), output.py (saving the images), result.py (what a
+run returns) and errors.py (what all of them raise).
 
 Progress and warnings go to the 'gemini_imagegen' logger, one line a record;
 nothing is printed.
 """
 
-import dataclasses
 import logging
 from contextlib import ExitStack, closing
 from pathlib import Path
-from typing import Any
+from typing import Unpack
 
 from google import genai
 from google.genai import types
@@ -23,9 +22,10 @@ from .client import CLIENT_ERRORS, create_client
 from .errors import GenerationError, RequestError
 from .inputs import input_part, mask_edit_parts
 from .output import OutputFiles
-from .request import ImageRequest
+from .request import ImageOptions, ImageRequest
+from .result import GenerationResult, ResponseOutcome
 
-__all__ = ["generate", "generate_image"]
+__all__ = ["DEFAULT_OUTPUT_DIR", "generate", "generate_image"]
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ def generate(
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     *,
     client: genai.Client | None = None,
-) -> list[Path]:
+) -> GenerationResult:
     """Send request and save the images it returns into output_dir.
 
     client is the genai client to send it with, for a caller that has one or
@@ -56,8 +56,9 @@ def generate(
     create_client) and closed afterwards.
 
     Returns:
-        The paths saved (with svg, the .svg files and their previews); empty
-        if the model returned no image.
+        What the run came to: its files are the paths saved (with svg, the
+        .svg files and their previews), empty if the model returned no image,
+        and its responses say what each response held or why it held nothing.
 
     Raises:
         RequestError: an input file is missing or unusable, or output_dir
@@ -79,16 +80,16 @@ def generate_image(
     *,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     client: genai.Client | None = None,
-    **options: Any,
-) -> list[Path]:
+    **options: Unpack[ImageOptions],
+) -> GenerationResult:
     """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
 
     options are the fields of ImageRequest, which documents them. Raises
     RequestError if one is not a field or is invalid for the model, and
     whatever generate() raises.
     """
-    known = [field.name for field in dataclasses.fields(ImageRequest)]
-    unknown = sorted(options.keys() - known)
+    known = ImageOptions.__annotations__
+    unknown = sorted(options.keys() - known.keys())
     if unknown:
         raise RequestError(f"Unknown option '{unknown[0]}'. Choose from: {', '.join(known)}")
     return generate(ImageRequest(prompt=prompt, **options), output_dir, client=client)
@@ -115,38 +116,41 @@ def _send(
     contents: list[types.PartUnionDict],
     client: genai.Client,
     files: OutputFiles,
-) -> list[Path]:
+) -> GenerationResult:
     """Send contents request.number times, saving what each response holds into files.
 
-    What the model says is logged, and a response that yields no image is
-    warned about, with the reason it gives.
+    Each request is logged as it is sent, and so is what the model says; a
+    response that yields no image is warned about, with the reason it gives.
     """
     config = _build_config(request, vertexai=bool(client.vertexai))
+    outcomes = []
     try:
         for i in range(request.number):
             which = f" {i + 1}/{request.number}" if request.number > 1 else ""
-            if which:
-                log.info("Generating image%s...", which)
+            log.info("Sending request%s...", which)
             response = client.models.generate_content(
                 model=request.model_id, contents=contents, config=config
             )
             said = _said(response)
             for text in said:
                 log.info("Model response: %s", text)
-            if files.save_parts(response.parts) == 0:
-                log.warning("No image%s was saved: %s.", which, _no_image_reason(response, said))
+            saved = files.save_parts(response.parts)
+            reason = None if saved else _no_image_reason(response, said)
+            if reason is not None:
+                log.warning("Response%s held no image: %s.", which, reason)
+            outcomes.append(ResponseOutcome(saved, said, reason))
     except _EXPECTED_FAILURES as e:
         # Some failures, a network timeout among them, carry no message.
         raise GenerationError(str(e) or type(e).__name__, files.saved) from e
-    return list(files.saved)
+    return GenerationResult(tuple(outcomes))
 
 
-def _said(response: types.GenerateContentResponse) -> list[str]:
+def _said(response: types.GenerateContentResponse) -> tuple[str, ...]:
     """What the model said in words, its thoughts aside."""
-    return [part.text for part in response.parts or () if part.text and not part.thought]
+    return tuple(part.text for part in response.parts or () if part.text and not part.thought)
 
 
-def _no_image_reason(response: types.GenerateContentResponse, said: list[str]) -> str:
+def _no_image_reason(response: types.GenerateContentResponse, said: tuple[str, ...]) -> str:
     """Why a response gave no image to save, as far as the response says.
 
     A blocked prompt names its reason in prompt_feedback, and a model that

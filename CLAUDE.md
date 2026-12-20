@@ -4,7 +4,7 @@ CLI and Python API for Google's Gemini image models. `README.md` documents every
 
 ## Checks
 
-`pytest --cov`, `ruff check .`, `ruff format --check .` and `mypy` must all pass before a commit (`pip install -e ".[dev]"` provides them). `.github/workflows/checks.yml` runs the same four on pull requests. mypy also checks the bodies of the tests. A change users can see gets a line in `CHANGELOG.md`.
+`pytest` (which measures coverage), `ruff check .`, `ruff format --check .` and `mypy` must all pass before a commit (`pip install -e ".[dev]"` provides them). `.github/workflows/checks.yml` runs the same four on pull requests. mypy also checks the bodies of the tests. A change users can see gets a line in `CHANGELOG.md`.
 
 ## Capabilities come from the live API
 
@@ -22,8 +22,8 @@ The repo's `.env` holds a real key, and the CLI loads it. `tests/conftest.py` bl
 ## Changing things
 
 - **Add a model:** one `MODEL_SPECS` entry, which states everything the model can do, and a row in each of the README's two model tables (`tests/test_docs.py` checks both against the entry). The CLI's choices and help derive from the table.
-- **Add an option:** a field on `ImageRequest`, its check in `request.py`, its translation in `_build_config()` or `_build_contents()` in `core.py`, the CLI flag, its line in the CLI's `_summary()`, and the README. Checks on options run when an `ImageRequest` is built, which reads nothing from disk. `inputs.py` reads each input file once, into the part that is sent, and checks it there. Both run before a client exists or a file is written, and raise `RequestError`.
+- **Add an option:** a field on `ImageRequest` and the same line in `ImageOptions`, its check in `request.py`, its translation in `_build_config()` or `_build_contents()` in `core.py`, the CLI flag, its line in the CLI's `_summary()`, and the README. Checks on options run when an `ImageRequest` is built, which reads nothing from disk. `inputs.py` reads each input file once, into the part that is sent, and checks it there. Both run before a client exists or a file is written, and raise `RequestError`.
 - **Error messages in the library name the feature, not the CLI flag** ("Upscaling takes no prompt", not "--upscale takes no prompt"): Python callers read them too.
 - **Errors:** everything raised on purpose is in `errors.py`. `generate()` wraps the failures listed in `_EXPECTED_FAILURES` (`core.py`) in `GenerationError`; anything else is a bug and must keep its traceback, so do not widen an `except`.
-- **Add an output format:** one entry in `_FORMATS` in `output.py`, which holds everything known about a format (extension, encoder, alpha, size limit). Validation and the CLI's choices derive from it; no other code names a format.
+- **Add an output format:** one entry in `_FORMATS` in `output.py`, which holds everything known about a format (name, extension, encoder, alpha, size limit). Validation and the CLI's choices derive from it; no other code names a format.
 - **Remove a model:** delete its entry when Google deprecates it and its replacement is in the table, and name the replacement in `CHANGELOG.md` and the README. Nothing marks a model as deprecated in between.

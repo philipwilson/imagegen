@@ -2,14 +2,16 @@
 
 import io
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from google.genai import types
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from ._images import UNREADABLE_IMAGE
 from .errors import RequestError
 
 __all__ = [
@@ -29,7 +31,8 @@ __all__ = [
 # address; the API decides which it can read); other URLs are not fetched.
 # Local videos and PDFs are sent inline. No size limit is enforced here:
 # inline videos up to 210 MB were accepted by the Gemini API (verified
-# December 2026).
+# December 2026). Nor is the number of inputs limited: Google's docs give 14
+# as the most, but flash-lite and nb3 took 15 (December 2026).
 _URL = re.compile(r"[a-z][a-z0-9+.-]+://", re.IGNORECASE)
 _YOUTUBE_URL = re.compile(r"https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be)/\S+", re.IGNORECASE)
 _YOUTUBE_MIME_TYPE = "video/mp4"
@@ -38,19 +41,21 @@ _PDF_MIME_TYPE = "application/pdf"
 # The file names taken for local videos, and the MIME type each is sent with
 # (the one Python's mimetypes module gives the name). A table, because what
 # mimetypes knows varies with the Python version and the machine.
-VIDEO_MIME_TYPES = {
-    ".mp4": "video/mp4",
-    ".m4v": "video/x-m4v",
-    ".mov": "video/quicktime",
-    ".webm": "video/webm",
-    ".mkv": "video/x-matroska",
-    ".avi": "video/x-msvideo",
-    ".mpeg": "video/mpeg",
-    ".mpg": "video/mpeg",
-    ".wmv": "video/x-ms-wmv",
-    ".flv": "video/x-flv",
-    ".3gp": "video/3gpp",
-}
+VIDEO_MIME_TYPES: Mapping[str, str] = MappingProxyType(
+    {
+        ".mp4": "video/mp4",
+        ".m4v": "video/x-m4v",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+        ".avi": "video/x-msvideo",
+        ".mpeg": "video/mpeg",
+        ".mpg": "video/mpeg",
+        ".wmv": "video/x-ms-wmv",
+        ".flv": "video/x-flv",
+        ".3gp": "video/3gpp",
+    }
+)
 
 # PNG, JPEG and WebP images are sent as the file's own bytes, which keeps what
 # re-encoding loses: the EXIF orientation of a phone photo, and the
@@ -76,8 +81,10 @@ _HEIF_MIME_TYPES = {
 }
 # The modes Pillow can write to a PNG file.
 _PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
-# What Pillow raises for a file it cannot open or decode as an image.
-_UNREADABLE_IMAGE = (OSError, Image.DecompressionBombError)
+# The EXIF tag saying how a photo is to be turned for display, and its values
+# that turn it on its side, swapping width and height.
+_EXIF_ORIENTATION = 0x0112
+_ORIENTATIONS_ON_THE_SIDE = frozenset({5, 6, 7, 8})
 # A mask pixel brighter than this counts as white.
 _MASK_WHITE_ABOVE = 127
 # Said of a file taken for an image, by its name, that turns out not to be one.
@@ -204,7 +211,7 @@ def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int]]:
             raise RequestError(
                 f"The base image has transparent pixels, which mask editing does not accept: {path}"
             )
-        size = ImageOps.exif_transpose(image).size
+        size = _displayed_size(image)
         blob = types.Blob(data=data, mime_type=mime_type) if mime_type else _png_copy(image)
     return _labelled(blob, types.ImageReferenceType.BASE_IMAGE), size
 
@@ -253,7 +260,7 @@ def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Ima
             yield image
     except UnidentifiedImageError as e:
         raise RequestError(f"Cannot read {noun} {path}: it is not an image.{hint}") from e
-    except _UNREADABLE_IMAGE as e:
+    except UNREADABLE_IMAGE as e:
         raise RequestError(f"Cannot read {noun} {path}: {e}") from e
 
 
@@ -278,6 +285,13 @@ def _own_mime_type(data: bytes) -> str | None:
     if data[4:8] == b"ftyp":
         return _HEIF_MIME_TYPES.get(data[8:12])
     return None
+
+
+def _displayed_size(image: Image.Image) -> tuple[int, int]:
+    """(width, height) of image as it is displayed, which is how the API sees it."""
+    if image.getexif().get(_EXIF_ORIENTATION) in _ORIENTATIONS_ON_THE_SIDE:
+        return image.height, image.width
+    return image.size
 
 
 def _png_copy(image: Image.Image) -> types.Blob:

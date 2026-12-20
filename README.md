@@ -60,6 +60,7 @@ gemini-imagegen --aspect 16:9 "Mountain landscape at sunset"
 
 # Read prompt from file
 gemini-imagegen -f prompt.txt
+echo "A heron at dusk" | gemini-imagegen -
 
 # Edit/transform an existing image
 gemini-imagegen -i photo.jpg "Convert to watercolor painting"
@@ -148,16 +149,17 @@ A model that Google deprecates is removed from this table once its replacement i
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--model` | `-m` | Model to use (see above). Like `--format`, `--image-size` and `--thinking`, it takes its value in any case |
-| `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model). Default `1:1`. Cannot be combined with a custom `WIDTHxHEIGHT` `--image-size` |
-| `--file` | `-f` | Read the prompt from a UTF-8 text file |
+| `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model). Default `1:1`. Cannot be combined with a custom `WIDTHxHEIGHT` `--image-size`. Also spelt `--aspect-ratio`, as in Python |
+| `--prompt-file` | `-f` | Read the prompt from a UTF-8 text file. `--file` is an older name for the same option. A prompt of `-` reads it from standard input instead |
 | `--input` | `-i` | Input(s), one per `-i`: reference images for editing, PDF files, and video files or YouTube URLs (see Inputs below). `--image` is an older name for the same option |
 | `--number` | `-n` | Number of images to generate |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
 | `--format` | | Save each image as `png`, `webp` or `jpeg` (saved as `.jpg`), converting it unless it came in that format. Without it an image is saved as the model returned it (see Output files below). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files record the prompt and options |
-| `--output` | `-o` | Output directory (default: `output/`). It is created, and checked for being writable, once credentials are found and before anything is sent |
+| `--output-dir` | `-o` | Directory to save the files in (default: `output/`). It is created, and checked for being writable, once credentials are found and before anything is sent. `--output` is an older name for the same option |
+| `--name` | | What to call the files: `--name sunset` saves `sunset_1.jpg`, `sunset_2.jpg` (see Output files below). Default: `gemini_<date>_<time>` |
 | `--image-size` | | Output size `1K`, `2K`, `4K` or `8K`, or with `nb3` custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect`. The sizes each model accepts are in the table above. |
-| `--thinking` | | Reasoning depth: `minimal`, `low`, `medium` or `high`. The levels each model accepts are in the table above. |
-| `--search` | | Enable Google Search grounding for real-world/current facts (not `flash-lite`). |
+| `--thinking` | | Reasoning depth: `minimal`, `low`, `medium` or `high`. The levels each model accepts are in the table above. Also spelt `--thinking-level` |
+| `--search` | | Enable Google Search grounding for real-world/current facts (not `flash-lite`). Also spelt `--google-search` |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
 | `--mask` | | Binary PNG mask for the first `--input`: only its white area is edited (`nb3` only). See Inputs below. |
 | `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
@@ -208,7 +210,7 @@ only when the viewer can load it. The options cannot be recorded in an
 
 ## Output files
 
-Files are named `gemini_<date>_<time>_<number>` and a run never overwrites one. A file that cannot be written in full, on a full disk for one, is removed again.
+Files are named `gemini_<date>_<time>_<number>`, or `<name>_<number>` with `--name`, and a run never overwrites one: if files of that name are there already, the run's name gains a suffix (`sunset-2_1.jpg`). A file that cannot be written in full, on a full disk for one, is removed again.
 
 Without `--format`, each image is saved byte for byte as the model returned it. Every model returns a JPEG, and `nb3` a PNG with `--transparent`. Those files carry Google's Content Credentials, a signed C2PA record saying that the image was made by Google's AI, which tools such as [Content Credentials Verify](https://contentcredentials.org/verify) can read.
 
@@ -256,7 +258,7 @@ print(img.info)  # {'prompt': '...', 'model': '...', ...}
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
+`generate_image(prompt, *, output_dir="output", name=None, client=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
 
 The package itself is the interface: import from `gemini_imagegen`, not from the modules inside it, which can change between releases.
 

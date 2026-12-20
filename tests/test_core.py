@@ -441,6 +441,23 @@ def test_network_failure_is_a_generation_error(tmp_path, fake_api):
         generate(ImageRequest("a cat"), tmp_path)
 
 
+def test_the_files_take_the_name_given(tmp_path, fake_api):
+    fake_api()
+    saved = generate_image("a cat", output_dir=tmp_path, name="tabby", number=2).files
+    assert [path.name for path in saved] == ["tabby_1.jpg", "tabby_2.jpg"]
+    again = generate(ImageRequest("a cat"), tmp_path, name="tabby").files
+    assert [path.name for path in again] == ["tabby-2_1.jpg"]
+
+
+@pytest.mark.parametrize("name", ["", "cats/tabby", "/tmp/tabby", "..", "tabby/", 7])
+def test_a_name_that_is_not_a_plain_file_name_is_a_request_error(name, tmp_path, fake_api):
+    calls = fake_api()
+    with pytest.raises(RequestError, match="The files' name must be"):
+        generate(ImageRequest("a cat"), tmp_path / "out", name=name)
+    assert calls == []
+    assert not (tmp_path / "out").exists()
+
+
 def test_an_output_directory_that_cannot_be_made_is_a_request_error(tmp_path, fake_api):
     calls = fake_api()
     blocker = tmp_path / "a_file"

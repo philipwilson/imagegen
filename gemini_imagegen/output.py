@@ -1,5 +1,6 @@
 """Saving what the model returned: which parts are files, and under what names."""
 
+import glob
 import io
 import logging
 import tempfile
@@ -90,10 +91,10 @@ class OutputFiles:
     it, so that an image is not generated only to have nowhere to go; it
     raises OSError if that fails.
 
-    Files are named gemini_<run>_<number>.<extension>, where <run> is the
-    time the run started: started, or now if that is left out. saved holds
-    each path as soon as it is written, so it stays accurate if a later
-    response fails.
+    Files are named <name>_<number>.<extension>. Left out, name is
+    gemini_<time>, the time being when the run started: started, or now if
+    that is left out too. saved holds each path as soon as it is written, so
+    it stays accurate if a later response fails.
 
     output_format is one of OUTPUT_FORMATS to convert every image to, or None
     to save each one as the model returned it; metadata is what a format that
@@ -106,6 +107,7 @@ class OutputFiles:
         output_format: str | None,
         metadata: Mapping[str, str],
         *,
+        name: str | None = None,
         started: datetime | None = None,
     ) -> None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -115,7 +117,9 @@ class OutputFiles:
         self._directory = directory
         self._format = output_format
         self._metadata = metadata
-        self._timestamp = (started or datetime.now()).strftime("%Y%m%d_%H%M%S")
+        if name is None:
+            name = f"gemini_{(started or datetime.now()).strftime('%Y%m%d_%H%M%S')}"
+        self._name = name
         self._attempt = 1
         self._count = 0
 
@@ -151,26 +155,28 @@ class OutputFiles:
         return tuple(self._saved[saved_before:])
 
     def _run(self) -> str:
-        return self._timestamp if self._attempt == 1 else f"{self._timestamp}-{self._attempt}"
+        """What this run's files are named, before their numbers."""
+        return self._name if self._attempt == 1 else f"{self._name}-{self._attempt}"
 
     def _write(self, suffix: str, data: bytes, note: str = "") -> None:
         """Write the current number's file with this suffix, and record it.
 
         Before its first file, the run settles on a name no earlier run has
-        used: if one started in the same second, <run> gains a suffix, -2,
-        -3 and so on. Every file is then created exclusively, so a run that
-        takes the same name at the same moment still cannot overwrite this
-        one's files; the loser of that race moves on to the next suffix.
+        used: if one has the name already, having started in the same second
+        or been given the same name, this one's gains a suffix, -2, -3 and so
+        on. Every file is then created exclusively, so a run that takes the
+        same name at the same moment still cannot overwrite this one's files;
+        the loser of that race moves on to the next suffix.
 
         A file that is not written in full is removed again, whether the
         write failed or was interrupted, so that every file a run leaves
         behind is a whole image.
         """
         if not self._saved:
-            while any(self._directory.glob(f"gemini_{self._run()}_*")):
+            while any(self._directory.glob(f"{glob.escape(self._run())}_*")):
                 self._attempt += 1
         while True:
-            path = self._directory / f"gemini_{self._run()}_{self._count}{suffix}"
+            path = self._directory / f"{self._run()}_{self._count}{suffix}"
             try:
                 new_file = path.open("xb")
             except FileExistsError:

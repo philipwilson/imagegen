@@ -1,5 +1,6 @@
 """The gemini-imagegen and gemini-imageinfo command lines."""
 
+import io
 import logging
 import shlex
 import subprocess
@@ -73,12 +74,12 @@ def test_options_become_a_request(generate, tmp_path):
         thinking_level="high",
         google_search=True,
     )
-    generate.assert_called_once_with(request, tmp_path)
+    generate.assert_called_once_with(request, tmp_path, name=None)
 
 
 def test_defaults_match_the_librarys(generate):
     assert run(["A cat"]) == 0
-    generate.assert_called_once_with(ImageRequest("A cat"), Path("output"))
+    generate.assert_called_once_with(ImageRequest("A cat"), Path("output"), name=None)
 
 
 def test_transparent_and_svg(generate):
@@ -148,7 +149,7 @@ def test_prompt_file_that_cannot_be_read_is_a_usage_error(tmp_path, capsys, name
     (tmp_path / "binary.txt").write_bytes(b"\xff\xfe\x00bad")
     unreadable = tmp_path / name
     assert run(["-f", str(unreadable)]) == 2
-    assert f"Cannot read --file {unreadable}" in capsys.readouterr().err
+    assert f"Cannot read --prompt-file {unreadable}" in capsys.readouterr().err
 
 
 def test_empty_prompt_file_is_a_usage_error(tmp_path, capsys):
@@ -156,6 +157,72 @@ def test_empty_prompt_file_is_a_usage_error(tmp_path, capsys):
     empty.write_text("   \n")
     assert run(["-f", str(empty)]) == 2
     assert "is empty" in capsys.readouterr().err
+
+
+def test_a_dash_reads_the_prompt_from_standard_input(generate, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("  A heron at dusk\nin the reeds  \n"))
+    assert run(["-", "--model", "pro"]) == 0
+    assert sent(generate).prompt == "A heron at dusk\nin the reeds"
+
+
+def test_standard_input_without_a_prompt_is_a_usage_error(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(" \n"))
+    assert run(["-"]) == 2
+    assert "Standard input held no prompt" in capsys.readouterr().err
+
+
+def test_standard_input_that_cannot_be_read_is_a_usage_error(monkeypatch, capsys):
+    undecodable = io.TextIOWrapper(io.BytesIO(b"\xff\xfe\x00bad"), encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", undecodable)
+    assert run(["-"]) == 2
+    assert "Cannot read the prompt from standard input" in capsys.readouterr().err
+
+
+def test_standard_input_and_a_prompt_file_together_are_a_usage_error(tmp_path, capsys):
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("From file")
+    assert run(["-", "--prompt-file", str(prompt_file)]) == 2
+    assert "Cannot specify both" in capsys.readouterr().err
+
+
+# --- the names of the options ---
+
+
+@pytest.mark.parametrize("option", ["--prompt-file", "--file", "-f"])
+def test_the_prompt_file_goes_by_its_older_name_too(generate, tmp_path, option):
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("A cat")
+    assert run([option, str(prompt_file)]) == 0
+    assert sent(generate).prompt == "A cat"
+
+
+@pytest.mark.parametrize("option", ["--output-dir", "--output", "-o"])
+def test_the_output_directory_goes_by_its_older_name_too(generate, tmp_path, option):
+    assert run(["A cat", option, str(tmp_path / "there")]) == 0
+    assert generate.call_args.args[1] == tmp_path / "there"
+
+
+def test_three_options_go_by_the_python_names_too(generate):
+    argv = ["A cat", "--model", "pro", "--aspect-ratio", "4:3", "--thinking-level", "low"]
+    assert run([*argv, "--google-search"]) == 0
+    request = sent(generate)
+    assert (request.aspect_ratio, request.thinking_level, request.google_search) == (
+        "4:3",
+        "low",
+        True,
+    )
+
+
+def test_the_files_are_named_as_asked(generate):
+    assert run(["A cat", "--name", "tabby"]) == 0
+    assert generate.call_args.kwargs["name"] == "tabby"
+
+
+def test_a_name_with_a_directory_in_it_is_a_usage_error(fake_api, tmp_path, capsys):
+    calls = fake_api()
+    assert run(["A cat", "-o", str(tmp_path), "--name", "cats/tabby"]) == cli.EXIT_USAGE
+    assert "plain file name" in capsys.readouterr().err
+    assert calls == []
 
 
 # --- outcomes ---

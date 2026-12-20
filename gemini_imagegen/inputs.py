@@ -80,6 +80,10 @@ _PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
 _UNREADABLE_IMAGE = (OSError, Image.DecompressionBombError)
 # A mask pixel brighter than this counts as white.
 _MASK_WHITE_ABOVE = 127
+# Said of a file taken for an image, by its name, that turns out not to be one.
+_ACCEPTED_INPUTS = (
+    f" Inputs are images, PDFs ({PDF_SUFFIX}) and videos ({', '.join(VIDEO_MIME_TYPES)})"
+)
 
 
 @dataclass(frozen=True)
@@ -114,13 +118,16 @@ class YouTubeVideo:
 Input = ImageFile | PdfFile | VideoFile | YouTubeVideo
 
 
-def parse_input(ref: Path | str) -> Input:
+def parse_input(ref: Path | str | Input) -> Input:
     """Classify one input by its name alone; nothing is read.
 
+    One that is classified already is returned as it is.
     A PDF_SUFFIX name is a PDF, a name ending in a key of VIDEO_MIME_TYPES is
     a video, and any other file is taken for an image, which input_part()
     confirms by reading it. Raises RequestError for a URL that cannot be sent.
     """
+    if isinstance(ref, Input):
+        return ref
     if isinstance(ref, str) and _URL.match(ref):
         if not _YOUTUBE_URL.fullmatch(ref):
             raise RequestError(
@@ -156,42 +163,49 @@ def input_part(item: Input) -> types.Part:
 def mask_edit_parts(base_path: Path, mask_path: Path) -> tuple[types.Part, types.Part]:
     """The base image and the mask of a mask edit, each labelled with its role.
 
-    Raises RequestError if the pair breaks a rule the API enforces: the mask
-    is a PNG with the base image's pixel dimensions and some white in it, and
-    the base image is opaque.
+    Raises RequestError if the pair breaks a rule the API enforces: the base
+    image is opaque, and the mask is a PNG with the base image's pixel
+    dimensions and some white in it.
     """
-    base_data = _read(base_path, "image")
-    mask_data = _read(mask_path, "mask")
-    with _decoded(base_data, base_path, "image") as base:
-        # The API compares against the base image as displayed.
-        base_size = ImageOps.exif_transpose(base).size
-        has_alpha = "A" in base.getbands() or "transparency" in base.info
-        transparent = has_alpha and _extrema(base.convert("RGBA").getchannel("A"))[0] < 255
-        base_blob = _sendable(base, base_data)
-    with _decoded(mask_data, mask_path, "mask") as mask:
-        mask_format, mask_size = mask.format, mask.size
+    base, base_size = _base_image_part(base_path)
+    return base, _mask_part(mask_path, base_size)
+
+
+def _base_image_part(path: Path) -> tuple[types.Part, tuple[int, int]]:
+    """The image a mask edit changes, and its size as displayed, which its mask must have."""
+    data = _read(path, "image")
+    if _heif_mime_type(data) is not None:
+        raise RequestError(
+            f"The base image of a mask edit cannot be a HEIC or HEIF file: {path}. Its size "
+            "cannot be read here to check the mask against; convert it to JPEG or PNG"
+        )
+    with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        if has_alpha and _extrema(image.convert("RGBA").getchannel("A"))[0] < 255:
+            raise RequestError(
+                f"The base image has transparent pixels, which mask editing does not accept: {path}"
+            )
+        size = ImageOps.exif_transpose(image).size
+        blob = _sendable(image, data)
+    return _labelled(blob, types.ImageReferenceType.BASE_IMAGE), size
+
+
+def _mask_part(path: Path, base_size: tuple[int, int]) -> types.Part:
+    """The mask of a mask edit on an image of base_size."""
+    data = _read(path, "mask")
+    with _decoded(data, path, "mask") as mask:
+        if mask.format != "PNG":
+            raise RequestError(f"The mask must be a PNG file, got {mask.format}: {path}")
+        if mask.size != base_size:
+            raise RequestError(
+                f"The mask is {mask.width}x{mask.height} but the base image is "
+                f"{base_size[0]}x{base_size[1]}; they must match exactly"
+            )
         _, brightest = _extrema(mask.convert("L"))
-
-    if transparent:
-        raise RequestError(
-            "The base image has transparent pixels, which mask editing does not accept: "
-            f"{base_path}"
-        )
-    if mask_format != "PNG":
-        raise RequestError(f"The mask must be a PNG file, got {mask_format}: {mask_path}")
-    if mask_size != base_size:
-        raise RequestError(
-            f"The mask is {mask_size[0]}x{mask_size[1]} but the base image is "
-            f"{base_size[0]}x{base_size[1]}; they must match exactly"
-        )
-    if brightest <= _MASK_WHITE_ABOVE:
-        raise RequestError("The mask has no white pixels; white marks the area to edit")
-
-    mask_blob = types.Blob(data=mask_data, mime_type="image/png")
-    return (
-        _labelled(base_blob, types.ImageReferenceType.BASE_IMAGE),
-        _labelled(mask_blob, types.ImageReferenceType.MASK),
-    )
+        if brightest <= _MASK_WHITE_ABOVE:
+            raise RequestError("The mask has no white pixels; white marks the area to edit")
+    blob = types.Blob(data=data, mime_type="image/png")
+    return _labelled(blob, types.ImageReferenceType.MASK)
 
 
 def _labelled(blob: types.Blob, role: types.ImageReferenceType) -> types.Part:
@@ -200,42 +214,42 @@ def _labelled(blob: types.Blob, role: types.ImageReferenceType) -> types.Part:
 
 def _read(path: Path, noun: str) -> bytes:
     """The file's bytes; noun says what the file is in the error if there are none."""
-    if not path.is_file():
-        raise RequestError(f"{noun[0].upper()}{noun[1:]} not found: {path}")
     try:
         return path.read_bytes()
+    except FileNotFoundError as e:
+        raise RequestError(f"{noun[0].upper()}{noun[1:]} not found: {path}") from e
     except OSError as e:
         raise RequestError(f"Cannot read {noun} {path}: {e.strerror or e}") from e
 
 
 @contextmanager
-def _decoded(data: bytes, path: Path, noun: str) -> Iterator[Image.Image]:
+def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Image.Image]:
     """data opened as an image for the block.
 
     What Pillow raises, on opening it or inside the block, becomes a
-    RequestError naming path.
+    RequestError naming path; hint is added if data is no image at all.
     """
     try:
         with Image.open(io.BytesIO(data)) as image:
             yield image
     except UnidentifiedImageError as e:
-        accepted = (
-            f" Inputs are images, PDFs ({PDF_SUFFIX}) and videos ({', '.join(VIDEO_MIME_TYPES)})"
-            if noun == "image"
-            else ""
-        )
-        raise RequestError(f"Cannot read {noun} {path}: it is not an image.{accepted}") from e
+        raise RequestError(f"Cannot read {noun} {path}: it is not an image.{hint}") from e
     except _UNREADABLE_IMAGE as e:
         raise RequestError(f"Cannot read {noun} {path}: {e}") from e
 
 
 def _image_blob(path: Path) -> types.Blob:
     data = _read(path, "image")
-    heif_mime_type = _HEIF_MIME_TYPES.get(data[8:12]) if data[4:8] == b"ftyp" else None
+    heif_mime_type = _heif_mime_type(data)
     if heif_mime_type is not None:
         return types.Blob(data=data, mime_type=heif_mime_type)
-    with _decoded(data, path, "image") as image:
+    with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
         return _sendable(image, data)
+
+
+def _heif_mime_type(data: bytes) -> str | None:
+    """The MIME type of a HEIF file, going by the brand in its header; None for any other file."""
+    return _HEIF_MIME_TYPES.get(data[8:12]) if data[4:8] == b"ftyp" else None
 
 
 def _sendable(image: Image.Image, data: bytes) -> types.Blob:

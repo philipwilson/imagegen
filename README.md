@@ -49,8 +49,8 @@ To use ADC even when an API key is set, set `GOOGLE_GENAI_USE_VERTEXAI=true`.
 # Basic text-to-image
 gemini-imagegen "A cat wearing a top hat"
 
-# Use the original Nano Banana model
-gemini-imagegen --model flash "A cat wearing a top hat"
+# Use the fast, inexpensive Nano Banana 2 Lite
+gemini-imagegen --model flash-lite "A cat wearing a top hat"
 
 # Use Nano Banana Pro for higher quality
 gemini-imagegen --model pro "A serene Japanese garden"
@@ -79,7 +79,7 @@ gemini-imagegen --format webp "A crystal ball"
 # Nano Banana 2.1 with 4K output
 gemini-imagegen --model nb21 --image-size 4K "A detailed botanical poster"
 
-# Panoramic banner (flash2, flash-lite, nb21, nb3 only; pair with 2K or 4K for usable height)
+# Panoramic banner (not pro; pair with 2K or 4K for usable height)
 gemini-imagegen --model nb21 --aspect 8:1 --image-size 2K "City skyline at dusk"
 
 # Use higher thinking effort for complex layouts or typography
@@ -109,7 +109,7 @@ gemini-imagegen -i photo.jpg --mask sky.png "Add a hot air balloon"
 # Upscale images unchanged (nb3 only); no prompt
 gemini-imagegen --upscale -i photo.jpg --image-size 4K
 
-# Video input: a local file or a YouTube URL (flash2, flash-lite, nb21, nb3)
+# Video input: a local file or a YouTube URL (not pro)
 gemini-imagegen -i talk.mp4 "Poster summarising this video"
 gemini-imagegen -i "https://www.youtube.com/watch?v=VIDEO_ID" "Poster summarising this video"
 
@@ -123,14 +123,12 @@ All models support text-to-image and image editing with reference images.
 
 | Flag | Model ID | Description |
 |------|----------|-------------|
-| `--model flash` | `gemini-2.5-flash-image` | Nano Banana - original model. **Deprecated**: Google shutdown March 15, 2027 |
-| `--model flash2` | `gemini-3.1-flash-image` | Nano Banana 2. **Deprecated** by Google on October 6, 2026, no shutdown date announced yet; migrate to `nb21` or `nb3` |
 | `--model flash-lite` | `gemini-3.1-flash-lite-image` | Nano Banana 2 Lite |
 | `--model pro` | `gemini-3-pro-image` | Nano Banana Pro - higher quality |
 | `--model nb21` | `gemini-nano-banana-2.1` | Nano Banana 2.1 - flash-speed with improved quality, text rendering and up to 4K output |
 | `--model nb3` | `gemini-nano-banana-3` | Nano Banana 3 - latest (released December 8, 2026), up to 8K output (default). Gemini API paid tier only |
 
-Using a deprecated model prints a warning to stderr but still works until Google's shutdown date.
+A model that Google deprecates is removed from this table once its replacement is in it. `flash` (`gemini-2.5-flash-image`, which Google shuts down on March 15, 2027) and `flash2` (`gemini-3.1-flash-image`, deprecated October 6, 2026) went that way in 0.2.0: use `flash-lite`, `nb21` or `nb3`.
 
 Imagen 4 support was removed in October 2026: Google discontinued the Imagen 4
 models on Vertex AI (June 30, 2026) and the Gemini API (August 17, 2026) and
@@ -148,9 +146,9 @@ recommends Nano Banana 2.1 as the replacement.
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
 | `--format` | | Output format (`png`, `webp` or `jpeg`, saved as `.jpg`). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files carry prompt metadata |
 | `--output` | `-o` | Output directory (default: `output/`) |
-| `--image-size` | | Output size `1K`, `2K` or `4K` (`flash2`, `flash-lite`, `pro`, `nb21`, `nb3`), or `8K` (`nb3` only). Not supported by `flash`. `nb3` also accepts custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect` or `--svg`. |
-| `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash2`/`flash-lite` support `minimal`/`high`). Not supported by `flash`. |
-| `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `nb3`, `pro`, `flash2`). |
+| `--image-size` | | Output size `1K`, `2K` or `4K`, or `8K` (`nb3` only). `nb3` also accepts custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect` or `--svg`. |
+| `--thinking` | | Reasoning depth (`minimal`, `low`, `medium`, `high`; allowed levels depend on the model: `nb21` and `nb3` support `minimal`/`medium`/`high`, `pro` supports `low`/`high`, `flash-lite` supports `minimal`/`high`). |
+| `--search` | | Enable Google Search grounding for real-world/current facts (`nb21`, `nb3`, `pro`). |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
 | `--mask` | | Binary PNG mask for the first `--input`: only its white area is edited (`nb3` only). See Inputs below. |
 | `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
@@ -158,10 +156,12 @@ recommends Nano Banana 2.1 as the replacement.
 
 The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing, 2 if the request could not be sent as written (a mistake on the command line or an unusable input file) and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
 
+When a response holds no image, a warning says why as far as the API does: the reason a prompt was blocked, or the reason the model stopped. A request that takes more than ten minutes fails.
+
 ### Aspect ratios
 
-- **`flash2`, `flash-lite`, `nb21`, `nb3`**: `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `4:5`, `5:4`, `9:16`, `16:9`, `21:9`, plus the panoramic ratios `1:4`, `4:1`, `1:8`, `8:1`
-- **`flash` and `pro`**: the ten standard ratios above only. The API rejects panoramic ratios for these models.
+- **`flash-lite`, `nb21`, `nb3`**: `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `4:5`, `5:4`, `9:16`, `16:9`, `21:9`, plus the panoramic ratios `1:4`, `4:1`, `1:8`, `8:1`
+- **`pro`**: the ten standard ratios above only. The API rejects panoramic ratios for this model.
 
 At the default `1K` size a panoramic image is short on its narrow side (an `8:1` image is roughly 2928×352). Use `--image-size 2K` or `4K` for panoramas you intend to display at full width.
 
@@ -171,7 +171,7 @@ Per-model capabilities (aspect ratios, image sizes, custom dimensions, thinking 
 
 `-i` accepts more than reference images:
 
-- **Video** (`flash2`, `flash-lite`, `nb21`, `nb3`): a local video file or a YouTube URL. Other URLs are not fetched. `flash-lite` has a 65,536-token input limit: a 3-second clip works, a several-minute video does not.
+- **Video** (`flash-lite`, `nb21`, `nb3`): a local video file or a YouTube URL. Other URLs are not fetched. `flash-lite` has a 65,536-token input limit: a 3-second clip works, a several-minute video does not.
 - **PDF** (all models): a local `.pdf` file.
 - An input is classified by its file name: `.pdf` is a PDF; `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`, `.avi`, `.mpeg`, `.mpg`, `.wmv`, `.flv` and `.3gp` are videos; any other file is opened as an image.
 - PNG, JPEG, WebP and HEIC/HEIF images are sent as they are, so a photo keeps its EXIF orientation. An image in another format is converted to PNG first (an animation as its first frame).
@@ -228,7 +228,7 @@ print(img.info)  # {'prompt': '...', 'model': '...', ...}
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `MAX_INPUTS`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`) can be imported from `gemini_imagegen`.
+`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one; a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `MAX_INPUTS`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`) can be imported from `gemini_imagegen`.
 
 ```python
 from gemini_imagegen import generate_image
@@ -252,7 +252,7 @@ request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio
 saved_files = generate(request, "output")
 
 # Pass your own google-genai client to reuse it across requests; otherwise each
-# call creates one from the environment and closes it
+# call creates one from the environment, with a ten-minute timeout, and closes it
 from google import genai
 
 with genai.Client() as client:

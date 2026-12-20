@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from gemini_imagegen import ImageRequest, RequestError, generate
-from helpers import fake_client, mask_files
+from tests.helpers import fake_client, mask_files
 
 
 def sent(tmp_path, *args, **kwargs):
@@ -100,7 +100,7 @@ def test_file_that_is_not_an_image_rejected(tmp_path):
 
 
 def test_directory_is_not_an_input(tmp_path):
-    with pytest.raises(RequestError, match="Image not found"):
+    with pytest.raises(RequestError, match=r"Cannot read image .*: Is a directory"):
         sent(tmp_path, "a cat", inputs=[tmp_path])
 
 
@@ -132,7 +132,6 @@ def test_file_that_cannot_be_read_rejected(tmp_path, monkeypatch):
     [
         ("clip.mp4", "video/mp4", "nb21"),
         ("clip.mov", "video/quicktime", "flash-lite"),
-        ("report.pdf", "application/pdf", "flash"),
         ("report.pdf", "application/pdf", "pro"),
     ],
 )
@@ -168,6 +167,14 @@ def test_missing_base_image_or_mask_is_named(tmp_path):
         sent(tmp_path, "x", inputs=[base], mask=tmp_path / "nope.png")
     with pytest.raises(RequestError, match="Image not found"):
         sent(tmp_path, "x", inputs=[tmp_path / "nope.jpg"], mask=mask)
+
+
+def test_heif_base_image_is_refused_as_one_whose_size_cannot_be_read(tmp_path):
+    _, mask = mask_files(tmp_path)
+    photo = tmp_path / "IMG_0001.HEIC"
+    photo.write_bytes(b"\x00\x00\x00\x18ftypheic" + bytes(64))
+    with pytest.raises(RequestError, match=r"cannot be a HEIC or HEIF file: .*IMG_0001\.HEIC"):
+        sent(tmp_path, "add a balloon", inputs=[photo], mask=mask)
 
 
 def test_unreadable_mask_is_named(tmp_path):

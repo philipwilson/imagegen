@@ -10,7 +10,7 @@ from PIL import Image, ImageCms
 
 from gemini_imagegen import output
 from gemini_imagegen.output import OutputFiles
-from helpers import blob_part, image_part, jpeg_part, numbered, png_bytes, svg_part
+from tests.helpers import blob_part, image_part, jpeg_part, numbered, png_bytes, svg_part
 
 
 @pytest.fixture
@@ -151,6 +151,20 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
     files.save_parts([svg_part(), image_part()])
     assert numbered(files.saved) == ["1.svg", "2.svg", "2.png"]
     assert "not a readable image" in caplog.text
+
+
+def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "png", {}, svg=True)
+    assert files.save_parts([svg_part(), blob_part(b"junk"), image_part()]) == 2
+    assert numbered(files.saved) == ["1.svg", "2.png"]
+    assert "(SVG preview)" not in caplog.text
+
+
+def test_save_parts_returns_how_many_files_it_saved(tmp_path):
+    files = OutputFiles(tmp_path, "png", {})
+    assert files.save_parts([image_part(), image_part()]) == 2
+    assert files.save_parts([types.Part(text="No.")]) == 0
+    assert files.save_parts(None) == 0
 
 
 def test_thoughts_are_skipped_and_text_is_logged(tmp_path, caplog):

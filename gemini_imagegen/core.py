@@ -9,8 +9,9 @@ all of them raise).
 Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
 """
 
+import dataclasses
 import logging
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from google.genai import types
 from PIL import Image
 
 from .client import CLIENT_ERRORS, create_client
-from .errors import GenerationError
+from .errors import GenerationError, RequestError
 from .inputs import input_part, mask_edit_parts
 from .output import OutputFiles
 from .request import ImageRequest
@@ -42,7 +43,7 @@ _EXPECTED_FAILURES: tuple[type[Exception], ...] = (
 # ImageConfig.task and Part.image_metadata (mask editing) on this API version;
 # the default version answers HTTP 400 "Unknown name" (verified December
 # 2026). Vertex AI accepted background and task without an override when
-# --transparent and --svg were added; mask editing and upscaling have not
+# transparent and SVG output were added; mask editing and upscaling have not
 # been tried on Vertex AI.
 _PREVIEW_API_VERSION = "v1alpha"
 
@@ -70,10 +71,10 @@ def generate(
             saved before that and __cause__ is the failure.
     """
     contents = _build_contents(request)
-    if client is not None:
+    with ExitStack() as stack:
+        if client is None:
+            client = stack.enter_context(closing(create_client()))
         return _send(request, contents, client, Path(output_dir))
-    with closing(create_client()) as own_client:
-        return _send(request, contents, own_client, Path(output_dir))
 
 
 def generate_image(
@@ -86,8 +87,13 @@ def generate_image(
     """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
 
     options are the fields of ImageRequest, which documents them. Raises
-    RequestError if one is invalid for the model, and whatever generate() raises.
+    RequestError if one is not a field or is invalid for the model, and
+    whatever generate() raises.
     """
+    known = [field.name for field in dataclasses.fields(ImageRequest)]
+    unknown = sorted(options.keys() - known)
+    if unknown:
+        raise RequestError(f"Unknown option '{unknown[0]}'. Choose from: {', '.join(known)}")
     return generate(ImageRequest(prompt=prompt, **options), output_dir, client=client)
 
 
@@ -97,11 +103,10 @@ def _send(
     client: genai.Client,
     directory: Path,
 ) -> list[Path]:
-    """Send contents request.number times, saving what each response holds."""
-    if request.spec.deprecated:
-        log.warning(
-            "Model %s is deprecated by Google (%s).", request.label, request.spec.deprecated
-        )
+    """Send contents request.number times, saving what each response holds.
+
+    A response that holds no image is warned about, with the reason it gives.
+    """
     log.info(_summary(request))
 
     files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
@@ -109,19 +114,42 @@ def _send(
     try:
         directory.mkdir(parents=True, exist_ok=True)
         for i in range(request.number):
-            if request.number > 1:
-                log.info("Generating image %d/%d...", i + 1, request.number)
+            which = f" {i + 1}/{request.number}" if request.number > 1 else ""
+            if which:
+                log.info("Generating image%s...", which)
             response = client.models.generate_content(
                 model=request.model_id, contents=contents, config=config
             )
-            files.save_parts(response.parts)
+            if files.save_parts(response.parts) == 0:
+                log.warning("No image%s was returned: %s.", which, _no_image_reason(response))
     except _EXPECTED_FAILURES as e:
         # Some failures, a network timeout among them, carry no message.
         raise GenerationError(str(e) or type(e).__name__, files.saved) from e
-
-    if not files.saved:
-        log.warning("No images were generated. The model may have declined the request.")
     return list(files.saved)
+
+
+def _no_image_reason(response: types.GenerateContentResponse) -> str:
+    """Why a response holds no image, as far as the response says.
+
+    A blocked prompt names its reason in prompt_feedback, and a model that
+    stopped early in the candidate's finish_reason. A model that answers in
+    words alone finishes normally (seen December 2026), and its words are
+    logged as they are read.
+    """
+    feedback = response.prompt_feedback
+    if feedback is not None and feedback.block_reason is not None:
+        return _with_message(
+            f"the prompt was blocked ({feedback.block_reason.name})", feedback.block_reason_message
+        )
+    candidate = response.candidates[0] if response.candidates else None
+    finish_reason = candidate.finish_reason if candidate is not None else None
+    if candidate is not None and finish_reason not in (None, types.FinishReason.STOP):
+        return _with_message(f"the model stopped ({finish_reason.name})", candidate.finish_message)
+    return "the model gave no reason"
+
+
+def _with_message(reason: str, message: str | None) -> str:
+    return f"{reason}: {message.strip().rstrip('.')}" if message and message.strip() else reason
 
 
 def _summary(request: ImageRequest) -> str:

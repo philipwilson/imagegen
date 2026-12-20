@@ -29,7 +29,6 @@ def test_unions_cover_every_model():
 
 def test_models_supporting_filters_by_capability():
     assert models.models_supporting(lambda s: s.supports_video) == [
-        "flash2",
         "flash-lite",
         "nb21",
         "nb3",

@@ -6,7 +6,7 @@ import pytest
 from google import genai
 
 from gemini_imagegen import cli, core
-from helpers import fake_client
+from tests.helpers import fake_client
 
 
 @pytest.fixture(autouse=True)

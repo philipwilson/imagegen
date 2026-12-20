@@ -20,10 +20,10 @@ from .errors import GenerationError, ImagegenError, RequestError
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
-    EXTREME_ASPECT_RATIOS,
     IMAGE_SIZES,
     MAX_INPUTS,
     MODEL_SPECS,
+    PANORAMIC_ASPECT_RATIOS,
     TEMPERATURE_RANGE,
     THINKING_LEVELS,
     ModelSpec,
@@ -37,7 +37,6 @@ from .request import (
     SVG_IMAGE_SIZES,
     UPSCALE_IMAGE_SIZES,
     ImageRequest,
-    parse_custom_dimensions,
 )
 
 __all__ = ["main"]
@@ -72,11 +71,8 @@ def _library_log_printed() -> Iterator[None]:
 
 
 def _model_help() -> str:
-    parts = []
-    for alias, spec in MODEL_SPECS.items():
-        note = f"; DEPRECATED: {spec.deprecated}" if spec.deprecated else ""
-        parts.append(f"{alias} ({spec.description}{note})")
-    return f"Model: {', '.join(parts)}. Default: {DEFAULT_MODEL}"
+    models = ", ".join(f"{alias} ({spec.description})" for alias, spec in MODEL_SPECS.items())
+    return f"Model: {models}. Default: {DEFAULT_MODEL}"
 
 
 def _models(predicate: Callable[[ModelSpec], bool]) -> str:
@@ -85,17 +81,7 @@ def _models(predicate: Callable[[ModelSpec], bool]) -> str:
 
 
 def _has_panoramic_ratios(spec: ModelSpec) -> bool:
-    return set(EXTREME_ASPECT_RATIOS) <= set(spec.aspect_ratios)
-
-
-def _image_size(value: str) -> str:
-    """argparse type for --image-size: a named size or custom WIDTHxHEIGHT."""
-    if value in IMAGE_SIZES or parse_custom_dimensions(value):
-        return value
-    raise argparse.ArgumentTypeError(
-        f"invalid value '{value}' (choose from {', '.join(IMAGE_SIZES)}, "
-        "or custom WIDTHxHEIGHT such as 1024x768)"
-    )
+    return set(PANORAMIC_ASPECT_RATIOS) <= set(spec.aspect_ratios)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -153,7 +139,7 @@ Examples:
         choices=ASPECT_RATIOS,
         help=(
             f"Aspect ratio. Default: {DEFAULT_ASPECT_RATIO}. Not combinable with a custom "
-            f"WIDTHxHEIGHT --image-size. Panoramic ratios ({', '.join(EXTREME_ASPECT_RATIOS)}) "
+            f"WIDTHxHEIGHT --image-size. Panoramic ratios ({', '.join(PANORAMIC_ASPECT_RATIOS)}) "
             f"are supported by: {_models(_has_panoramic_ratios)}"
         ),
     )
@@ -184,12 +170,9 @@ Examples:
     )
     parser.add_argument(
         "--image-size",
-        type=_image_size,
         metavar=f"{{{','.join(IMAGE_SIZES)},WIDTHxHEIGHT}}",
         help=(
-            f"Output image size. 4K is supported by: {_models(lambda s: '4K' in s.image_sizes)}; "
-            f"8K by: {_models(lambda s: '8K' in s.image_sizes)}; "
-            f"not supported by: {_models(lambda s: not s.image_sizes)}. "
+            f"Output image size. 8K is supported by: {_models(lambda s: '8K' in s.image_sizes)}. "
             f"Custom WIDTHxHEIGHT pixel dimensions ({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} "
             "per side, not combinable with --aspect or --svg) are supported by: "
             f"{_models(lambda s: s.supports_custom_dimensions)}"
@@ -200,9 +183,10 @@ Examples:
         type=str.lower,
         choices=THINKING_LEVELS,
         help=(
-            "Reasoning depth (allowed levels depend on model). Supported by: "
-            f"{_models(lambda s: bool(s.thinking_levels))}; "
-            f"not supported by: {_models(lambda s: not s.thinking_levels)}"
+            "Reasoning depth. "
+            + "; ".join(
+                f"{alias}: {'/'.join(spec.thinking_levels)}" for alias, spec in MODEL_SPECS.items()
+            )
         ),
     )
     parser.add_argument(
@@ -253,17 +237,14 @@ Examples:
 
 
 def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -> str:
-    """The prompt from the command line or --file; exits with a usage error if neither fits."""
+    """The prompt from the command line or --file, or none; exits if --file cannot supply it.
+
+    Whether the run needs a prompt is for ImageRequest to say.
+    """
     prompt: str | None = args.prompt
     file: Path | None = args.file
-    if args.upscale:
-        if file is not None or prompt is not None:
-            parser.error("--upscale takes no prompt")
-        return ""
     if file is None:
-        if prompt is None or not prompt.strip():
-            parser.error("Either provide a prompt or use --file/-f to read from a file")
-        return prompt
+        return prompt or ""
     if prompt is not None:
         parser.error("Cannot specify both a prompt and --file/-f")
     try:

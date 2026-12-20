@@ -18,6 +18,8 @@ from gemini_imagegen import (
     cli,
     info,
 )
+from gemini_imagegen.inputs import ImageFile, YouTubeVideo
+from tests.helpers import image_part, response
 
 
 def run(argv):
@@ -96,7 +98,7 @@ def test_malformed_image_size_is_a_usage_error(generate, capsys):
 def test_inputs_and_mask(generate, flag):
     url = "https://www.youtube.com/watch?v=abc123"
     assert run(["Add a balloon", flag, "photo.jpg", flag, url, "--mask", "sky.png"]) == 0
-    assert sent(generate).inputs == ("photo.jpg", url)
+    assert sent(generate).inputs == (ImageFile(Path("photo.jpg")), YouTubeVideo(url))
     assert sent(generate).mask == Path("sky.png")
 
 
@@ -108,7 +110,7 @@ def test_upscale_needs_no_prompt(generate):
 
 def test_upscale_with_a_prompt_is_a_usage_error(generate, capsys):
     assert run(["--upscale", "-i", "photo.jpg", "Make it sharper"]) == 2
-    assert "--upscale takes no prompt" in capsys.readouterr().err
+    assert "Upscaling takes no prompt" in capsys.readouterr().err
     generate.assert_not_called()
 
 
@@ -132,7 +134,7 @@ def test_prompt_and_file_together_are_a_usage_error(tmp_path, capsys):
 @pytest.mark.parametrize("argv", [[], ["   "]])
 def test_missing_or_blank_prompt_is_a_usage_error(argv, capsys):
     assert run(argv) == 2
-    assert "Either provide a prompt" in capsys.readouterr().err
+    assert "A prompt is required" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["missing.txt", "a_directory", "binary.txt"])
@@ -160,8 +162,8 @@ def test_exit_status_is_1_when_nothing_was_saved(generate):
 
 
 def test_invalid_option_is_a_usage_error_reported_without_generating(generate, capsys):
-    assert run(["A cat", "--model", "flash", "--thinking", "high"]) == 2
-    assert "Error: Thinking levels are not supported" in capsys.readouterr().err
+    assert run(["A cat", "--model", "pro", "--thinking", "minimal"]) == 2
+    assert "Error: Thinking level 'minimal' is not supported" in capsys.readouterr().err
     generate.assert_not_called()
 
 
@@ -206,16 +208,15 @@ def test_bugs_keep_their_traceback(generate, bug):
 
 
 def test_progress_goes_to_stdout_and_warnings_to_stderr(fake_api, tmp_path, capsys):
-    calls = fake_api()
-    assert run(["A cat", "--model", "flash", "-o", str(tmp_path)]) == 0
+    calls = fake_api([response(image_part()), response()])
+    assert run(["A cat", "--model", "flash-lite", "-n", "2", "-o", str(tmp_path)]) == 0
     assert calls[0]["contents"] == ["A cat"]
     captured = capsys.readouterr()
-    assert "Generating 1 image(s)..." in captured.out
-    assert "  Model: gemini-2.5-flash-image" in captured.out
+    assert "Generating 2 image(s)..." in captured.out
+    assert "  Model: gemini-3.1-flash-lite-image" in captured.out
     assert f"Saved: {tmp_path}" in captured.out
     assert "Saved 1 file(s)" in captured.out
-    assert captured.err.startswith("Warning: Model 'flash'")
-    assert captured.err.count("\n") == 1
+    assert captured.err == "Warning: No image 2/2 was returned: the model gave no reason.\n"
 
 
 def test_package_runs_as_a_module():
@@ -250,12 +251,16 @@ def test_info_on_an_image_without_metadata(tmp_path, capsys):
 
 
 def test_info_missing_file(tmp_path, capsys):
-    assert info.main([str(tmp_path / "nope.png")]) == 2
+    with pytest.raises(SystemExit) as exit_:
+        info.main([str(tmp_path / "nope.png")])
+    assert exit_.value.code == 2
     assert "File not found" in capsys.readouterr().err
 
 
 def test_info_file_that_is_not_an_image(tmp_path, capsys):
     bad = tmp_path / "not_an_image.png"
     bad.write_text("garbage")
-    assert info.main([str(bad)]) == 2
+    with pytest.raises(SystemExit) as exit_:
+        info.main([str(bad)])
+    assert exit_.value.code == 2
     assert "not_an_image.png as an image" in capsys.readouterr().err

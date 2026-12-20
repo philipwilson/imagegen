@@ -122,16 +122,19 @@ class OutputFiles:
         self._attempt = 1
         self._count = 0
 
-    def save_parts(self, parts: Iterable[types.Part] | None) -> None:
-        """Save every image in one response's parts.
+    def save_parts(self, parts: Iterable[types.Part] | None) -> int:
+        """Save every image in one response's parts; returns how many files that made.
 
         With svg a response holds the SVG followed by a flattened raster
         preview, and the pair shares one file number. A part that is not a
         readable image is skipped with a warning.
         """
-        previous_was_svg = False
+        saved_before = len(self.saved)
+        # Whether the part before this one was an SVG, which makes a raster its preview.
+        after_svg = False
         for data, mime_type in _returned_images(parts):
             is_svg = mime_type.startswith(SVG_MIME_TYPE)
+            is_preview, after_svg = after_svg and not is_svg, is_svg
             if is_svg:
                 extension, encoded = "svg", data
             else:
@@ -143,13 +146,12 @@ class OutputFiles:
                         mime_type,
                     )
                     continue
-            is_preview = previous_was_svg and not is_svg
             if not is_preview:
                 self._count += 1
                 if self._svg and not is_svg:
                     log.warning("The model returned no SVG for this image, only a raster image.")
             self._write(extension, encoded, note=" (SVG preview)" if is_preview else "")
-            previous_was_svg = is_svg
+        return len(self.saved) - saved_before
 
     def _encode(self, data: bytes, mime_type: str) -> tuple[str, bytes]:
         """One returned raster image in the run's output format: (file extension, bytes)."""

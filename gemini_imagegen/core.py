@@ -196,33 +196,34 @@ def _send(
     """
     config = _build_config(request, vertexai=bool(client.vertexai))
     outcomes: list[ResponseOutcome] = []
-    for i in range(request.number):
-        which = f" {i + 1}/{request.number}" if request.number > 1 else ""
-        log.info("Sending request%s...", which)
-        # None until the response is in hand.
-        said: tuple[str, ...] | None = None
-        try:
+    # What the model said in the response in hand; None between responses.
+    said: tuple[str, ...] | None = None
+    try:
+        for i in range(request.number):
+            which = f" {i + 1}/{request.number}" if request.number > 1 else ""
+            log.info("Sending request%s...", which)
             response = _response(client, request.model_id, contents, config, which)
             said = _said(response)
             for text in said:
                 log.info("Model response: %s", text)
             files.save_parts(response.parts)
-        except _STOPS as e:
-            # A response that was received is reported with whatever of it was saved.
-            if said is not None:
-                outcomes.append(ResponseOutcome(files.taken(), said))
-            result = GenerationResult(tuple(outcomes))
-            if isinstance(e, KeyboardInterrupt):
-                raise GenerationInterrupted(result) from e
-            # Some failures, a network timeout among them, carry no message.
-            raise GenerationError(str(e) or type(e).__name__, result) from e
-        images = files.taken()
-        if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
-            log.warning("Response%s held no SVG, only a raster image.", which)
-        reason = None if images else _no_image_reason(response, said)
-        if reason is not None:
-            log.warning("Response%s held no image: %s.", which, reason)
-        outcomes.append(ResponseOutcome(images, said, reason))
+            images = files.taken()
+            if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
+                log.warning("Response%s held no SVG, only a raster image.", which)
+            reason = None if images else _no_image_reason(response, said)
+            if reason is not None:
+                log.warning("Response%s held no image: %s.", which, reason)
+            # One statement, so that a response is never reported twice or not at all.
+            outcomes, said = [*outcomes, ResponseOutcome(images, said, reason)], None
+    except _STOPS as e:
+        # A response that was received is reported with whatever of it was saved.
+        if said is not None:
+            outcomes.append(ResponseOutcome(files.taken(), said))
+        result = GenerationResult(tuple(outcomes))
+        if isinstance(e, KeyboardInterrupt):
+            raise GenerationInterrupted(result) from e
+        # Some failures, a network timeout among them, carry no message.
+        raise GenerationError(str(e) or type(e).__name__, result) from e
     return GenerationResult(tuple(outcomes))
 
 

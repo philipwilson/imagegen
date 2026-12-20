@@ -1,6 +1,7 @@
 """generate() against a fake client: what is sent, what comes back, and how a run fails."""
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -11,6 +12,7 @@ from PIL import Image
 from gemini_imagegen import (
     CredentialsError,
     GenerationError,
+    GenerationInterrupted,
     GenerationResult,
     ImageRequest,
     RequestError,
@@ -28,6 +30,7 @@ from tests.helpers import (
     mask_files,
     numbered,
     png_bytes,
+    refuse_to_create,
     response,
     svg_part,
 )
@@ -390,16 +393,7 @@ def test_failure_before_saving_reports_no_saved_files(tmp_path, fake_api):
 
 def test_write_failure_mid_response_keeps_the_earlier_files(tmp_path, fake_api, monkeypatch):
     fake_api([response(image_part("red"), image_part("blue"))])
-    real_open = Path.open
-    opened = []
-
-    def failing_open(self, *args, **kwargs):
-        opened.append(self)
-        if len(opened) == 3:  # after the claim on the name
-            raise PermissionError("disk is read-only")
-        return real_open(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", failing_open)
+    refuse_to_create(monkeypatch, "_2.png", PermissionError("disk is read-only"))
     with pytest.raises(GenerationError, match="read-only") as exc:
         generate(ImageRequest("two squares"), tmp_path)
     # The one file is an outcome of its own: the response it came from was not finished.
@@ -413,16 +407,7 @@ def test_an_unfinished_response_keeps_what_the_model_said(tmp_path, fake_api, mo
             response(types.Part(text="Two squares."), image_part(), image_part()),
         ]
     )
-    real_open = Path.open
-    opened = []
-
-    def failing_open(self, *args, **kwargs):
-        opened.append(self)
-        if len(opened) == 4:  # after the claim on the name
-            raise PermissionError("disk is read-only")
-        return real_open(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", failing_open)
+    refuse_to_create(monkeypatch, "_3.png", PermissionError("disk is read-only"))
     with pytest.raises(GenerationError, match="read-only") as exc:
         generate(ImageRequest("two squares", number=2), tmp_path)
     finished, unfinished = exc.value.result.responses
@@ -505,3 +490,81 @@ def test_an_input_whose_path_no_file_can_have_is_a_request_error(tmp_path, fake_
     with pytest.raises(RequestError, match="Cannot read"):
         generate(ImageRequest("a cat", inputs=["a\0b.png"]), tmp_path)
     assert calls == []
+
+
+class _InterruptedAt(logging.Filter):
+    """Raise KeyboardInterrupt when a log message starts with the words given."""
+
+    def __init__(self, words: str) -> None:
+        super().__init__()
+        self._words = words
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.getMessage().startswith(self._words):
+            raise KeyboardInterrupt
+        return True
+
+
+@pytest.fixture
+def interrupted_at():
+    """Interrupt the run where core.py logs a message that starts with the words given."""
+    logger = logging.getLogger("gemini_imagegen.core")
+    added = []
+
+    def interrupt_at(words):
+        added.append(_InterruptedAt(words))
+        logger.addFilter(added[-1])
+
+    yield interrupt_at
+    for log_filter in added:
+        logger.removeFilter(log_filter)
+
+
+@pytest.mark.parametrize("words", ["Sending request 2/2", "Response 2/2 held no image"])
+def test_an_interrupt_anywhere_in_the_run_keeps_the_responses_before_it(
+    tmp_path, fake_api, interrupted_at, words
+):
+    fake_api([response(image_part()), response(types.Part(text="No."))])
+    interrupted_at(words)
+    with pytest.raises(GenerationInterrupted) as exc:
+        generate(ImageRequest("two cats", number=2), tmp_path)
+    responses = exc.value.result.responses
+    assert numbered(responses[0].files) == ["1.png"]
+    # The second is there once if it had arrived, and not at all if it had not.
+    assert [outcome.text for outcome in responses[1:]] == (
+        [("No.",)] if words.startswith("Response") else []
+    )
+
+
+def _claims_cannot_be_removed(monkeypatch):
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name.endswith(".claimed"):
+            raise PermissionError(13, "Permission denied")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_a_claim_that_cannot_be_removed_does_not_cost_the_result(
+    tmp_path, fake_api, monkeypatch, caplog
+):
+    fake_api()
+    _claims_cannot_be_removed(monkeypatch)
+    assert len(generate(ImageRequest("a cat"), tmp_path, name="cat").files) == 1
+    assert f"Could not remove {tmp_path / '.cat.claimed'}: Permission denied." in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("stop", "raised"),
+    [(OSError("connection reset"), GenerationError), (KeyboardInterrupt(), GenerationInterrupted)],
+)
+def test_a_claim_that_cannot_be_removed_does_not_hide_why_the_run_stopped(
+    tmp_path, fake_api, monkeypatch, stop, raised
+):
+    fake_api([response(image_part()), stop])
+    _claims_cannot_be_removed(monkeypatch)
+    with pytest.raises(raised) as exc:
+        generate(ImageRequest("two cats", number=2), tmp_path)
+    assert len(exc.value.result.files) == 1

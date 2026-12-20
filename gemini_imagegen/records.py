@@ -132,11 +132,11 @@ def _input_from(entry: object, record: Path) -> Input:
         case {"kind": "youtube", "url": str(url), **rest} if not rest:
             return YouTubeVideo(url)
         case {"kind": "video", "path": str(path), "mime_type": str(mime_type), **rest} if not rest:
-            return VideoFile(Path(path), mime_type)
+            return VideoFile(_whole_path(path, record), mime_type)
         case {"kind": "pdf", "path": str(path), **rest} if not rest:
-            return PdfFile(Path(path))
+            return PdfFile(_whole_path(path, record))
         case {"kind": "image", "path": str(path), **rest} if not rest:
-            return ImageFile(Path(path))
+            return ImageFile(_whole_path(path, record))
     raise RequestError(f"Cannot read the record {record}: '{entry}' does not describe an input")
 
 
@@ -195,8 +195,8 @@ def _sidecar_entries(path: Path) -> dict[str, object] | None:
 def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
     """The record a sidecar's entries make. Raises RequestError unless they have its layout."""
     version = entries.get("version")
-    # True is 1 to ==, and is not a version.
-    if isinstance(version, bool) or version != RECORD_VERSION:
+    # An integer and nothing like one: True and 1.0 are both 1 to ==.
+    if type(version) is not int or version != RECORD_VERSION:
         raise RequestError(
             f"Cannot read the record {path}: its layout is version {version!r}, "
             f"and this gemini-imagegen reads version {RECORD_VERSION}"
@@ -211,17 +211,33 @@ def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
     inputs, mask = entries["inputs"], entries["mask"]
     if not isinstance(inputs, list) or not isinstance(mask, str | None):
         raise RequestError(f"Cannot read the record {path}: its inputs or its mask are not files")
+    model, model_id = entries["model"], entries["model_id"]
+    if not isinstance(model, str) or not isinstance(model_id, str):
+        raise RequestError(f"Cannot read the record {path}: its model is not a name")
+    # The other options are as ImageRequest takes them, and it checks their types.
     options: dict[str, object] = {name: entries[name] for name in _PLAIN_OPTIONS}
-    options["model"] = _alias_of(entries["model_id"])
+    # By the id: an alias can come to mean another model.
+    options["model"] = _alias_of(model_id)
     options["inputs"] = tuple(_input_from(entry, path) for entry in inputs)
-    options["mask"] = None if mask is None else Path(mask)
+    options["mask"] = None if mask is None else _whole_path(mask, path)
     return Record(entries, options)
+
+
+def _whole_path(written: str, record: Path) -> Path:
+    """A path a sidecar names. Raises RequestError unless it is whole.
+
+    A sidecar is read from wherever its image has got to, so a path that
+    started from the directory of the day would name some other file.
+    """
+    if not Path(written).is_absolute():
+        raise RequestError(f"Cannot read the record {record}: '{written}' is not a path in full")
+    return Path(written)
 
 
 def _alias_of(model_id: object) -> object:
     """The alias the model with this id has now; the id itself if it has none any more."""
     aliases = {spec.model_id: alias for alias, spec in MODEL_SPECS.items()}
-    return aliases.get(str(model_id), model_id)
+    return aliases.get(model_id, model_id) if isinstance(model_id, str) else model_id
 
 
 def _text_record(path: Path) -> Record:

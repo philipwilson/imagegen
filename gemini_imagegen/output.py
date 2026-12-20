@@ -1,6 +1,5 @@
 """Saving what the model returned: which parts are files, and under what names."""
 
-import glob
 import io
 import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -26,12 +25,12 @@ SVG_SUFFIX = ".svg"
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
-    """(data, MIME type) of each image among a response's parts, the model's thoughts aside."""
+    """(data, MIME type) of each image among a response's parts, the model's thoughts aside.
+
+    An image that came empty is among them: it still has a place in their order.
+    """
     for part in parts or ():
         if part.thought or part.inline_data is None or part.inline_data.data is None:
-            continue
-        if not part.inline_data.data:
-            log.warning("Skipped a returned image that was empty.")
             continue
         yield part.inline_data.data, part.inline_data.mime_type or ""
 
@@ -150,8 +149,15 @@ class OutputFiles:
         self.close()
 
     def close(self) -> None:
-        """Give up the claim on the run's name; its files keep the name taken."""
-        self._claim.unlink(missing_ok=True)
+        """Give up the claim on the run's name; its files keep the name taken.
+
+        A claim that cannot be removed is warned about and left: it costs a
+        later run a suffix, which is no reason to lose what this run came to.
+        """
+        try:
+            self._claim.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("Could not remove %s: %s.", self._claim, e.strerror or e)
 
     def _claimed(self, name: str) -> tuple[str, Path]:
         """The first of name, name-2, name-3... that is free, and the file that claims it.
@@ -169,7 +175,11 @@ class OutputFiles:
                 claim.open("x").close()
             except FileExistsError:
                 continue
-            if any(self._directory.glob(f"{glob.escape(run)}_*")):
+            # Whatever the letters' case: on a volume that ignores it, Sun_1.json
+            # is the sidecar of sun_1.png too. Where case counts this costs a
+            # suffix that was not needed, and nothing else.
+            prefix = f"{run}_".casefold()
+            if any(file.name.casefold().startswith(prefix) for file in self._directory.iterdir()):
                 claim.unlink()
                 continue
             return run, claim
@@ -201,13 +211,17 @@ class OutputFiles:
         # first would be saved as an image of its own.
         awaiting_preview = False
         for data, mime_type in _returned_images(parts):
-            if media_type(mime_type) == _SVG_MIME_TYPE:
+            is_svg = media_type(mime_type) == _SVG_MIME_TYPE
+            # What follows an SVG was its preview, empty or unreadable or not.
+            is_preview, awaiting_preview = awaiting_preview and not is_svg, False
+            if not data:
+                log.warning("Skipped a returned image that was empty.")
+                continue
+            if is_svg:
                 self._save_image(SVG_SUFFIX, data)
                 awaiting_preview = True
                 continue
             file = _file_for(data, mime_type, self._format, self._metadata)
-            # What follows an SVG was its preview, readable or not.
-            is_preview, awaiting_preview = awaiting_preview, False
             if file is None:
                 continue
             if is_preview:
@@ -241,10 +255,12 @@ class OutputFiles:
         every file a run leaves behind is whole.
         """
         path = self._directory / f"{self._name}_{self._count}{suffix}"
-        with path.open("xb") as new_file:
-            try:
+        new_file = path.open("xb")  # outside the handler: a file in the way is not ours to remove
+        try:
+            # Closing is part of writing: it is when the last of the data goes to disk.
+            with new_file:
                 new_file.write(data)
-            except BaseException:  # an interrupt too; it is raised again
-                path.unlink(missing_ok=True)
-                raise
+        except BaseException:  # an interrupt too; it is raised again
+            path.unlink(missing_ok=True)
+            raise
         return path

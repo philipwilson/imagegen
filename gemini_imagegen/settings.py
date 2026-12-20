@@ -156,7 +156,8 @@ def planned(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
         )
         for layer in (config, recorded)
     ]
-    return plan(given, inherited, options)
+    # Named for now: the one thing here that is not the same every time.
+    return plan(given, inherited, options, sweep_name=timed_name())
 
 
 def plan(
@@ -164,13 +165,13 @@ def plan(
     inherited: Sequence[Layer],
     options: Sequence[Option],
     *,
-    sweep_name: str | None = None,
+    sweep_name: str,
 ) -> Plan:
     """The plan for what was given explicitly over the inherited layers, lowest first.
 
     Nothing is read here. Every request is built, so that none is sent if
     one cannot be; sweep_name is what a sweep's files are named when given
-    names none (by default, for the time). Raises RequestError for a sweep or
+    names none. Raises RequestError for a sweep or
     a request that cannot be used; the message says where a value at fault
     came from, if a layer of inherited gave it.
     """
@@ -184,22 +185,16 @@ def plan(
         if field in _REQUEST_FIELDS or field in STANDING
     }
     shown = {option.field: f"--{option.names[0]}" for option in options}
-    combinations = _combinations(
-        cast("Iterable[str]", given.get("sweep", ())), names_of(options, SWEPT), explicit
-    )
+    swept = names_of(options, SWEPT)
+    combinations = _combinations(cast("Iterable[str]", given.get("sweep", ())), swept, explicit)
     base = cast("str | None", name)
     if combinations != [{}] and base is None:
-        base = timed_name() if sweep_name is None else sweep_name
+        base = sweep_name
 
     runs: list[Run] = []
     seen: set[ImageRequest] = set()
     for combination in combinations:
-        varied = {
-            option.field: _parsed(option, text)
-            for option, text in (
-                (names_of(options, SWEPT)[key], text) for key, text in combination.items()
-            )
-        }
+        varied = {swept[key].field: _parsed(swept[key], text) for key, text in combination.items()}
         chosen = _resolved([*layers, Layer({**explicit, **varied})])
         where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
         request = _request(chosen, shown, where)

@@ -29,7 +29,7 @@ GOOGLE_GENERATIVE_AI_API_KEY=your-api-key
 
 `GOOGLE_API_KEY` and `GEMINI_API_KEY`, the names Google's own SDK reads, are used if `GOOGLE_GENERATIVE_AI_API_KEY` is not set, in that order.
 
-Only the command-line tool reads `.env`, and it takes only credentials from it: the three key variables above and, for Vertex AI, `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` and `GOOGLE_APPLICATION_CREDENTIALS`. Anything else in the file is ignored, and a variable the environment already sets keeps its value. The Python API reads the environment as it is.
+Only the command-line tool reads `.env`, and it takes only an API key from it, under one of the three names above. Anything else in the file is ignored, the settings for Vertex AI below among them: the file is found in whatever directory the command runs in, so it is not trusted to say which credentials file to load or where requests go. A variable the environment already sets keeps its value, and `PYTHON_DOTENV_DISABLED=1` keeps the file from being read at all. The Python API reads the environment as it is.
 
 ### Option 2: Application Default Credentials (Vertex AI)
 
@@ -249,7 +249,7 @@ only when the viewer can load it. The options cannot be recorded in an
 
 ## Output files
 
-Files are named `gemini_<date>_<time>_<number>`, or `<name>_<number>` with `--name`, and a run never overwrites one: if files of that name are there already, the run's name gains a suffix (`sunset-2_1.jpg`). While it is going, a run holds its name with an empty file, `.sunset.claimed`, so that two runs started at the same moment cannot share one and mix their files; it is removed when the run ends. A file that cannot be written in full, on a full disk for one, is removed again.
+Files are named `gemini_<date>_<time>_<number>`, or `<name>_<number>` with `--name`, and a run never overwrites one: if files of that name are there already, the run's name gains a suffix (`sunset-2_1.jpg`). Names that differ only in the case of their letters count as one, since on many disks they are (`Sunset` after `sunset` becomes `Sunset-2`). While it is going, a run holds its name with an empty file, `.sunset.claimed`, so that two runs started at the same moment cannot share one and mix their files; it is removed when the run ends. A file that cannot be written in full, on a full disk for one, is removed again.
 
 Without `--format`, each image is saved byte for byte as the model returned it. Every model returns a JPEG, and `nb3` a PNG with `--transparent`. Those files carry Google's Content Credentials, a signed C2PA record saying that the image was made by Google's AI, which tools such as [Content Credentials Verify](https://contentcredentials.org/verify) can read.
 
@@ -333,7 +333,7 @@ result.files  # every image file saved, in order; empty if no response held an i
 # One outcome for each request sent (number of them): its images, what the
 # model said, and why it held no image if it held none
 for outcome in result.responses:
-    for image in outcome.images:
+    for image in outcome.images:  # each a SavedImage
         print(image.path, image.preview, image.sidecar)  # the last two are None if there is none
     if not outcome.images:
         print(outcome.no_image_reason)  # e.g. "the prompt was blocked (PROHIBITED_CONTENT)"

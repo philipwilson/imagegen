@@ -462,3 +462,72 @@ def test_a_file_that_is_not_written_in_full_is_not_left_behind(tmp_path, monkeyp
         files.save_parts([jpeg_part()])
     assert files.images == ()
     assert left_in(tmp_path) == []
+
+
+class _FailsOnClose:
+    """A file that takes what is written to it and fails when it is closed, as a full disk can."""
+
+    def __init__(self, opened):
+        self._opened = opened
+
+    def write(self, data):
+        return self._opened.write(data[:5])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self._opened.close()
+        raise OSError(27, "File too large")
+
+
+@pytest.mark.parametrize("ending", ["_1.jpg", "_1.json"])
+def test_a_file_that_fails_as_it_is_closed_is_not_left_behind(tmp_path, monkeypatch, ending):
+    real_open = Path.open
+
+    def open_(self, mode="r", *args, **kwargs):
+        opened = real_open(self, mode, *args, **kwargs)
+        return _FailsOnClose(opened) if self.name.endswith(ending) else opened
+
+    monkeypatch.setattr(Path, "open", open_)
+    files = OutputFiles(tmp_path, None, {}, name="tabby", record={"prompt": "a cat"})
+    with pytest.raises(OSError, match="File too large"):
+        files.save_parts([jpeg_part()])
+    assert all(not name.endswith(ending) for name in left_in(tmp_path))
+
+
+def test_a_file_in_the_way_is_not_removed(tmp_path):
+    files = OutputFiles(tmp_path, None, {}, name="tabby")
+    (tmp_path / "tabby_1.jpg").write_bytes(b"someone else's")
+    with pytest.raises(FileExistsError):
+        files.save_parts([jpeg_part()])
+    assert (tmp_path / "tabby_1.jpg").read_bytes() == b"someone else's"
+
+
+def test_names_that_differ_only_in_case_are_one_name(tmp_path):
+    # On a disk that ignores case, sun_1.png would otherwise have Sun_1.json for its sidecar.
+    with OutputFiles(tmp_path, None, {}, name="Sun", record={"prompt": "red"}) as first:
+        first.save_parts([jpeg_part()])
+    with OutputFiles(tmp_path, None, {}, name="sun") as second:
+        second.save_parts([image_part()])
+    with OutputFiles(tmp_path, None, {}, name="SUN") as third:
+        third.save_parts([jpeg_part()])
+    assert left_in(tmp_path) == ["SUN-3_1.jpg", "Sun_1.jpg", "Sun_1.json", "sun-2_1.png"]
+
+
+def test_a_claim_that_cannot_be_removed_is_warned_about(tmp_path, monkeypatch, caplog):
+    def unlink(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    with OutputFiles(tmp_path, None, {}, name="tabby") as files:
+        files.save_parts([jpeg_part()])
+        monkeypatch.setattr(Path, "unlink", unlink)
+    assert f"Could not remove {tmp_path / '.tabby.claimed'}: Permission denied." in caplog.text
+
+
+def test_an_empty_preview_is_still_the_svgs_preview(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "png", {})
+    files.save_parts([svg_part(), blob_part(b"", "image/png"), image_part()])
+    assert numbered(saved(files)) == ["1.svg", "2.png"]
+    assert files.images[0].preview is None
+    assert "(SVG preview)" not in caplog.text

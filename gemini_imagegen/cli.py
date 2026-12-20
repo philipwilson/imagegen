@@ -61,17 +61,14 @@ EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 # Given as the prompt, it stands for standard input, as it does for a file elsewhere.
 _STDIN = "-"
-# What a .env file can set: where the credentials are, and nothing else. The
-# SDK reads other variables too, the address it sends requests to among
-# them, and a file found in whatever directory the command runs in is not
-# to be trusted with those.
-_ENV_FILE_VARIABLES = (
-    *API_KEY_VARIABLES,
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_LOCATION",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-)
+# What a .env file can set: an API key, and nothing else. It is found in
+# whatever directory the command runs in, which may be someone else's
+# checkout, so it is not trusted to say where requests are sent or which
+# credential file Application Default Credentials load: those come from the
+# environment itself.
+_ENV_FILE_VARIABLES = API_KEY_VARIABLES
+# Set to one of these, python-dotenv's own switch keeps the file from being read.
+_DOTENV_DISABLED = ("PYTHON_DOTENV_DISABLED", ("1", "true", "t", "yes", "y"))
 
 
 @dataclass(frozen=True)
@@ -593,16 +590,23 @@ def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -
     return prompt
 
 
-def _load_credentials_file() -> None:
-    """Take credentials from a .env file in the working directory, or the nearest one above it.
+def _load_api_key_file() -> None:
+    """Take an API key from a .env file in the working directory, or the nearest one above it.
 
-    Only the variables that say where the credentials are, and only those
-    the environment does not set already.
+    Only the variables that hold a key, and only those the environment does
+    not set already. Raises RequestError if the file cannot be read.
     """
+    variable, on = _DOTENV_DISABLED
+    if os.environ.get(variable, "").strip().lower() in on:
+        return
     path = find_dotenv(usecwd=True)
     if not path:
         return
-    for name, value in dotenv_values(path).items():
+    try:
+        found = dotenv_values(path, encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise RequestError(f"Cannot read {path}: {e}") from e
+    for name, value in found.items():
         if name in _ENV_FILE_VARIABLES and value:
             os.environ.setdefault(name, value)
 
@@ -661,10 +665,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return _run(arguments)
     except _OutputClosedError:
-        # Nothing more can be printed there, at exit either.
-        with suppress(OSError, ValueError):
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        _discard_standard_output()
         return EXIT_FAILED
+
+
+def _discard_standard_output() -> None:
+    """Point standard output at nothing, so that flushing it as the program exits cannot fail."""
+    with suppress(OSError, ValueError):  # ValueError: it is no real file
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(nowhere, sys.stdout.fileno())
+        finally:
+            os.close(nowhere)
 
 
 def _run(arguments: Sequence[str]) -> int:
@@ -679,8 +691,10 @@ def _run(arguments: Sequence[str]) -> int:
         parser.print_usage(sys.stderr)
         print(f"{parser.prog}: error: {e}", file=sys.stderr)
         return EXIT_USAGE
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:  # while the prompt was being read
         print("\nInterrupted.", file=sys.stderr)
+        if "--json" in arguments:
+            _print_document([], "Interrupted")
         return EXIT_INTERRUPTED
     given = {key: value for key, value in given.items() if key not in ("prompt", "prompt_file")}
     if prompt is not None:
@@ -688,10 +702,10 @@ def _run(arguments: Sequence[str]) -> int:
     as_json: bool = given.get("as_json", False)
     quiet: bool = given.get("quiet", False)
     progress = not (as_json or quiet)
-    _load_credentials_file()
 
     outcomes: list[_RunOutcome] = []
     try:
+        _load_api_key_file()
         plan = planned(given, options)
         for notice in plan.notices:
             print(notice, file=sys.stderr)

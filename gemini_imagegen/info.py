@@ -41,7 +41,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("No recorded options found.")
     for key, value in record.entries.items():
         # A sidecar names every option; the ones not in use say nothing here.
-        if key != "format" and value not in (None, False, []):
+        # By identity: a temperature of 0.0 equals False, and is worth showing.
+        if key != "format" and value is not None and value is not False and value != []:
             print(f"{key}: {_shown(value)}")
     return 0
 

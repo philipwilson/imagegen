@@ -32,7 +32,7 @@ from gemini_imagegen import (
 )
 from gemini_imagegen.inputs import ImageFile, YouTubeVideo
 from gemini_imagegen.records import record_of
-from tests.helpers import image_part, response
+from tests.helpers import image_part, refuse_to_create, response
 
 
 def run(argv):
@@ -1002,23 +1002,13 @@ def test_json_keeps_the_responses_of_a_run_that_was_interrupted(fake_api, tmp_pa
 
 def test_json_names_only_the_sidecars_that_were_written(fake_api, tmp_path, capsys, monkeypatch):
     fake_api([response(image_part(), image_part())])
-    real_open = Path.open
-    created = []
-
-    def failing_open(self, mode="r", *args, **kwargs):
-        if "x" in mode:
-            created.append(self)
-            if len(created) == 5:  # the claim on the name, two files, then the second pair
-                raise PermissionError(13, "Permission denied", str(self))
-        return real_open(self, mode, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", failing_open)
+    refuse_to_create(monkeypatch, "cat_2.json", PermissionError(13, "Permission denied"))
     argv = ["A cat", "--json", "--sidecar", "--name", "cat", "-o", str(tmp_path)]
     assert run(argv) == cli.EXIT_FAILED
     (failed,) = json.loads(capsys.readouterr().out)["runs"]
     assert failed["files"] == [str(tmp_path / "cat_1.png"), str(tmp_path / "cat_2.png")]
     assert failed["sidecars"] == [str(tmp_path / "cat_1.json")]
-    assert "cat_2.json" in failed["error"]
+    assert "Permission denied" in failed["error"]
 
 
 def test_output_that_is_no_longer_read_ends_the_command_quietly(fake_api, tmp_path, monkeypatch):
@@ -1038,18 +1028,68 @@ def test_an_env_file_gives_credentials_and_nothing_else(tmp_path, monkeypatch):
         "GEMINI_API_KEY=from-the-file\n"
         "GOOGLE_API_KEY=from-the-file\n"
         "GOOGLE_GEMINI_BASE_URL=https://elsewhere.example\n"
+        "GOOGLE_APPLICATION_CREDENTIALS=/somewhere/credentials.json\n"
+        "GOOGLE_GENAI_USE_VERTEXAI=true\n"
         "PYTHONPATH=/somewhere\n"
     )
     monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
-    for name in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "PYTHONPATH"):
+    left_out = (
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "PYTHONPATH",
+    )
+    for name in ("GEMINI_API_KEY", *left_out):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GOOGLE_API_KEY", "from-the-environment")
     assert run(["A cat"]) == 0
     assert os.environ["GEMINI_API_KEY"] == "from-the-file"
     assert os.environ["GOOGLE_API_KEY"] == "from-the-environment"
-    assert "GOOGLE_GEMINI_BASE_URL" not in os.environ
-    assert "PYTHONPATH" not in os.environ
+    assert not [name for name in left_out if name in os.environ]
     monkeypatch.delenv("GEMINI_API_KEY")
+
+
+@pytest.mark.usefixtures("generate")
+def test_an_env_file_is_not_read_when_dotenv_is_disabled(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("GEMINI_API_KEY=from-the-file\n")
+    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    assert run(["A cat"]) == 0
+    assert "GEMINI_API_KEY" not in os.environ
+
+
+def test_an_env_file_that_cannot_be_read_is_a_usage_error(tmp_path, monkeypatch, generate, capsys):
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
+    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
+    assert run(["A cat", "--json"]) == cli.EXIT_USAGE
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"].startswith(f"Cannot read {env_file}")
+    assert err.startswith(f"Error: Cannot read {env_file}")
+    generate.assert_not_called()
+
+
+def test_json_prints_a_document_when_reading_the_prompt_is_interrupted(monkeypatch, capsys):
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys.stdin, "read", interrupted, raising=False)
+    assert run(["--json", "-"]) == cli.EXIT_INTERRUPTED
+    assert json.loads(capsys.readouterr().out) == {"files": [], "runs": [], "error": "Interrupted"}
+
+
+def test_imageinfo_shows_a_temperature_of_zero(tmp_path, capsys):
+    sidecar = tmp_path / "cat_1.json"
+    record = record_of(ImageRequest("A cat", temperature=0.0))
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+    assert info.main([str(sidecar)]) == 0
+    shown = capsys.readouterr().out
+    assert "temperature: 0.0\n" in shown
+    # What is not in use still says nothing.
+    assert "google_search" not in shown
+    assert "mask" not in shown
 
 
 @pytest.mark.usefixtures("generate")

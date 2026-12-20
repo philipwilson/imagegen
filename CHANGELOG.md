@@ -24,9 +24,9 @@
 
 ### Changed
 
-- **Python: a `ResponseOutcome` has `images`**, each a `SavedImage` with its `path`, the `preview` of an SVG and the `sidecar` that was written for it. `files` on an outcome and on a `GenerationResult` still lists every image file, and `GenerationResult.sidecars` the sidecars.
-- A `.env` file sets only credentials: the API key variables and the four that point at Vertex AI. It used to set every variable in it, among them ones the SDK reads for the address it sends requests to.
-- A run holds its name with an empty `.NAME.claimed` file while it is going. Two runs started at the same moment could share a name when they saved different kinds of file, and one's sidecar could end up beside the other's image.
+- **Python: a `ResponseOutcome` has `images`**, each a `SavedImage` with its `path`, the `preview` of an SVG and the `sidecar` that was written for it. `files` on an outcome and on a `GenerationResult` still lists every image file, and `GenerationResult.sidecars` the sidecars. Code that builds an outcome changes from `ResponseOutcome((path,))` to `ResponseOutcome((SavedImage(path),))`; code that reads `.files` does not change.
+- A `.env` file sets only an API key. It used to set every variable in it, among them the ones that say where requests are sent and which credentials file to load; set `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` in the environment itself. A `.env` that cannot be read is reported as a mistake.
+- A run holds its name with an empty `.NAME.claimed` file while it is going. Two runs started at the same moment could share a name when they saved different kinds of file, and one's sidecar could end up beside the other's image. Names that differ only in case count as one name.
 - A PNG's text also says how many inputs the request had (`inputs`). Only a PNG that `--format png` asked for holds the prompt: an image that fell back to PNG, because WebP could not hold it or its format was not known, no longer does.
 - The summary lists each input by its path, where it gave a count.
 
@@ -34,7 +34,9 @@
 
 - An option given on the command line is no longer dropped without a word when a swept one cannot be combined with it (`--aspect 16:9 --sweep image-size=1280x720,4K`); it is an error, as it is without the sweep.
 - `--json` prints its document for a command line that cannot be parsed and for a prompt that cannot be read; it used to print nothing. The document names only the sidecars that were written, keeps the responses of a run that was interrupted, and its `error` is the first error, as documented.
-- A response that was received is in the result even when its first image could not be saved, with what the model said.
+- A response that was received is in the result even when its first image could not be saved, with what the model said, and so is every finished response wherever in the run an interrupt lands.
+- A file that fails as it is closed, when the last of it is written to a full disk, is removed like one that fails sooner.
+- `gemini-imageinfo` shows a recorded temperature of 0.
 - An image the model returned empty is skipped with a warning, where an empty file used to be saved.
 - A response whose only image was among the model's thoughts is said to hold no image, not to be "an image part that was not readable".
 - `--format jpeg` shows a PNG's single transparent colour on white, like any other transparency.

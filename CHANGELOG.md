@@ -7,15 +7,17 @@ What changed since 0.1.0.
 ### Added
 
 - Models `flash-lite`, `nb21` and `nb3`. `nb3` is the default; it needs a paid-tier API key.
-- `--image-size` (`1K` to `8K`, or exact `WIDTHxHEIGHT` pixels with `nb3`) and `--thinking`, both in any case, `--search`, `--transparent`, `--svg`, `--mask` and `--upscale`, and the panoramic aspect ratios `1:4`, `4:1`, `1:8` and `8:1`. Which models take which is in the README.
+- `--image-size` (`1K` to `8K`, or exact `WIDTHxHEIGHT` pixels with `nb3`) and `--thinking`, `--search`, `--transparent`, `--svg`, `--mask` and `--upscale`, and the panoramic aspect ratios `1:4`, `4:1`, `1:8` and `8:1`. Which models take which is in the README.
 - `--format jpeg`, beside `png` and `webp`.
+- `--model`, `--format`, `--image-size` and `--thinking` take their values in any case (`--format PNG`, `--image-size 4k`).
+- A request the API refuses as overloaded (HTTP 503) or as coming too fast (429) is sent again, after 2 seconds and once more after 8, with a warning for each wait.
 - Inputs other than images: PDFs, local videos and YouTube URLs. `--input` is the option's name now; `--image` still works.
 - HEIC and HEIF photos are accepted as inputs.
 - Authentication with Application Default Credentials through Vertex AI. An API key is also read from `GOOGLE_API_KEY` and `GEMINI_API_KEY`, after `GOOGLE_GENERATIVE_AI_API_KEY`.
 - `gemini-imageinfo` prints the options embedded in a saved PNG, and `python -m gemini_imagegen` runs the main command.
-- Python API: `ImageRequest` holds and checks the options of one run, and `generate(request)` sends it. Both it and `generate_image()` take `client=`, a `google.genai.Client` to send with. The keywords of `generate_image()` are typed (`ImageOptions`).
-- The model table and the option lists can be imported from `gemini_imagegen`: `MODEL_SPECS`, `ModelSpec`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN` and `CUSTOM_DIMENSION_MAX`. So can `create_client()`, which builds the client `generate()` uses, its `REQUEST_TIMEOUT_SECONDS`, and the classes a request stores its inputs as (`ImageFile`, `PdfFile`, `VideoFile`, `YouTubeVideo`). The package is typed (`py.typed`).
-- A response that yields no image is warned about, one warning per response, with the reason the API gives: why the prompt was blocked, why the model stopped, or that it answered in words alone.
+- Python API: `ImageRequest` holds and checks the options of one run, and `generate(request)` sends it. Both it and `generate_image()` take `client=`, a `google.genai.Client` to send with. The keywords of `generate_image()` and `ImageRequest` are typed (`ImageOptions`).
+- The model table and the option lists can be imported from `gemini_imagegen`: `MODEL_SPECS`, `ModelSpec`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`, `STANDARD_ASPECT_RATIOS`, `PANORAMIC_ASPECT_RATIOS`, `DEFAULT_ASPECT_RATIO`, `DEFAULT_OUTPUT_DIR`, `METADATA_KEYS` and `API_KEY_VARIABLES`. So can `create_client()`, which builds the client `generate()` uses, its `REQUEST_TIMEOUT_SECONDS`, and the classes a request stores its inputs as (`ImageFile`, `PdfFile`, `VideoFile`, `YouTubeVideo`), with `parse_input()`, which classifies a name as one of them. The package is typed (`py.typed`), and `gemini_imagegen` itself is its interface: the modules inside it can change between releases.
+- A response that yields no image is warned about, one warning per response, with the reason the API gives: why the prompt was blocked, why the model stopped, or that it answered in words alone. A run that saves nothing ends with `No image was saved.`
 
 ### Changed
 
@@ -28,15 +30,15 @@ What changed since 0.1.0.
 - The `flash` model (`gemini-2.5-flash-image`) is gone: Google shuts it down on March 15, 2027. Use `flash-lite`, `nb21` or `nb3`. The default model is `nb3`, not `flash`.
 - `pro` is `gemini-3-pro-image`, no longer the preview model.
 - Python 3.11 or later is needed, and `google-genai` 3.9 or later, below 4.
-- `generate_image()` takes everything but the prompt by keyword, and `images` is now `inputs`. A keyword it does not know is a `RequestError`.
-- The library raises its own errors, all derived from `ImagegenError`: `RequestError` (still a `ValueError`) for an option or input file that cannot be used, `CredentialsError` for missing credentials, and `GenerationError` for a run that failed, with the files saved before the failure in `saved_files`.
+- `generate_image()` takes everything but the prompt by keyword, as `ImageRequest` does, and `images` is now `inputs`. A keyword they do not know is a `RequestError`.
+- The library raises its own errors, all derived from `ImagegenError`: `RequestError` (still a `ValueError`) for an option or input file that cannot be used, `CredentialsError` for missing credentials, and `GenerationError` for a run that failed, whose `result` is what the run came to before the failure, the files it saved among it.
 - The library prints nothing: progress and warnings go to the `gemini_imagegen` logger. It no longer loads a `.env` file either; the command line does, from the working directory or one above it.
 - `gemini-imagegen` exits with status 2 when the request cannot be sent as written (an unsupported option, an invalid combination, a missing prompt, an unusable input file, an output directory that cannot be written to) and 130 when interrupted. A failed run still exits with 1.
 - Every input file is read once, before credentials are looked for and before anything is sent.
 - An input is classified by its file name: `.pdf` is a PDF, eleven extensions are videos, any other file is opened as an image, and any URL but a YouTube one is refused.
 - A request fails after ten minutes instead of waiting for ever on a stalled connection.
 - A run never overwrites a file: two runs started in the same second get different names.
-- The output directory is created, and checked for being writable, before anything is sent, so an image is not generated only to have nowhere to go. One that cannot be written to is a `RequestError`.
+- The output directory is created, and checked for being writable, once credentials are found and before anything is sent, so an image is not generated only to have nowhere to go. One that cannot be written to is a `RequestError`.
 - The number of inputs is no longer limited to 14: the API accepts more.
 - A wrong value for `--model`, `--aspect` or `--format` is reported like every other mistake in a request: one `Error:` line saying what the choices are, without the usage text.
 - `--file` is read as UTF-8.
@@ -50,6 +52,7 @@ What changed since 0.1.0.
 - WebP output keeps the colour profile of the image the model returned.
 - A failure that carries no message, such as a network timeout, is reported by its type instead of as an empty error.
 - A returned image whose MIME type is written in capitals or with parameters is recognised.
+- A file that cannot be written in full, on a full disk for one, is removed instead of being left behind truncated.
 
 ## 0.1.0
 

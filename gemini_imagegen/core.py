@@ -2,9 +2,13 @@
 
 generate() sends an ImageRequest; generate_image() builds the request from
 keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
-request.py (ImageRequest and its checks), inputs.py (reading the input files),
-client.py (authentication), output.py (saving the images), result.py (what a
-run returns) and errors.py (what all of them raise).
+request.py (ImageRequest and its checks), inputs.py (the inputs, classified
+by name), formats.py (the output formats), parts.py (reading the input
+files), client.py (authentication), output.py (saving the images), result.py
+(what a run returns) and errors.py (what all of them raise).
+
+The first four know the rules and touch neither a file nor the network; the
+package's __init__ is its public interface.
 
 Progress and warnings go to the 'gemini_imagegen' logger, one line a record;
 nothing is printed.
@@ -13,15 +17,17 @@ nothing is printed.
 import logging
 from contextlib import ExitStack, closing
 from pathlib import Path
+from time import sleep
 from typing import Unpack
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 
 from .client import CLIENT_ERRORS, create_client
 from .errors import GenerationError, RequestError
-from .inputs import input_part, mask_edit_parts
 from .output import OutputFiles
+from .parts import input_part, mask_edit_parts
 from .request import ImageOptions, ImageRequest
 from .result import GenerationResult, ResponseOutcome
 
@@ -41,6 +47,14 @@ _EXPECTED_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
 # transparent and SVG output were added; mask editing and upscaling have not
 # been tried on Vertex AI.
 _PREVIEW_API_VERSION = "v1alpha"
+# A request the API refuses with one of these is sent again: 429 says the
+# caller is sending too fast, 503 that the model is overloaded. Each wait is
+# announced; two of them make three attempts. The codes are the ones the SDK's
+# errors carry (checked against a local server, December 2026): the live API
+# cannot be made to give either on demand.
+_RETRIED_STATUSES = (429, 503)
+_RETRY_WAITS_SECONDS = (2, 8)
+_SVG_SUFFIX = ".svg"
 
 
 def generate(
@@ -63,15 +77,16 @@ def generate(
     Raises:
         RequestError: an input file is missing or unusable, or output_dir
             cannot be written to; nothing was sent.
-        CredentialsError: no credentials were found; nothing was sent.
-        GenerationError: the run failed; its saved_files lists any images
-            saved before that and __cause__ is the failure.
+        CredentialsError: no credentials were found; nothing was sent, and
+            output_dir was not created.
+        GenerationError: the run failed; its result is what the run came to
+            before that, any images saved among it, and __cause__ is the failure.
     """
     contents = _build_contents(request)
-    files = _output_files(request, Path(output_dir))
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closing(create_client()))
+        files = _output_files(request, Path(output_dir))
         return _send(request, contents, client, files)
 
 
@@ -88,11 +103,7 @@ def generate_image(
     RequestError if one is not a field or is invalid for the model, and
     whatever generate() raises.
     """
-    known = ImageOptions.__annotations__
-    unknown = sorted(options.keys() - known.keys())
-    if unknown:
-        raise RequestError(f"Unknown option '{unknown[0]}'. Choose from: {', '.join(known)}")
-    return generate(ImageRequest(prompt=prompt, **options), output_dir, client=client)
+    return generate(ImageRequest(prompt, **options), output_dir, client=client)
 
 
 def _output_files(request: ImageRequest, directory: Path) -> OutputFiles:
@@ -101,14 +112,12 @@ def _output_files(request: ImageRequest, directory: Path) -> OutputFiles:
     Raises RequestError if it does not, so that an image is not generated
     only to have nowhere to go.
     """
-    files = OutputFiles(directory, request.output_format, request.metadata(), svg=request.svg)
     try:
-        files.prepare()
+        return OutputFiles(directory, request.output_format, request.metadata())
     except OSError as e:
         raise RequestError(
             f"Cannot write to the output directory {directory}: {e.strerror or e}"
         ) from e
-    return files
 
 
 def _send(
@@ -121,28 +130,63 @@ def _send(
 
     Each request is logged as it is sent, and so is what the model says; a
     response that yields no image is warned about, with the reason it gives.
+    A request refused because the API is busy is sent again (see _response).
     """
     config = _build_config(request, vertexai=bool(client.vertexai))
-    outcomes = []
+    outcomes: list[ResponseOutcome] = []
     try:
         for i in range(request.number):
             which = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", which)
-            response = client.models.generate_content(
-                model=request.model_id, contents=contents, config=config
-            )
+            response = _response(client, request.model_id, contents, config, which)
             said = _said(response)
             for text in said:
                 log.info("Model response: %s", text)
             saved = files.save_parts(response.parts)
+            if request.svg and saved and all(path.suffix != _SVG_SUFFIX for path in saved):
+                log.warning("Response%s held no SVG, only a raster image.", which)
             reason = None if saved else _no_image_reason(response, said)
             if reason is not None:
                 log.warning("Response%s held no image: %s.", which, reason)
             outcomes.append(ResponseOutcome(saved, said, reason))
     except _EXPECTED_FAILURES as e:
+        # What a response gave before the failure came in the middle of saving it.
+        unfinished = files.saved[sum(len(outcome.files) for outcome in outcomes) :]
+        if unfinished:
+            outcomes.append(ResponseOutcome(unfinished))
         # Some failures, a network timeout among them, carry no message.
-        raise GenerationError(str(e) or type(e).__name__, files.saved) from e
+        message = str(e) or type(e).__name__
+        raise GenerationError(message, GenerationResult(tuple(outcomes))) from e
     return GenerationResult(tuple(outcomes))
+
+
+def _response(
+    client: genai.Client,
+    model_id: str,
+    contents: list[types.PartUnionDict],
+    config: types.GenerateContentConfig,
+    which: str,
+) -> types.GenerateContentResponse:
+    """The model's response to one request, which is sent again if the API is too busy for it.
+
+    which names the request in the warning that announces each wait. Raises
+    what the client does, the last refusal included.
+    """
+    waits = iter(_RETRY_WAITS_SECONDS)
+    while True:
+        try:
+            return client.models.generate_content(model=model_id, contents=contents, config=config)
+        except genai_errors.APIError as e:
+            wait = next(waits, None)
+            if wait is None or e.code not in _RETRIED_STATUSES:
+                raise
+            log.warning(
+                "Request%s was refused (HTTP %d); sending it again in %d seconds.",
+                which,
+                e.code,
+                wait,
+            )
+            sleep(wait)
 
 
 def _said(response: types.GenerateContentResponse) -> tuple[str, ...]:

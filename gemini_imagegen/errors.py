@@ -3,10 +3,12 @@
 Anything else that escapes generate() is a bug and keeps its traceback.
 """
 
-from collections.abc import Sequence
-from pathlib import Path
+from .result import GenerationResult
 
 __all__ = ["CredentialsError", "GenerationError", "ImagegenError", "RequestError"]
+
+
+_NOTHING = GenerationResult(())
 
 
 class ImagegenError(Exception):
@@ -25,10 +27,13 @@ class GenerationError(ImagegenError):
     """A run failed once it was under way.
 
     The API refused or failed a request, the network failed, or a file could
-    not be written. saved_files lists the images saved before the failure,
-    often none; __cause__ is the underlying error.
+    not be written. result is what the run came to before that, as generate()
+    would have returned it: its files are the images saved, often none, and
+    its responses the ones received. If the failure came while a response was
+    being saved, the files that response did give are a last outcome of their
+    own. __cause__ is the underlying error.
     """
 
-    def __init__(self, message: str, saved_files: Sequence[Path] = ()) -> None:
+    def __init__(self, message: str, result: GenerationResult = _NOTHING) -> None:
         super().__init__(message)
-        self.saved_files = list(saved_files)
+        self.result = result

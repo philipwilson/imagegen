@@ -18,6 +18,7 @@ from dotenv import find_dotenv, load_dotenv
 from . import __version__
 from .core import DEFAULT_OUTPUT_DIR, generate
 from .errors import GenerationError, ImagegenError, RequestError
+from .formats import OUTPUT_FORMATS, carries_metadata, stores_alpha
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
@@ -29,7 +30,6 @@ from .models import (
     ModelSpec,
     models_supporting,
 )
-from .output import OUTPUT_FORMATS, carries_metadata, stores_alpha
 from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
@@ -126,7 +126,8 @@ def _summary(request: ImageRequest) -> str:
     if request.upscale:
         lines = [f"Request: upscale {_counted(len(request.inputs), 'image')}"]
     else:
-        prompt = request.prompt
+        # On one line, however many the prompt has.
+        prompt = " ".join(request.prompt.split())
         lines = [
             f"Request: {_counted(request.number, 'image')}",
             f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
@@ -322,7 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     prompt = _resolve_prompt(parser, args)
-    # A .env file in the working directory (or above it) can supply the credentials.
+    # A .env file in the working directory, or the nearest one above it, can
+    # supply the credentials.
     load_dotenv(find_dotenv(usecwd=True))
 
     try:
@@ -347,12 +349,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             saved_files = generate(request, args.output).files
     except GenerationError as e:
         print(f"Error generating image: {e}", file=sys.stderr)
-        if e.saved_files:
+        if e.result.files:
             print(
-                f"The run stopped early, after saving {_counted(len(e.saved_files), 'file')}:",
+                f"The run stopped early, after saving {_counted(len(e.result.files), 'file')}:",
                 file=sys.stderr,
             )
-            for saved_file in e.saved_files:
+            for saved_file in e.result.files:
                 print(f"  {saved_file}", file=sys.stderr)
         return EXIT_FAILED
     except RequestError as e:
@@ -367,6 +369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_INTERRUPTED
 
     if not saved_files:
+        print("No image was saved.", file=sys.stderr)
         return EXIT_FAILED
     print(f"\nSaved {_counted(len(saved_files), 'file')}")
     return 0

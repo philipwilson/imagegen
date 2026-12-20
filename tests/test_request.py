@@ -1,7 +1,6 @@
 """ImageRequest: validation against the model table."""
 
 import dataclasses
-import inspect
 from pathlib import Path
 from typing import Any, get_type_hints
 
@@ -132,14 +131,62 @@ def test_an_absurdly_long_size_is_a_request_error():
         ImageRequest("a cat", image_size="1" * 5000 + "x1")
 
 
-def test_generate_images_keywords_are_the_requests_own():
-    # ImageOptions restates the signature so that a type checker can read it.
-    parameters = get_type_hints(ImageRequest.__init__)
-    del parameters["prompt"], parameters["return"]
-    assert get_type_hints(ImageOptions) == parameters
-    assert (
-        list(ImageOptions.__annotations__) == list(inspect.signature(ImageRequest).parameters)[1:]
+def test_the_options_are_the_requests_fields_other_than_its_prompt():
+    # ImageOptions says what each option may be given as, the field what it
+    # is stored as; only for inputs and mask do the two differ.
+    stored = get_type_hints(ImageRequest)
+    del stored["prompt"]
+    accepted = get_type_hints(ImageOptions)
+    assert list(accepted) == list(stored)
+    assert {name for name in stored if accepted[name] != stored[name]} == {"inputs", "mask"}
+
+
+def test_an_option_that_is_not_a_field_is_a_request_error():
+    with pytest.raises(RequestError, match=r"Unknown option 'aspect'\. Choose from: model, aspect"):
+        ImageRequest("a cat", aspect="16:9")  # type: ignore[call-arg]
+
+
+def test_a_request_can_be_copied_with_one_option_changed():
+    request = ImageRequest("a cat", inputs=["a.png"], mask="m.png", image_size="4k")
+    assert dataclasses.replace(request, number=3) == ImageRequest(
+        "a cat", inputs=["a.png"], mask="m.png", image_size="4K", number=3
     )
+
+
+@pytest.mark.parametrize(
+    ("option", "given", "stored"),
+    [
+        ("model", "NB21", "nb21"),
+        ("output_format", "PNG", "png"),
+        ("thinking_level", "High", "high"),
+    ],
+)
+def test_a_named_value_is_stored_in_lower_case(option, given, stored):
+    assert getattr(ImageRequest("a cat", **{option: given}), option) == stored
+
+
+@pytest.mark.parametrize(
+    ("option", "given"),
+    [
+        ("model", "Nope"),
+        ("output_format", "Nope"),
+        ("thinking_level", "Nope"),
+        ("image_size", "Nope"),
+    ],
+)
+def test_a_message_quotes_a_value_as_it_was_given(option, given):
+    with pytest.raises(RequestError, match="'Nope'"):
+        ImageRequest("a cat", **{option: given})
+
+
+def test_a_video_built_by_hand_needs_a_video_mime_type():
+    with pytest.raises(RequestError, match="VideoFile takes a video MIME type, not 'text/plain'"):
+        VideoFile(Path("clip.mp4"), "text/plain")
+
+
+def test_a_youtube_video_built_by_hand_needs_a_youtube_url():
+    with pytest.raises(RequestError, match="Not a YouTube URL: ftp://nope"):
+        YouTubeVideo("ftp://nope")
 
 
 def test_custom_dimensions_are_stored_without_leading_zeros():

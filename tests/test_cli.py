@@ -161,9 +161,41 @@ def test_empty_prompt_file_is_a_usage_error(tmp_path, capsys):
 # --- outcomes ---
 
 
-def test_exit_status_is_1_when_nothing_was_saved(generate):
+def test_exit_status_is_1_when_nothing_was_saved(generate, capsys):
     generate.return_value = GenerationResult((ResponseOutcome(()),))
     assert run(["A cat"]) == 1
+    assert capsys.readouterr().err == "No image was saved.\n"
+
+
+def test_a_prompt_of_several_lines_is_summarised_on_one(generate, capsys):
+    assert run(["A cat\n  on a mat\n"]) == 0
+    assert "  Prompt: A cat on a mat\n" in capsys.readouterr().out
+    assert sent(generate).prompt == "A cat\n  on a mat\n"
+
+
+@pytest.mark.parametrize(
+    ("option", "given", "stored"),
+    [("--model", "NB21", "nb21"), ("--format", "PNG", "png"), ("--thinking", "High", "high")],
+)
+def test_a_named_value_is_taken_in_any_case(generate, option, given, stored):
+    assert run(["A cat", option, given]) == 0
+    request = sent(generate)
+    assert stored in (request.model, request.output_format, request.thinking_level)
+
+
+def test_every_example_in_the_help_is_a_request_that_can_be_sent(generate, tmp_path):
+    examples = [
+        line.split("%(prog)s", 1)[1]
+        for line in (cli.build_parser().epilog or "").splitlines()
+        if "%(prog)s" in line
+    ]
+    assert len(examples) > 15
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("A cat")
+    for example in examples:
+        generate.reset_mock()
+        argv = [str(prompt_file) if word == "prompt.txt" else word for word in shlex.split(example)]
+        assert run(argv) == 0, example
 
 
 @pytest.mark.parametrize(
@@ -173,7 +205,7 @@ def test_exit_status_is_1_when_nothing_was_saved(generate):
         ("--aspect", "Error: Aspect ratio 'nope' is not supported"),
         ("--format", "Error: Unknown output format 'nope'"),
         ("--thinking", "Error: Thinking level 'nope' is not supported"),
-        ("--image-size", "Error: Image size 'NOPE' is not supported"),
+        ("--image-size", "Error: Image size 'nope' is not supported"),
     ],
 )
 def test_a_wrong_value_is_reported_the_same_way_for_every_option(generate, capsys, option, message):
@@ -208,7 +240,9 @@ def test_failed_run_is_reported_in_one_line(generate, capsys):
 
 def test_files_saved_before_a_failure_are_listed(generate, tmp_path, capsys):
     saved = [tmp_path / "gemini_1.png", tmp_path / "gemini_2.png"]
-    generate.side_effect = GenerationError("503 overloaded", saved)
+    generate.side_effect = GenerationError(
+        "503 overloaded", GenerationResult((ResponseOutcome(tuple(saved)),))
+    )
     assert run(["A cat", "-n", "3"]) == 1
     err = capsys.readouterr().err
     assert "Error generating image: 503 overloaded" in err

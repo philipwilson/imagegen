@@ -2,26 +2,21 @@
 
 import io
 from datetime import datetime
-from unittest.mock import Mock
+from pathlib import Path
 
 import pytest
 from google.genai import types
 from PIL import Image, ImageCms
 
-from gemini_imagegen import output
+from gemini_imagegen import formats
 from gemini_imagegen.output import OutputFiles
 from tests.helpers import blob_part, image_part, jpeg_part, numbered, png_bytes, svg_part
 
-
-@pytest.fixture
-def stopped_clock(monkeypatch):
-    """Every run starts at the same second: 2026-12-19 21:35:50."""
-    clock = Mock()
-    clock.now.return_value = datetime(2026, 12, 19, 21, 35, 50)
-    monkeypatch.setattr(output, "datetime", clock)
+# The second in which the runs of the naming tests all start.
+SAME_SECOND = datetime(2026, 12, 19, 21, 35, 50)
 
 
-@pytest.mark.parametrize("output_format", output.OUTPUT_FORMATS)
+@pytest.mark.parametrize("output_format", formats.OUTPUT_FORMATS)
 def test_every_format_saves_a_readable_image(tmp_path, output_format):
     files = OutputFiles(tmp_path, output_format, {"prompt": "a cat"})
     files.save_parts([blob_part(png_bytes((255, 0, 0, 255), mode="RGBA"))])
@@ -30,11 +25,11 @@ def test_every_format_saves_a_readable_image(tmp_path, output_format):
 
 
 def test_only_jpeg_cannot_store_alpha():
-    assert [f for f in output.OUTPUT_FORMATS if not output.stores_alpha(f)] == ["jpeg"]
+    assert [f for f in formats.OUTPUT_FORMATS if not formats.stores_alpha(f)] == ["jpeg"]
 
 
 def test_only_png_records_the_options():
-    assert [f for f in output.OUTPUT_FORMATS if output.carries_metadata(f)] == ["png"]
+    assert [f for f in formats.OUTPUT_FORMATS if formats.carries_metadata(f)] == ["png"]
 
 
 @pytest.mark.parametrize(
@@ -129,7 +124,7 @@ def test_jpeg_shows_what_is_transparent_on_white(tmp_path):
         assert img.getpixel((0, 0)) == (255, 255, 255)
 
 
-@pytest.mark.parametrize("output_format", output.OUTPUT_FORMATS)
+@pytest.mark.parametrize("output_format", formats.OUTPUT_FORMATS)
 def test_every_format_keeps_the_colour_profile(tmp_path, output_format):
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
     buffer = io.BytesIO()
@@ -164,7 +159,7 @@ def test_png_from_the_model_is_rewritten_to_carry_the_metadata(tmp_path):
 
 
 def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
-    files = OutputFiles(tmp_path, "png", {"svg_preview": "true"}, svg=True)
+    files = OutputFiles(tmp_path, "png", {"svg_preview": "true"})
     # Real responses lead with signature-only parts that carry neither text nor data.
     files.save_parts([types.Part(), svg_part(), image_part()])
     files.save_parts([svg_part(), image_part()])
@@ -177,16 +172,9 @@ def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
 
 @pytest.mark.parametrize("preview", [jpeg_part, image_part])
 def test_svg_preview_takes_the_output_format(tmp_path, preview):
-    files = OutputFiles(tmp_path, "jpeg", {}, svg=True)
+    files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([svg_part(), preview()])
     assert numbered(files.saved) == ["1.svg", "1.jpg"]
-
-
-def test_svg_run_warns_when_only_a_raster_comes_back(tmp_path, caplog):
-    files = OutputFiles(tmp_path, "png", {}, svg=True)
-    files.save_parts([image_part()])
-    assert numbered(files.saved) == ["1.png"]
-    assert "returned no SVG" in caplog.text
 
 
 def test_unreadable_part_is_skipped_with_a_warning(tmp_path, caplog):
@@ -197,7 +185,7 @@ def test_unreadable_part_is_skipped_with_a_warning(tmp_path, caplog):
 
 
 def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
-    files = OutputFiles(tmp_path, "png", {}, svg=True)
+    files = OutputFiles(tmp_path, "png", {})
     files.save_parts([svg_part(), blob_part(b"junk", "application/octet-stream")])
     files.save_parts([svg_part(), image_part()])
     assert numbered(files.saved) == ["1.svg", "2.svg", "2.png"]
@@ -205,7 +193,7 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
 
 
 def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, caplog):
-    files = OutputFiles(tmp_path, "png", {}, svg=True)
+    files = OutputFiles(tmp_path, "png", {})
     junk = blob_part(b"junk", "application/octet-stream")
     files.save_parts([svg_part(), junk, image_part()])
     assert numbered(files.saved) == ["1.svg", "2.png"]
@@ -237,11 +225,10 @@ def test_thoughts_and_text_are_not_saved(tmp_path):
     assert numbered(files.saved) == ["1.png"]
 
 
-@pytest.mark.usefixtures("stopped_clock")
 def test_runs_started_in_the_same_second_do_not_overwrite_each_other(tmp_path):
-    first = OutputFiles(tmp_path, "png", {})
+    first = OutputFiles(tmp_path, "png", {}, started=SAME_SECOND)
     first.save_parts([image_part("red")])
-    second = OutputFiles(tmp_path, "png", {})
+    second = OutputFiles(tmp_path, "png", {}, started=SAME_SECOND)
     second.save_parts([image_part("blue")])
     assert [p.name for p in first.saved] == ["gemini_20261219_213550_1.png"]
     assert [p.name for p in second.saved] == ["gemini_20261219_213550-2_1.png"]
@@ -249,12 +236,11 @@ def test_runs_started_in_the_same_second_do_not_overwrite_each_other(tmp_path):
         assert img.getpixel((0, 0)) == (255, 0, 0)
 
 
-@pytest.mark.usefixtures("stopped_clock")
 def test_a_run_keeps_one_name_for_all_its_files(tmp_path):
     # The second run's .svg would not collide with the first run's .png, but
     # its preview would: the pair must not be split across two names.
-    first = OutputFiles(tmp_path, "png", {})
-    second = OutputFiles(tmp_path, "png", {}, svg=True)
+    first = OutputFiles(tmp_path, "png", {}, started=SAME_SECOND)
+    second = OutputFiles(tmp_path, "png", {}, started=SAME_SECOND)
     first.save_parts([image_part()])
     second.save_parts([svg_part(), image_part()])
     first.save_parts([image_part()])
@@ -268,9 +254,8 @@ def test_a_run_keeps_one_name_for_all_its_files(tmp_path):
     ]
 
 
-@pytest.mark.usefixtures("stopped_clock")
 def test_a_file_that_appears_under_the_runs_name_is_not_overwritten(tmp_path):
-    files = OutputFiles(tmp_path, "png", {})
+    files = OutputFiles(tmp_path, "png", {}, started=SAME_SECOND)
     files.save_parts([image_part()])
     intruder = tmp_path / "gemini_20261219_213550_2.png"
     intruder.write_bytes(b"someone else's")
@@ -280,3 +265,35 @@ def test_a_file_that_appears_under_the_runs_name_is_not_overwritten(tmp_path):
         "gemini_20261219_213550_1.png",
         "gemini_20261219_213550-2_2.png",
     ]
+
+
+def test_the_directory_is_created_and_checked_when_the_files_are_set_up(tmp_path):
+    OutputFiles(tmp_path / "a" / "b", None, {})
+    assert (tmp_path / "a" / "b").is_dir()
+    assert list((tmp_path / "a" / "b").iterdir()) == []
+    blocker = tmp_path / "a_file"
+    blocker.write_text("in the way")
+    with pytest.raises(OSError, match="a_file"):
+        OutputFiles(blocker / "out", None, {})
+
+
+def test_a_file_that_cannot_be_written_in_full_is_not_left_behind(tmp_path, monkeypatch):
+    files = OutputFiles(tmp_path, None, {})
+    real_open = Path.open
+
+    def open_a_file_that_fills_the_disk(self, mode="r", *args, **kwargs):
+        opened = real_open(self, mode, *args, **kwargs)
+        if "x" in mode:
+
+            def write(data):
+                type(opened).write(opened, data[:3])
+                raise OSError(28, "No space left on device")
+
+            monkeypatch.setattr(opened, "write", write, raising=False)
+        return opened
+
+    monkeypatch.setattr(Path, "open", open_a_file_that_fills_the_disk)
+    with pytest.raises(OSError, match="No space left"):
+        files.save_parts([jpeg_part()])
+    assert files.saved == ()
+    assert list(tmp_path.iterdir()) == []

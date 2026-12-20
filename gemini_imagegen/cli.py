@@ -34,13 +34,13 @@ from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
     DEFAULT_ASPECT_RATIO,
-    SVG_IMAGE_SIZES,
     UPSCALE_IMAGE_SIZES,
     ImageRequest,
 )
 
-__all__ = ["main"]
+__all__ = ["build_parser", "main"]
 
+EXIT_FAILED = 1
 EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 
@@ -60,7 +60,7 @@ def _library_log_printed() -> Iterator[None]:
     """Show the library's progress and warnings on the console while the block runs."""
     logger = logging.getLogger(__package__)
     handler = _ConsoleHandler()
-    previous = logger.level, logger.propagate
+    level, propagate = logger.level, logger.propagate
     # Printed here and nowhere else: a handler further up would print it again.
     logger.setLevel(logging.INFO)
     logger.propagate = False
@@ -69,11 +69,14 @@ def _library_log_printed() -> Iterator[None]:
         yield
     finally:
         logger.removeHandler(handler)
-        logger.level, logger.propagate = previous
+        # setLevel, not an assignment: it also forgets what the loggers
+        # below this one worked out while the level was INFO.
+        logger.setLevel(level)
+        logger.propagate = propagate
 
 
 def _model_help() -> str:
-    models = ", ".join(f"{alias} ({spec.description})" for alias, spec in MODEL_SPECS.items())
+    models = ", ".join(f"{alias} ({spec.name})" for alias, spec in MODEL_SPECS.items())
     return f"Model: {models}. Default: {DEFAULT_MODEL}"
 
 
@@ -85,35 +88,47 @@ def _models(predicate: Callable[[ModelSpec], bool]) -> str:
 def _one_of(choices: Iterable[str]) -> str:
     """How an option's values are shown in the usage line: {a,b,c}.
 
-    The values are for ImageRequest to check, like every other rule, so that
-    a mistake is reported one way whichever option it is in.
+    They are not given to argparse as choices: whether a value is one of
+    them is for ImageRequest to say, like every other rule about a request.
     """
     return f"{{{','.join(choices)}}}"
 
 
-def _has_panoramic_ratios(spec: ModelSpec) -> bool:
-    return set(PANORAMIC_ASPECT_RATIOS) <= set(spec.aspect_ratios)
+def _size_limits_help() -> str:
+    """Which models take each image size that not every model takes."""
+    notes = []
+    for size in IMAGE_SIZES:
+        takers = [alias for alias, spec in MODEL_SPECS.items() if size in spec.image_sizes]
+        if len(takers) < len(MODEL_SPECS):
+            notes.append(f"{size} is supported by: {', '.join(takers)}.")
+    return " ".join(notes)
 
 
 def _format_help() -> str:
     opaque = ", ".join(name for name in OUTPUT_FORMATS if not stores_alpha(name))
     recording = ", ".join(name for name in OUTPUT_FORMATS if carries_metadata(name))
     return (
-        "Convert each image to this format. Default: save it as the model returned it "
-        "(a JPEG, or a PNG with --transparent), which keeps Google's Content Credentials; "
-        f"a converted image has none. {opaque} is not combinable with --transparent; "
-        f"{recording} files record the prompt and options"
+        "Save each image in this format, converting it unless it came in that format. "
+        "Default: save it as the model returned it (a JPEG, or a PNG with --transparent). "
+        "An image saved as it came keeps Google's Content Credentials; a converted one "
+        f"has none. Not combinable with --transparent: {opaque}. Always converted, to "
+        f"record the prompt and options in the file: {recording}"
     )
 
 
+def _counted(count: int, noun: str) -> str:
+    """'1 image', '3 images'."""
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
 def _summary(request: ImageRequest) -> str:
-    """What is about to be sent, one option per line."""
+    """What the request asks for, one option per line."""
     if request.upscale:
-        lines = [f"Upscaling {len(request.inputs)} image(s)..."]
+        lines = [f"Request: upscale {_counted(len(request.inputs), 'image')}"]
     else:
         prompt = request.prompt
         lines = [
-            f"Generating {request.number} image(s)...",
+            f"Request: {_counted(request.number, 'image')}",
             f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
         ]
     lines.append(f"  Model: {request.model_id}")
@@ -138,7 +153,8 @@ def _summary(request: ImageRequest) -> str:
     return "\n".join(lines)
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
+    """The command line's parser, with its help derived from MODEL_SPECS."""
     parser = argparse.ArgumentParser(
         prog="gemini-imagegen",
         description="Generate images using Gemini (Nano Banana) image models",
@@ -152,7 +168,7 @@ Examples:
   %(prog)s -i photo.jpg "Convert to watercolor painting"
   %(prog)s -n 4 "Generate four variations"
   %(prog)s -t 1.5 "More creative output"
-  %(prog)s --format webp "Convert to WebP"
+  %(prog)s --format webp "A crystal ball"
   %(prog)s --model nb21 --image-size 4K "Ultra high-res poster"
   %(prog)s --model nb21 --aspect 8:1 --image-size 2K "Panoramic skyline banner"
   %(prog)s --thinking high "Detailed infographic explaining solar eclipses"
@@ -194,7 +210,7 @@ Examples:
         help=(
             f"Aspect ratio. Default: {DEFAULT_ASPECT_RATIO}. Not combinable with a custom "
             f"WIDTHxHEIGHT --image-size. Panoramic ratios ({', '.join(PANORAMIC_ASPECT_RATIOS)}) "
-            f"are supported by: {_models(_has_panoramic_ratios)}"
+            f"are supported by: {_models(lambda s: s.supports_panoramic)}"
         ),
     )
     parser.add_argument(
@@ -204,7 +220,7 @@ Examples:
         "--temperature",
         "-t",
         type=float,
-        help="Generation temperature, {}-{}".format(*TEMPERATURE_RANGE),
+        help=f"Generation temperature, {TEMPERATURE_RANGE[0]}-{TEMPERATURE_RANGE[1]}",
     )
     parser.add_argument("--format", metavar=_one_of(OUTPUT_FORMATS), help=_format_help())
     parser.add_argument(
@@ -218,9 +234,9 @@ Examples:
         "--image-size",
         metavar=_one_of((*IMAGE_SIZES, "WIDTHxHEIGHT")),
         help=(
-            f"Output image size. 8K is supported by: {_models(lambda s: '8K' in s.image_sizes)}. "
+            f"Output image size. {_size_limits_help()} "
             f"Custom WIDTHxHEIGHT pixel dimensions ({CUSTOM_DIMENSION_MIN}-{CUSTOM_DIMENSION_MAX} "
-            "per side, not combinable with --aspect or --svg) are supported by: "
+            "per side, not combinable with --aspect) are supported by: "
             f"{_models(lambda s: s.supports_custom_dimensions)}"
         ),
     )
@@ -255,7 +271,7 @@ Examples:
         action="store_true",
         help=(
             "Generate a layered SVG with editable text, saved as .svg plus a raster "
-            f"preview. Sizes {'/'.join(SVG_IMAGE_SIZES)} only; not combinable with --search. "
+            "preview. Not combinable with --search or --image-size 8K. "
             f"Supported by: {_models(lambda s: s.supports_svg)}"
         ),
     )
@@ -303,7 +319,7 @@ def _resolve_prompt(parser: argparse.ArgumentParser, args: argparse.Namespace) -
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line (sys.argv if argv is None) and return the exit status."""
-    parser = _build_parser()
+    parser = build_parser()
     args = parser.parse_args(argv)
     prompt = _resolve_prompt(parser, args)
     # A .env file in the working directory (or above it) can supply the credentials.
@@ -328,30 +344,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(_summary(request))
         with _library_log_printed():
-            saved_files = generate(request, args.output)
+            saved_files = generate(request, args.output).files
     except GenerationError as e:
         print(f"Error generating image: {e}", file=sys.stderr)
         if e.saved_files:
             print(
-                f"The run stopped early; {len(e.saved_files)} file(s) were saved before the "
-                "failure:",
+                f"The run stopped early, after saving {_counted(len(e.saved_files), 'file')}:",
                 file=sys.stderr,
             )
             for saved_file in e.saved_files:
                 print(f"  {saved_file}", file=sys.stderr)
-        return 1
+        return EXIT_FAILED
     except RequestError as e:
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_USAGE
     except ImagegenError as e:
         print(f"Error: {e}", file=sys.stderr)
-        return 1
+        return EXIT_FAILED
     except KeyboardInterrupt:
         # Each file was reported as it was saved, so nothing more needs listing.
         print("\nInterrupted.", file=sys.stderr)
         return EXIT_INTERRUPTED
 
     if not saved_files:
-        return 1
-    print(f"\nSaved {len(saved_files)} file(s)")
+        return EXIT_FAILED
+    print(f"\nSaved {_counted(len(saved_files), 'file')}")
     return 0

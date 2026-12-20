@@ -13,13 +13,17 @@ What changed since 0.1.0.
 - HEIC and HEIF photos are accepted as inputs.
 - Authentication with Application Default Credentials through Vertex AI. An API key is also read from `GOOGLE_API_KEY` and `GEMINI_API_KEY`, after `GOOGLE_GENERATIVE_AI_API_KEY`.
 - `gemini-imageinfo` prints the options embedded in a saved PNG, and `python -m gemini_imagegen` runs the main command.
-- Python API: `ImageRequest` holds and checks the options of one run, and `generate(request)` sends it. Both it and `generate_image()` take `client=`, a `google.genai.Client` to send with.
-- The model table and the option lists can be imported from `gemini_imagegen`: `MODEL_SPECS`, `ModelSpec`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN` and `CUSTOM_DIMENSION_MAX`. So can `create_client()`, which builds the client `generate()` uses, its `REQUEST_TIMEOUT_SECONDS`, and the classes a request stores its inputs as (`ImageFile`, `PdfFile`, `VideoFile`, `YouTubeVideo`). The package is typed (`py.typed`).
+- Python API: `ImageRequest` holds and checks the options of one run, and `generate(request)` sends it. Both it and `generate_image()` take `client=`, a `google.genai.Client` to send with. The keywords of `generate_image()` are typed (`ImageOptions`).
+- The model table and the option lists can be imported from `gemini_imagegen`: `MODEL_SPECS`, `ModelSpec`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN` and `CUSTOM_DIMENSION_MAX`. So can `create_client()`, which builds the client `generate()` uses, its `REQUEST_TIMEOUT_SECONDS`, and the classes a request stores its inputs as (`ImageFile`, `PdfFile`, `VideoFile`, `YouTubeVideo`). The package is typed (`py.typed`).
 - A response that yields no image is warned about, one warning per response, with the reason the API gives: why the prompt was blocked, why the model stopped, or that it answered in words alone.
 
 ### Changed
 
-- **An image is saved as the model returned it** unless `--format` (`output_format`) asks for a conversion: a JPEG, or a PNG for a transparent background. It used to be converted to PNG, which removed the Content Credentials (C2PA) Google embeds and made a file several times the size with no more detail. Pass `--format png` to have the prompt and options recorded in the file as before; a converted file carries no Content Credentials.
+- **An image is saved as the model returned it** unless `--format` (`output_format`) asks for another format: a JPEG, or a PNG for a transparent background. It used to be converted to PNG, which removed the Content Credentials (C2PA) Google embeds and made a file several times the size with no more detail. Pass `--format png` to have the prompt and options recorded in the file as before; a converted file carries no Content Credentials. `--format jpeg` leaves a JPEG as it came.
+- **`generate()` and `generate_image()` return a `GenerationResult`**, not a list of paths: its `files` are the paths, and its `responses` say for each request sent which files it gave, what the model said, and why it gave no image if it gave none.
+- `gemini-imagegen` prints what the request asks for (`Request: 2 images`) and then a line as each request is sent, so a request that is refused before anything is sent no longer reads as one under way.
+- `gemini-imageinfo` shows only the entries `gemini-imagegen` writes, not every text entry a PNG holds.
+- `ModelSpec.description` is `ModelSpec.name`.
 - A returned image that cannot be converted to the format asked for is saved as it came, with a warning, and the run goes on.
 - The `flash` model (`gemini-2.5-flash-image`) is gone: Google shuts it down on March 15, 2027. Use `flash-lite`, `nb21` or `nb3`. The default model is `nb3`, not `flash`.
 - `pro` is `gemini-3-pro-image`, no longer the preview model.
@@ -45,6 +49,7 @@ What changed since 0.1.0.
 - Reference images are sent as the file's own bytes (PNG, JPEG, WebP) instead of being re-encoded, which dropped the EXIF orientation and sent phone photos sideways. Images in other formats are converted to PNG, turned the way they are displayed.
 - WebP output keeps the colour profile of the image the model returned.
 - A failure that carries no message, such as a network timeout, is reported by its type instead of as an empty error.
+- A returned image whose MIME type is written in capitals or with parameters is recognised.
 
 ## 0.1.0
 

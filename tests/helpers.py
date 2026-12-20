@@ -56,8 +56,8 @@ def fake_client(responses=None, vertexai=False):
     calls = []
     response_iter = iter(responses) if responses is not None else None
 
-    def generate_content(**kwargs):
-        calls.append(kwargs)
+    def generate_content(*, model, contents, config):
+        calls.append({"model": model, "contents": contents, "config": config})
         if response_iter is not None:
             result = next(response_iter)
             if isinstance(result, Exception):

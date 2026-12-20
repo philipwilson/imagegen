@@ -24,9 +24,7 @@ STANDARD_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16
 PANORAMIC_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
 
 # Every model accepts a temperature in this range; flash-lite and nb3 answered
-# HTTP 400 just outside either end (verified December 2026). The number of
-# inputs is not limited here: Google's docs give 14 as the most, but both
-# models took 15 (December 2026).
+# HTTP 400 just outside either end (verified December 2026).
 TEMPERATURE_RANGE = (0.0, 2.0)
 
 
@@ -35,7 +33,7 @@ class ModelSpec:
     """Capabilities of one model alias; ImageRequest checks every option against it."""
 
     model_id: str
-    description: str
+    name: str  # what Google calls the model
     aspect_ratios: tuple[str, ...]
     image_sizes: tuple[str, ...]  # the named sizes accepted
     thinking_levels: tuple[str, ...]
@@ -50,6 +48,11 @@ class ModelSpec:
     supports_upscale: bool = False  # enlarging inputs unchanged
     supports_video: bool = False  # video inputs (file or YouTube URL)
 
+    @property
+    def supports_panoramic(self) -> bool:
+        """Whether the model accepts the panoramic aspect ratios."""
+        return set(PANORAMIC_ASPECT_RATIOS) <= set(self.aspect_ratios)
+
 
 _ALL_ASPECT_RATIOS = STANDARD_ASPECT_RATIOS + PANORAMIC_ASPECT_RATIOS
 _SIZES_TO_4K = ("1K", "2K", "4K")
@@ -61,7 +64,7 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
     {
         "flash-lite": ModelSpec(
             model_id="gemini-3.1-flash-lite-image",
-            description="Nano Banana 2 Lite",
+            name="Nano Banana 2 Lite",
             aspect_ratios=_ALL_ASPECT_RATIOS,
             image_sizes=_SIZES_TO_4K,
             thinking_levels=("minimal", "high"),
@@ -71,7 +74,7 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
         # (verified October 2026) or video inputs (verified December 2026).
         "pro": ModelSpec(
             model_id="gemini-3-pro-image",
-            description="Nano Banana Pro",
+            name="Nano Banana Pro",
             aspect_ratios=STANDARD_ASPECT_RATIOS,
             image_sizes=_SIZES_TO_4K,
             thinking_levels=("low", "high"),
@@ -82,7 +85,7 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
         # alone yields exactly one part (verified October 2026).
         "nb21": ModelSpec(
             model_id="gemini-nano-banana-2.1",
-            description="Nano Banana 2.1",
+            name="Nano Banana 2.1",
             aspect_ratios=_ALL_ASPECT_RATIOS,
             image_sizes=_SIZES_TO_4K,
             thinking_levels=("minimal", "medium", "high"),
@@ -99,7 +102,7 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
         # were verified against the Gemini API in December 2026.
         "nb3": ModelSpec(
             model_id="gemini-nano-banana-3",
-            description="Nano Banana 3",
+            name="Nano Banana 3",
             aspect_ratios=_ALL_ASPECT_RATIOS,
             image_sizes=(*_SIZES_TO_4K, "8K"),
             thinking_levels=("minimal", "medium", "high"),

@@ -11,6 +11,7 @@ from gemini_imagegen import (
     GenerationError,
     ImageRequest,
     RequestError,
+    ResponseOutcome,
     core,
     generate,
     generate_image,
@@ -38,7 +39,7 @@ def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api
         thinking_level="HIGH",
         google_search=True,
     )
-    saved = generate(request, tmp_path)
+    saved = generate(request, tmp_path).files
 
     assert numbered(saved) == ["1.png"]
     assert calls[0]["model"] == "gemini-nano-banana-2.1"
@@ -57,14 +58,14 @@ def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api
 def test_the_requests_metadata_is_embedded_in_the_png(tmp_path, fake_api):
     fake_api()
     request = ImageRequest("a golden mountain", model="nb21", temperature=0.7, output_format="png")
-    saved = generate(request, tmp_path)
+    saved = generate(request, tmp_path).files
     with Image.open(saved[0]) as img:
         assert {key: img.info[key] for key in request.metadata()} == request.metadata()
 
 
 def test_generate_image_builds_the_request_from_keywords(tmp_path, fake_api):
     calls = fake_api()
-    saved = generate_image("a cat", model="pro", aspect_ratio="4:3", output_dir=tmp_path)
+    saved = generate_image("a cat", model="pro", aspect_ratio="4:3", output_dir=tmp_path).files
     assert numbered(saved) == ["1.png"]
     assert calls[0]["model"] == "gemini-3-pro-image"
     assert calls[0]["config"].image_config.aspect_ratio == "4:3"
@@ -78,7 +79,7 @@ def test_generating_prints_nothing(tmp_path, fake_api, capsys):
 
 def test_a_client_that_is_passed_in_is_used_and_left_open(tmp_path):
     client, calls = fake_client()
-    saved = generate(ImageRequest("a cat"), tmp_path, client=client)
+    saved = generate(ImageRequest("a cat"), tmp_path, client=client).files
     generate_image("a dog", output_dir=tmp_path, client=client)
     assert numbered(saved) == ["1.png"]
     assert len(calls) == 2
@@ -196,7 +197,7 @@ def test_upscale_sends_the_images_without_a_prompt(tmp_path, fake_api):
         Image.new("RGB", (4, 4), "green").save(ref)
     calls = fake_api([response(image_part("red"), image_part("blue"))])
     request = ImageRequest(inputs=refs, upscale=True, image_size="4K")
-    saved = generate(request, tmp_path / "out")
+    saved = generate(request, tmp_path / "out").files
 
     contents = calls[0]["contents"]
     assert [part.inline_data.data for part in contents] == [ref.read_bytes() for ref in refs]
@@ -217,16 +218,18 @@ def _server_error():
 
 def test_number_sends_the_request_that_many_times(tmp_path, fake_api, caplog):
     calls = fake_api()
-    saved = generate(ImageRequest("two suns", number=2), tmp_path)
+    saved = generate(ImageRequest("two suns", number=2), tmp_path).files
     assert len(calls) == 2
     assert numbered(saved) == ["1.png", "2.png"]
-    assert "Generating image 2/2" in caplog.text
+    assert "Sending request 2/2..." in caplog.text
 
 
 def test_a_response_without_an_image_saves_nothing_and_warns(tmp_path, fake_api, caplog):
     fake_api([response()])
-    assert generate(ImageRequest("a cat"), tmp_path) == []
-    assert "No image was saved: the model gave no reason." in caplog.text
+    result = generate(ImageRequest("a cat"), tmp_path)
+    assert result.files == ()
+    assert result.responses == (ResponseOutcome((), no_image_reason="the model gave no reason"),)
+    assert "Response held no image: the model gave no reason." in caplog.text
 
 
 def test_a_blocked_prompt_is_reported_with_the_reason_the_api_gives(tmp_path, fake_api, caplog):
@@ -234,16 +237,17 @@ def test_a_blocked_prompt_is_reported_with_the_reason_the_api_gives(tmp_path, fa
         block_reason=types.BlockedReason.PROHIBITED_CONTENT, block_reason_message="Not allowed."
     )
     fake_api([types.GenerateContentResponse(prompt_feedback=feedback)])
-    assert generate(ImageRequest("a cat"), tmp_path) == []
-    expected = "No image was saved: the prompt was blocked (PROHIBITED_CONTENT): Not allowed."
-    assert expected in caplog.text
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert outcome.no_image_reason == "the prompt was blocked (PROHIBITED_CONTENT): Not allowed"
+    assert f"Response held no image: {outcome.no_image_reason}." in caplog.text
 
 
 def test_a_model_that_stops_early_is_reported_with_its_finish_reason(tmp_path, fake_api, caplog):
     stopped = types.Candidate(finish_reason=types.FinishReason.IMAGE_SAFETY)
     fake_api([types.GenerateContentResponse(candidates=[stopped])])
-    assert generate(ImageRequest("a cat"), tmp_path) == []
-    assert "No image was saved: the model stopped (IMAGE_SAFETY)." in caplog.text
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert outcome.no_image_reason == "the model stopped (IMAGE_SAFETY)"
+    assert "Response held no image: the model stopped (IMAGE_SAFETY)." in caplog.text
 
 
 def test_a_model_that_answers_in_words_alone_is_reported_as_that(tmp_path, fake_api, caplog):
@@ -252,16 +256,19 @@ def test_a_model_that_answers_in_words_alone_is_reported_as_that(tmp_path, fake_
         finish_reason=types.FinishReason.STOP,
     )
     fake_api([types.GenerateContentResponse(candidates=[words])])
-    assert generate(ImageRequest("a cat"), tmp_path) == []
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert outcome == ResponseOutcome(
+        (), text=("I cannot draw that.",), no_image_reason="the model answered in words alone"
+    )
     assert "Model response: I cannot draw that." in caplog.text
-    assert "No image was saved: the model answered in words alone." in caplog.text
+    assert "Response held no image: the model answered in words alone." in caplog.text
 
 
 def test_a_returned_part_that_is_no_image_is_reported_as_that(tmp_path, fake_api, caplog):
     fake_api([response(blob_part(b"junk", "application/octet-stream"))])
-    assert generate(ImageRequest("a cat"), tmp_path) == []
-    expected = "No image was saved: what the model returned could not be read as an image."
-    assert expected in caplog.text
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert outcome.no_image_reason == "what the model returned could not be read as an image"
+    assert f"Response held no image: {outcome.no_image_reason}." in caplog.text
 
 
 def test_what_the_model_says_is_logged_but_not_what_it_thinks(tmp_path, fake_api, caplog):
@@ -272,7 +279,10 @@ def test_what_the_model_says_is_logged_but_not_what_it_thinks(tmp_path, fake_api
         image_part("blue"),
     ]
     fake_api([response(*parts)])
-    assert numbered(generate(ImageRequest("a square"), tmp_path)) == ["1.png"]
+    (outcome,) = generate(ImageRequest("a square"), tmp_path).responses
+    assert numbered(outcome.files) == ["1.png"]
+    assert outcome.text == ("Here is your square.",)
+    assert outcome.no_image_reason is None
     assert "planning layout" not in caplog.text
     assert caplog.text.count("Model response:") == 1
     assert "Model response: Here is your square." in caplog.text
@@ -289,15 +299,17 @@ def test_nothing_is_sent_if_the_output_directory_cannot_be_written_to(tmp_path, 
 
 def test_each_response_without_an_image_is_warned_about(tmp_path, fake_api, caplog):
     fake_api([response(image_part()), response(), response(image_part())])
-    saved = generate(ImageRequest("three suns", number=3), tmp_path)
-    assert numbered(saved) == ["1.png", "2.png"]
-    assert caplog.text.count("No image") == 1
-    assert "No image 2/3 was saved" in caplog.text
+    result = generate(ImageRequest("three suns", number=3), tmp_path)
+    assert numbered(result.files) == ["1.png", "2.png"]
+    assert [numbered(outcome.files) for outcome in result.responses] == [["1.png"], [], ["2.png"]]
+    assert caplog.text.count("held no image") == 1
+    assert "Response 2/3 held no image" in caplog.text
 
 
 def test_generate_image_rejects_an_option_that_is_not_a_field():
-    with pytest.raises(RequestError, match=r"Unknown option 'aspect'\. Choose from: prompt, model"):
-        generate_image("a cat", aspect="16:9")
+    # Untyped callers get the same answer that mypy gives typed ones.
+    with pytest.raises(RequestError, match=r"Unknown option 'aspect'\. Choose from: model, aspect"):
+        generate_image("a cat", aspect="16:9")  # type: ignore[call-arg]
 
 
 def test_failure_after_saving_reports_the_saved_files(tmp_path, fake_api):
@@ -362,7 +374,7 @@ def test_a_returned_image_that_cannot_be_converted_does_not_stop_the_run(
 ):
     truncated = png_bytes(size=(64, 64))[:60]
     calls = fake_api([response(blob_part(truncated)), response(image_part())])
-    saved = generate(ImageRequest("a cat", number=2, output_format="webp"), tmp_path)
+    saved = generate(ImageRequest("a cat", number=2, output_format="webp"), tmp_path).files
     assert numbered(saved) == ["1.png", "2.webp"]
     assert saved[0].read_bytes() == truncated
     assert len(calls) == 2

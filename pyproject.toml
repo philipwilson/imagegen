@@ -47,6 +47,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--cov"   # so that the coverage floor below holds on every run
 
 [tool.coverage.run]
 source = ["gemini_imagegen"]
@@ -84,10 +85,6 @@ select = [
     "PT",
     "T20",                 # no print outside the two CLIs
 ]
-ignore = [
-    "ANN401",              # **options passed straight through are Any on purpose
-]
-
 [tool.ruff.lint.per-file-ignores]
 "gemini_imagegen/cli.py" = ["T20"]
 "gemini_imagegen/info.py" = ["T20"]

@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 from .errors import RequestError
 from .inputs import ImageFile, Input, VideoFile, YouTubeVideo, parse_input
@@ -14,25 +15,41 @@ __all__ = [
     "CUSTOM_DIMENSION_MAX",
     "CUSTOM_DIMENSION_MIN",
     "DEFAULT_ASPECT_RATIO",
-    "SVG_IMAGE_SIZES",
+    "METADATA_KEYS",
     "UPSCALE_IMAGE_SIZES",
+    "ImageOptions",
     "ImageRequest",
 ]
 
 DEFAULT_ASPECT_RATIO = "1:1"
-# Sizes accepted together with SVG output. The API takes a larger one too, but
-# its preview still came back 2048 pixels wide when 4K was asked for (seen
-# December 2026), so a larger size is refused here instead of quietly not given.
-SVG_IMAGE_SIZES = ("1K", "2K")
+# The one size the Gemini API refused together with SVG output (HTTP 400). It
+# took 4K, though the preview still came back 2048 pixels wide, and a custom
+# WIDTHxHEIGHT, whose preview had that size (all verified December 2026).
+_SIZES_REFUSED_WITH_SVG = ("8K",)
 # A custom WIDTHxHEIGHT image size (nb3 only). Google's docs describe roughly
 # 512x512 to 2048x2048, mutually exclusive with aspect_ratio; verified against
 # the Gemini API December 2026.
-_CUSTOM_DIMENSIONS = re.compile(r"([0-9]+)x([0-9]+)")
+# Leading zeros are dropped; nine digits is far more than any size needs.
+_CUSTOM_DIMENSIONS = re.compile(r"0*([0-9]{1,9})x0*([0-9]{1,9})")
 CUSTOM_DIMENSION_MIN = 512
 CUSTOM_DIMENSION_MAX = 2048
 # Sizes an upscale can target; the Gemini API answered HTTP 400 to 1K (verified
 # December 2026). 8K needs an input of at least 2K (Google's docs).
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
+# The keys ImageRequest.metadata() writes, which gemini-imageinfo shows.
+METADATA_KEYS = (
+    "prompt",
+    "model",
+    "aspect_ratio",
+    "temperature",
+    "image_size",
+    "thinking_level",
+    "google_search",
+    "background",
+    "svg_preview",
+    "mask_edit",
+    "upscale",
+)
 
 
 @dataclass(frozen=True, init=False)
@@ -76,7 +93,7 @@ class ImageRequest:
         transparent: Ask for a transparent background (spec.supports_transparent).
         svg: Ask for a layered SVG with editable text (spec.supports_svg); each
             image is saved as an .svg plus a flattened raster preview. Not
-            combinable with google_search; image_size is limited to SVG_IMAGE_SIZES.
+            combinable with google_search or an image_size of '8K'.
         mask: A binary PNG mask for the first input, the base image
             (spec.supports_mask); only its white area is edited. It must match
             the base image's pixel dimensions, and the base image must be
@@ -207,7 +224,7 @@ class ImageRequest:
         return None
 
     def metadata(self) -> dict[str, str]:
-        """The options as text, for embedding in the output (read back by gemini-imageinfo)."""
+        """The options as text, under some of METADATA_KEYS, for embedding in the output."""
         optional = {
             "prompt": self.prompt or None,
             "model": self.model_id,
@@ -222,6 +239,27 @@ class ImageRequest:
             "upscale": "true" if self.upscale else None,
         }
         return {key: value for key, value in optional.items() if value is not None}
+
+
+class ImageOptions(TypedDict, total=False):
+    """The options of an ImageRequest other than its prompt, as keyword arguments.
+
+    This is what generate_image() takes; ImageRequest documents each one.
+    """
+
+    model: str
+    aspect_ratio: str | None
+    inputs: Iterable[Path | str | Input]
+    number: int
+    temperature: float | None
+    output_format: str | None
+    image_size: str | None
+    thinking_level: str | None
+    google_search: bool
+    transparent: bool
+    svg: bool
+    mask: Path | str | None
+    upscale: bool
 
 
 def _choose_from(choices: Iterable[str]) -> str:
@@ -334,13 +372,11 @@ def _check_svg(request: ImageRequest) -> None:
         return
     if not request.spec.supports_svg:
         raise RequestError(f"SVG output is not supported by {request.label}")
+    # The Gemini API answered HTTP 400 to the pair (verified December 2026).
     if request.google_search:
         raise RequestError("SVG output cannot be combined with Google Search grounding")
-    if request.image_size is not None and request.image_size not in SVG_IMAGE_SIZES:
-        raise RequestError(
-            f"Image size '{request.image_size}' is not supported with SVG output. "
-            f"{_choose_from(SVG_IMAGE_SIZES)}"
-        )
+    if request.image_size in _SIZES_REFUSED_WITH_SVG:
+        raise RequestError(f"Image size '{request.image_size}' is not supported with SVG output")
 
 
 def _check_transparent(request: ImageRequest) -> None:

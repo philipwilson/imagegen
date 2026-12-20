@@ -121,8 +121,8 @@ gemini-imagegen -i report.pdf "Infographic of the key figures"
 
 All models support text-to-image and image editing with reference images.
 
-| Flag | Model ID | Description |
-|------|----------|-------------|
+| Flag | Model ID | Name |
+|------|----------|------|
 | `--model flash-lite` | `gemini-3.1-flash-lite-image` | Nano Banana 2 Lite |
 | `--model pro` | `gemini-3-pro-image` | Nano Banana Pro |
 | `--model nb21` | `gemini-nano-banana-2.1` | Nano Banana 2.1 |
@@ -153,19 +153,19 @@ A model that Google deprecates is removed from this table once its replacement i
 | `--input` | `-i` | Input(s), one per `-i`: reference images for editing, PDF files, and video files or YouTube URLs (see Inputs below). `--image` is an older name for the same option |
 | `--number` | `-n` | Number of images to generate |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
-| `--format` | | Convert each image to `png`, `webp` or `jpeg` (saved as `.jpg`). Without it an image is saved as the model returned it (see Output files below). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files record the prompt and options |
+| `--format` | | Save each image as `png`, `webp` or `jpeg` (saved as `.jpg`), converting it unless it came in that format. Without it an image is saved as the model returned it (see Output files below). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files record the prompt and options |
 | `--output` | `-o` | Output directory (default: `output/`). It is created, and checked for being writable, before anything is sent |
-| `--image-size` | | Output size `1K`, `2K`, `4K` or `8K`, or with `nb3` custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect` or `--svg`. The sizes each model accepts are in the table above. |
+| `--image-size` | | Output size `1K`, `2K`, `4K` or `8K`, or with `nb3` custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect`. The sizes each model accepts are in the table above. |
 | `--thinking` | | Reasoning depth: `minimal`, `low`, `medium` or `high`. The levels each model accepts are in the table above. |
 | `--search` | | Enable Google Search grounding for real-world/current facts (not `flash-lite`). |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
 | `--mask` | | Binary PNG mask for the first `--input`: only its white area is edited (`nb3` only). See Inputs below. |
 | `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
-| `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Sizes `1K`/`2K` only; cannot be combined with `--search`. |
+| `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Cannot be combined with `--search` or `--image-size 8K`; `4K` is accepted, but the preview still comes back 2048 px wide. |
 
 The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing, 2 if the request could not be sent as written (a mistake on the command line, an unusable input file or an output directory that cannot be written to) and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
 
-When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request that takes more than ten minutes fails.
+The command first prints what the request asks for, then a line for each request as it is sent and each file as it is saved. When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request that takes more than ten minutes fails.
 
 ### Aspect ratios
 
@@ -212,7 +212,16 @@ Files are named `gemini_<date>_<time>_<number>` and a run never overwrites one.
 
 Without `--format`, each image is saved byte for byte as the model returned it. Every model returns a JPEG, and `nb3` a PNG with `--transparent`. Those files carry Google's Content Credentials, a signed C2PA record saying that the image was made by Google's AI, which tools such as [Content Credentials Verify](https://contentcredentials.org/verify) can read.
 
-`--format` converts each image. A converted file has no Content Credentials: they do not survive re-encoding, and anything written into a file afterwards would invalidate them. So the two things a file can carry exclude each other: the default keeps Google's credentials, and `--format png` records your prompt and options instead (below). `--format png` also makes a much larger file with no more detail in it, since what it holds was a JPEG, unless the image is transparent.
+`--format` names the format to save in, and an image that did not come in it is converted. A converted file has no Content Credentials: they do not survive re-encoding, and anything written into a file afterwards would invalidate them. Which files that leaves them in:
+
+| | Image returned as JPEG | Image returned as PNG (`--transparent`) |
+|---|---|---|
+| no `--format` | saved as it came, with credentials | saved as it came, with credentials |
+| `--format jpeg` | saved as it came, with credentials | refused: JPEG cannot be transparent |
+| `--format webp` | converted, no credentials | converted, no credentials |
+| `--format png` | converted, no credentials, options recorded | rewritten, no credentials, options recorded |
+
+So the two things a file can carry exclude each other: Google's credentials, or with `--format png` your prompt and options (below). `--format png` also makes a much larger file with no more detail in it, since what it holds was a JPEG, unless the image is transparent.
 
 A returned image that cannot be converted is saved as it came, with a warning.
 
@@ -235,7 +244,7 @@ View them with:
 gemini-imageinfo output/gemini_20261219_123456_1.png
 ```
 
-It prints nothing for a file saved without `--format png`.
+It shows only the entries listed above, whatever else the file holds, and says that it found none for a file saved without `--format png`.
 
 Or via Python:
 ```python
@@ -247,28 +256,35 @@ print(img.info)  # {'prompt': '...', 'model': '...', ...}
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one; a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `SVG_IMAGE_SIZES`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
+`generate_image(prompt, *, output_dir="output", client=None, **options)` takes the options below as keyword arguments. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
 
 ```python
 from gemini_imagegen import generate_image
 
-saved_files = generate_image(
+result = generate_image(
     prompt="A cyberpunk cityscape",
     model="pro",
     aspect_ratio="16:9",
     number=2,
     temperature=1.2,
 )
+result.files  # every path saved, in order; empty if no response held an image
+
+# One outcome for each request sent (number of them): its files, what the
+# model said, and why it held no image if it held none
+for outcome in result.responses:
+    if not outcome.files:
+        print(outcome.no_image_reason)  # e.g. "the prompt was blocked (PROHIBITED_CONTENT)"
 
 # Transparent sticker and layered SVG logo (nb3)
-saved_files = generate_image(prompt="A die-cut sticker of a red apple", transparent=True)
-saved_files = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # [.svg, preview]
+result = generate_image(prompt="A die-cut sticker of a red apple", transparent=True)
+result = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # .svg and preview
 
 # Build the request yourself to check options without generating, or to reuse one
 from gemini_imagegen import ImageRequest, generate
 
 request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio="16:9")
-saved_files = generate(request, "output")
+result = generate(request, "output")
 
 # Pass a client to reuse it across requests; otherwise each call creates one and
 # closes it. create_client() is what they use: it reads the environment as
@@ -294,17 +310,17 @@ import logging
 logging.basicConfig(level=logging.INFO)
 
 # Masked edit, upscale, and video/PDF inputs
-saved_files = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
-saved_files = generate_image(inputs=["photo.jpg"], upscale=True, image_size="4K")  # no prompt
-saved_files = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
+result = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
+result = generate_image(inputs=["photo.jpg"], upscale=True, image_size="4K")  # no prompt
+result = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
 
 # Converted to PNG with the options recorded in it, and exact pixel dimensions
 # (nb3; leave aspect_ratio unset)
-saved_files = generate_image(prompt="A lighthouse at dusk", output_format="png")
-saved_files = generate_image(prompt="A rocket launch thumbnail", image_size="1280x720")
+result = generate_image(prompt="A lighthouse at dusk", output_format="png")
+result = generate_image(prompt="A rocket launch thumbnail", image_size="1280x720")
 
 # Nano Banana 2.1 panorama at 4K with high thinking and Google Search grounding
-saved_files = generate_image(
+result = generate_image(
     prompt="A mountain range at dawn",
     model="nb21",
     aspect_ratio="8:1",
@@ -322,13 +338,13 @@ Everything the package raises on purpose derives from `ImagegenError`:
 |-------|---------|
 | `RequestError` | An option, an input file or the output directory cannot be used. Also a `ValueError`. Nothing was sent |
 | `CredentialsError` | No usable credentials were found. Nothing was sent |
-| `GenerationError` | The run failed: the API refused or failed a request, the network failed, or a file could not be written. `saved_files` lists any images saved before the failure and `__cause__` is the underlying error |
+| `GenerationError` | The run stopped: the API refused or failed a request, the network failed, or a file could not be written. `saved_files` lists any images saved before the failure and `__cause__` is the underlying error |
 
 ```python
 from gemini_imagegen import GenerationError, generate_image
 
 try:
-    saved_files = generate_image(prompt="A whimsical teapot", number=4)
+    saved_files = generate_image(prompt="A whimsical teapot", number=4).files
 except GenerationError as e:
     saved_files = e.saved_files
 ```
@@ -337,7 +353,7 @@ except GenerationError as e:
 
 ```bash
 pip install -e ".[dev]"
-pytest --cov && ruff check . && ruff format --check . && mypy
+pytest && ruff check . && ruff format --check . && mypy
 ```
 
 The tests never contact the API. `CHANGELOG.md` lists what changed in each version.

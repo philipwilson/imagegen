@@ -49,7 +49,7 @@ def test_with_no_format_asked_for_an_image_is_saved_as_the_model_returned_it(tmp
     # Byte for byte: Google's Content Credentials do not survive a conversion.
     returned = part()
     files = OutputFiles(tmp_path, None, {"prompt": "a cat"})
-    assert files.save_parts([returned]) == 1
+    assert files.save_parts([returned]) == files.saved
     assert numbered(files.saved) == [name]
     assert files.saved[0].read_bytes() == returned.inline_data.data
 
@@ -65,7 +65,7 @@ def test_with_no_format_asked_for_an_image_in_an_unknown_format_is_saved_as_png(
 def test_an_image_that_cannot_be_converted_is_saved_as_it_came(tmp_path, caplog):
     truncated = png_bytes(size=(64, 64))[:60]
     files = OutputFiles(tmp_path, "jpeg", {})
-    assert files.save_parts([blob_part(truncated)]) == 1
+    files.save_parts([blob_part(truncated)])
     assert numbered(files.saved) == ["1.png"]
     assert files.saved[0].read_bytes() == truncated
     assert "could not be converted" in caplog.text
@@ -98,7 +98,7 @@ def test_files_are_numbered_across_responses(tmp_path):
 def test_a_response_without_parts_saves_nothing(tmp_path):
     files = OutputFiles(tmp_path, "png", {})
     files.save_parts(None)
-    assert files.saved == []
+    assert files.saved == ()
 
 
 def test_webp_output(tmp_path):
@@ -111,7 +111,7 @@ def test_webp_output(tmp_path):
 
 def test_webp_falls_back_to_png_when_the_image_exceeds_webps_limit(tmp_path, caplog):
     files = OutputFiles(tmp_path, "webp", {"model": "m"})
-    files.save_parts([blob_part(png_bytes(size=(output.WEBP_MAX_DIMENSION + 1, 2)))])
+    files.save_parts([blob_part(png_bytes(size=(16383 + 1, 2)))])
     assert numbered(files.saved) == ["1.png"]
     with Image.open(files.saved[0]) as img:
         assert img.format == "PNG"
@@ -145,6 +145,15 @@ def test_jpeg_bytes_from_the_model_are_written_unchanged(tmp_path):
     files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([part])
     assert files.saved[0].read_bytes() == part.inline_data.data
+
+
+@pytest.mark.parametrize("mime_type", ["IMAGE/JPEG", "image/jpeg; charset=binary"])
+def test_a_mime_type_is_read_whatever_its_case_or_parameters(tmp_path, mime_type):
+    data = jpeg_part().inline_data.data
+    files = OutputFiles(tmp_path, None, {})
+    files.save_parts([blob_part(data, mime_type)])
+    assert numbered(files.saved) == ["1.jpg"]
+    assert files.saved[0].read_bytes() == data
 
 
 def test_png_from_the_model_is_rewritten_to_carry_the_metadata(tmp_path):
@@ -198,16 +207,18 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
 def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, caplog):
     files = OutputFiles(tmp_path, "png", {}, svg=True)
     junk = blob_part(b"junk", "application/octet-stream")
-    assert files.save_parts([svg_part(), junk, image_part()]) == 2
+    files.save_parts([svg_part(), junk, image_part()])
     assert numbered(files.saved) == ["1.svg", "2.png"]
     assert "(SVG preview)" not in caplog.text
 
 
-def test_save_parts_returns_how_many_files_it_saved(tmp_path):
+def test_save_parts_returns_the_files_that_response_made(tmp_path):
     files = OutputFiles(tmp_path, "png", {})
-    assert files.save_parts([image_part(), image_part()]) == 2
-    assert files.save_parts([types.Part(text="No.")]) == 0
-    assert files.save_parts(None) == 0
+    assert numbered(files.save_parts([image_part(), image_part()])) == ["1.png", "2.png"]
+    assert files.save_parts([types.Part(text="No.")]) == ()
+    assert files.save_parts(None) == ()
+    assert numbered(files.save_parts([image_part()])) == ["3.png"]
+    assert numbered(files.saved) == ["1.png", "2.png", "3.png"]
 
 
 def test_thoughts_and_text_are_not_saved(tmp_path):

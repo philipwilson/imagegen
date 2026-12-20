@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from google.genai import types
 from PIL import Image, ImageCms
+from PIL.JpegImagePlugin import JpegImageFile
 
 from gemini_imagegen import formats
 from gemini_imagegen.output import OutputFiles
@@ -145,6 +146,8 @@ def test_jpeg_is_encoded_at_quality_90(tmp_path):
     expected = io.BytesIO()
     gradient.save(expected, format="JPEG", quality=90)
     with Image.open(files.saved[0]) as img, Image.open(expected) as reference:
+        assert isinstance(img, JpegImageFile)
+        assert isinstance(reference, JpegImageFile)
         assert img.quantization == reference.quantization
 
 

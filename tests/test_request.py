@@ -9,7 +9,7 @@ from PIL import Image
 
 from gemini_imagegen import RequestError, models
 from gemini_imagegen.inputs import ImageFile, PdfFile, VideoFile, YouTubeVideo
-from gemini_imagegen.request import METADATA_KEYS, ImageOptions, ImageRequest, giving_way
+from gemini_imagegen.request import METADATA_KEYS, ImageOptions, ImageRequest
 from tests.helpers import mask_files
 
 
@@ -364,7 +364,6 @@ def test_building_a_request_reads_nothing_from_disk(tmp_path):
 def test_inputs_are_classified_by_name():
     url = "https://youtu.be/abc123"
     request = ImageRequest("a poster", inputs=["a.png", Path("b.PDF"), "c.MOV", url])
-    assert request.inputs == request.inputs
     assert request.inputs == (
         ImageFile(Path("a.png")),
         PdfFile(Path("b.PDF")),
@@ -475,6 +474,7 @@ def test_metadata_lists_only_the_options_in_use(tmp_path):
         "model": "gemini-nano-banana-3",
         "background": "transparent",
         "mask_edit": "true",
+        "inputs": "1",
     }
 
 
@@ -494,44 +494,22 @@ def test_metadata_is_written_under_the_listed_keys(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("defaults", "asked", "kept"),
+    ("options", "at_fault"),
     [
-        ({"aspect_ratio": "16:9", "number": 3}, {"upscale": True}, {}),
+        ({"model": "nope"}, ("model",)),
+        ({"aspect_ratio": "7:3"}, ("aspect_ratio", "model")),
+        ({"image_size": "1280x720", "aspect_ratio": "16:9"}, ("image_size", "aspect_ratio")),
+        ({"transparent": True, "output_format": "jpeg"}, ("output_format", "transparent")),
         (
-            {"aspect_ratio": "16:9"},
-            {"upscale": True, "aspect_ratio": "4:3"},
-            {"aspect_ratio": "16:9"},
+            {"inputs": ["a.png"], "upscale": True, "aspect_ratio": "16:9"},
+            ("upscale", "prompt"),
         ),
-        ({"aspect_ratio": "16:9"}, {"image_size": "1280X720"}, {}),
-        ({"image_size": "1280x720"}, {"aspect_ratio": "16:9"}, {}),
-        ({"image_size": "4K"}, {"aspect_ratio": "16:9"}, {"image_size": "4K"}),
-        ({"output_format": "JPEG"}, {"transparent": True}, {}),
-        ({"output_format": "webp"}, {"transparent": True}, {"output_format": "webp"}),
-        ({"output_format": "nope"}, {"transparent": True}, {"output_format": "nope"}),
-        (
-            {"output_format": "jpeg", "model": "pro"},
-            {"svg": True},
-            {"output_format": "jpeg", "model": "pro"},
-        ),
+        ({"inputs": [""]}, ("inputs",)),
+        ({"temperature": 9.0}, ("temperature",)),
+        ({"google_search": "yes"}, ("google_search",)),
     ],
 )
-def test_a_default_gives_way_only_to_what_leaves_it_no_room(defaults, asked, kept):
-    assert giving_way(defaults, asked) == kept
-
-
-@pytest.mark.parametrize(
-    ("defaults", "asked"),
-    [
-        (
-            {"aspect_ratio": "16:9", "number": 3},
-            {"upscale": True, "inputs": ["a.png"], "image_size": "4K"},
-        ),
-        ({"aspect_ratio": "16:9"}, {"prompt": "A cat", "image_size": "1280x720"}),
-        ({"image_size": "1280x720"}, {"prompt": "A cat", "aspect_ratio": "16:9"}),
-        ({"output_format": "jpeg"}, {"prompt": "A cat", "transparent": True}),
-    ],
-)
-def test_what_gives_way_is_what_the_request_would_refuse(defaults, asked):
-    with pytest.raises(RequestError):
-        ImageRequest(**{**defaults, **asked})
-    assert ImageRequest(**{**giving_way(defaults, asked), **asked})
+def test_an_error_names_the_options_at_fault(options, at_fault):
+    with pytest.raises(RequestError) as raised:
+        ImageRequest("a cat", **options)
+    assert raised.value.options == at_fault

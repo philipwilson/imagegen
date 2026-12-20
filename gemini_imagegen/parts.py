@@ -131,6 +131,8 @@ def _read(path: Path, noun: str) -> bytes:
         raise RequestError(f"{noun[0].upper()}{noun[1:]} not found: {path}") from e
     except OSError as e:
         raise RequestError(f"Cannot read {noun} {path}: {e.strerror or e}") from e
+    except ValueError as e:  # a path no file can have, such as one with a null in it
+        raise RequestError(f"Cannot read {noun} {path!r}: {e}") from e
 
 
 @contextmanager

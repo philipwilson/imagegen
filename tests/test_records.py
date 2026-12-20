@@ -10,7 +10,9 @@ from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import ImageOptions, ImageRequest, RequestError
+from gemini_imagegen.inputs import VideoFile
 from gemini_imagegen.records import (
+    RECORD_FORMAT,
     RECORD_VERSION,
     read_record,
     record_of,
@@ -49,7 +51,14 @@ REQUESTS = [
     ),
     ImageRequest("Add a balloon", inputs=[HERE / "photo.jpg"], mask=HERE / "sky.png"),
     ImageRequest(inputs=[HERE / "photo.jpg"], upscale=True, image_size="4K"),
+    # A kind and a type that the file's name would not give it.
+    ImageRequest("A poster", inputs=[VideoFile(HERE / "clip.bin", "video/x-matroska")]),
 ]
+
+
+def marked(**entries: object) -> bytes:
+    """A sidecar's contents: a whole record, with entries in place of its own."""
+    return json.dumps({**record_of(ImageRequest("A cat")), **entries}).encode()
 
 
 @pytest.mark.parametrize("request_", REQUESTS, ids=str)
@@ -75,12 +84,14 @@ def test_a_sidecar_can_name_every_option_but_the_number(tmp_path):
         transparent=True,
         mask=HERE / "sky.png",
     )
-    upscale, svg = (
-        ImageRequest(inputs=["a.png"], upscale=True, image_size="4K"),
-        ImageRequest("A logo", svg=True),
-    )
-    named = set(record_of(everything)) | set(record_of(upscale)) | set(record_of(svg))
-    assert named == {"version", "model_id", "prompt", *ImageOptions.__annotations__} - {"number"}
+    # Every one, in use or not: a reader need not know what the defaults were.
+    assert set(record_of(ImageRequest("A cat"))) == {
+        "format",
+        "version",
+        "model_id",
+        "prompt",
+        *ImageOptions.__annotations__,
+    } - {"number"}
     record = read_record(in_a_sidecar(everything, tmp_path / "saved.json"))
     assert request_from(record.options) == replace(everything, number=1)
 
@@ -91,15 +102,29 @@ def test_a_record_holds_values_as_json_has_them_and_paths_in_full(tmp_path, monk
         "Add snow", inputs=["photo.jpg"], mask="sky.png", temperature=0.5, google_search=True
     )
     assert json.loads(sidecar_bytes(record_of(request_))) == {
+        "format": "gemini-imagegen-record",
         "version": 1,
         "prompt": "Add snow",
         "model": "nb3",
         "model_id": "gemini-nano-banana-3",
-        "inputs": [str(Path.cwd() / "photo.jpg")],
+        "aspect_ratio": None,
+        "image_size": None,
+        "thinking_level": None,
         "temperature": 0.5,
+        "output_format": None,
         "google_search": True,
+        "transparent": False,
+        "svg": False,
+        "upscale": False,
+        "inputs": [{"kind": "image", "path": str(Path.cwd() / "photo.jpg")}],
         "mask": str(Path.cwd() / "sky.png"),
     }
+
+
+def test_the_model_is_the_one_with_the_id_recorded_whatever_it_is_called_now(tmp_path):
+    sidecar = tmp_path / "saved.json"
+    sidecar.write_bytes(marked(model="an-alias-since-reused", model_id="gemini-3-pro-image"))
+    assert read_record(sidecar).options["model"] == "pro"
 
 
 @pytest.mark.parametrize(
@@ -114,15 +139,34 @@ def test_a_record_holds_values_as_json_has_them_and_paths_in_full(tmp_path, monk
 )
 def test_a_png_gives_back_a_request_that_named_no_file(request_, tmp_path):
     record = read_record(in_a_png(request_, tmp_path / "saved.png"))
-    assert request_from(record.options) == request_
+    # The ratio comes back as the one that was sent, asked for or not.
+    assert request_from(record.options) == replace(
+        request_, aspect_ratio=request_.effective_aspect_ratio
+    )
     assert record.entries == request_.metadata()
+    assert record.lacks == ()
 
 
 def test_a_png_does_not_say_which_files_an_edit_had(tmp_path):
     edit = ImageRequest("Add a balloon", inputs=["photo.jpg"], mask="sky.png")
     record = read_record(in_a_png(edit, tmp_path / "saved.png"))
     assert "mask_edit" in record.entries
-    assert record.options == {"prompt": "Add a balloon", "model": "nb3"}
+    assert record.options.keys() & {"inputs", "mask"} == set()
+    assert record.lacks == ("inputs", "mask")
+
+
+def test_a_png_says_that_a_request_had_inputs(tmp_path):
+    described = ImageRequest("Describe this", inputs=["photo.jpg", "notes.pdf"])
+    record = read_record(in_a_png(described, tmp_path / "saved.png"))
+    assert record.entries["inputs"] == "2"
+    assert record.lacks == ("inputs",)
+
+
+def test_only_a_pngs_text_is_a_record(tmp_path):
+    # A GIF has a 'background' of its own, which is a colour and not this package's word.
+    image = tmp_path / "saved.gif"
+    Image.new("P", (4, 4)).save(image, background=0)
+    assert read_record(image).entries == {}
 
 
 def test_text_that_is_not_this_packages_is_left_out(tmp_path):
@@ -169,7 +213,17 @@ def test_the_sidecar_is_read_before_the_image(tmp_path):
     assert read_record(sidecar) == read_record(image)
 
 
-@pytest.mark.parametrize("written", [b"{not json", b"\xff\xfe", b'["a list"]', b'{"prompt": "x"}'])
+@pytest.mark.parametrize(
+    "written",
+    [
+        b"{not json",
+        b"\xff\xfe",
+        b'["a list"]',
+        b'{"prompt": "x"}',
+        # Something else's file, which has a version of its own.
+        b'{"version": 1, "name": "saved"}',
+    ],
+)
 def test_a_file_that_only_has_the_sidecars_name_is_passed_over(tmp_path, written):
     image = in_a_png(ImageRequest("from the image"), tmp_path / "saved.png")
     sidecar_of(image).write_bytes(written)
@@ -183,7 +237,21 @@ def test_a_file_that_only_has_the_sidecars_name_is_passed_over(tmp_path, written
         (b"\xff\xfe", "Cannot read the record"),
         (b'["a list"]', "gemini-imagegen did not write it"),
         (b'{"prompt": "x"}', "gemini-imagegen did not write it"),
-        (b'{"version": 2, "prompt": "x"}', "its layout is version 2"),
+        (b'{"version": 1, "prompt": "x"}', "gemini-imagegen did not write it"),
+        (marked(version=2), "its layout is version 2"),
+        (marked(version=True), "its layout is version True"),
+        (marked(version=1.0), r"its layout is version 1\.0"),
+        (marked(model=3), "its model is not a name"),
+        (marked(model_id=3), "its model is not a name"),
+        (marked(mask="sky.png"), "'sky.png' is not a path in full"),
+        (
+            marked(inputs=[{"kind": "image", "path": "photo.jpg"}]),
+            "'photo.jpg' is not a path in full",
+        ),
+        (marked(colour="red"), "it holds 'colour'"),
+        (marked(inputs="photo.jpg"), "its inputs or its mask are not files"),
+        (marked(inputs=["photo.jpg"]), "'photo.jpg' does not describe an input"),
+        (marked(inputs=[{"kind": "audio", "path": "a.wav"}]), "does not describe an input"),
     ],
 )
 def test_a_sidecar_that_cannot_be_read_is_a_request_error(tmp_path, written, message):
@@ -195,9 +263,39 @@ def test_a_sidecar_that_cannot_be_read_is_a_request_error(tmp_path, written, mes
 
 def test_a_sidecar_in_a_layout_not_known_is_not_passed_over(tmp_path):
     image = in_a_png(ImageRequest("from the image"), tmp_path / "saved.png")
-    sidecar_of(image).write_text('{"version": 2}')
+    sidecar_of(image).write_text(json.dumps({"format": RECORD_FORMAT, "version": 2}))
     with pytest.raises(RequestError, match="its layout is version 2"):
         read_record(image)
+
+
+def test_a_sidecar_that_lacks_an_option_is_not_filled_in_with_a_default(tmp_path):
+    record = record_of(ImageRequest("A cat"))
+    del record["temperature"]
+    sidecar = tmp_path / "saved.json"
+    sidecar.write_text(json.dumps(record))
+    with pytest.raises(RequestError, match="it lacks 'temperature'"):
+        read_record(sidecar)
+
+
+def test_a_sidecar_that_may_not_be_read_is_not_passed_over(tmp_path, monkeypatch):
+    image = in_a_png(ImageRequest("from the image"), tmp_path / "saved.png")
+    in_a_sidecar(ImageRequest("from the sidecar"), sidecar_of(image))
+    real_read = Path.read_text
+
+    def read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == sidecar_of(image):
+            raise PermissionError(13, "Permission denied")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(RequestError, match=r"Cannot read the record .*Permission denied"):
+        read_record(image)
+
+
+@pytest.mark.parametrize("path", [Path(), Path("/")])
+def test_a_path_that_names_no_file_is_a_request_error(path):
+    with pytest.raises(RequestError, match="it is not a file"):
+        read_record(path)
 
 
 def test_a_missing_file_is_a_request_error(tmp_path):

@@ -10,19 +10,30 @@ from google.genai import types
 from PIL import Image, ImageCms
 from PIL.JpegImagePlugin import JpegImageFile
 
-from gemini_imagegen import formats
+from gemini_imagegen import ImageRequest, formats
 from gemini_imagegen.output import OutputFiles
+from gemini_imagegen.records import read_record, record_of
 from tests.helpers import blob_part, image_part, jpeg_part, numbered, png_bytes, svg_part
 
 # The second in which the runs of the naming tests all start.
 SAME_SECOND = datetime(2026, 12, 19, 21, 35, 50)
 
 
+def saved(files):
+    """Every image file a run has written, previews included, in order."""
+    return tuple(path for image in files.images for path in image.files)
+
+
+def left_in(directory):
+    """The names of the files a run leaves in directory once it has ended."""
+    return sorted(path.name for path in directory.iterdir() if not path.name.startswith("."))
+
+
 @pytest.mark.parametrize("output_format", formats.OUTPUT_FORMATS)
 def test_every_format_saves_a_readable_image(tmp_path, output_format):
     files = OutputFiles(tmp_path, output_format, {"prompt": "a cat"})
     files.save_parts([blob_part(png_bytes((255, 0, 0, 255), mode="RGBA"))])
-    with Image.open(files.saved[0]) as img:
+    with Image.open(saved(files)[0]) as img:
         assert img.format == output_format.upper()
 
 
@@ -46,9 +57,9 @@ def test_with_no_format_asked_for_an_image_is_saved_as_the_model_returned_it(tmp
     # Byte for byte: Google's Content Credentials do not survive a conversion.
     returned = part()
     files = OutputFiles(tmp_path, None, {"prompt": "a cat"})
-    assert files.save_parts([returned]) == files.saved
-    assert numbered(files.saved) == [name]
-    assert files.saved[0].read_bytes() == returned.inline_data.data
+    files.save_parts([returned])
+    assert numbered(saved(files)) == [name]
+    assert saved(files)[0].read_bytes() == returned.inline_data.data
 
 
 def test_with_no_format_asked_for_an_image_in_an_unknown_format_is_saved_as_png(tmp_path):
@@ -56,15 +67,15 @@ def test_with_no_format_asked_for_an_image_in_an_unknown_format_is_saved_as_png(
     Image.new("RGB", (4, 4), "red").save(buffer, format="BMP")
     files = OutputFiles(tmp_path, None, {})
     files.save_parts([blob_part(buffer.getvalue(), "image/bmp")])
-    assert numbered(files.saved) == ["1.png"]
+    assert numbered(saved(files)) == ["1.png"]
 
 
 def test_an_image_that_cannot_be_converted_is_saved_as_it_came(tmp_path, caplog):
     truncated = png_bytes(size=(64, 64))[:60]
     files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([blob_part(truncated)])
-    assert numbered(files.saved) == ["1.png"]
-    assert files.saved[0].read_bytes() == truncated
+    assert numbered(saved(files)) == ["1.png"]
+    assert saved(files)[0].read_bytes() == truncated
     assert "could not be converted" in caplog.text
 
 
@@ -73,13 +84,13 @@ def test_a_mime_type_with_parameters_is_still_recognised(tmp_path):
     part.inline_data.mime_type = "image/jpeg; charset=binary"
     files = OutputFiles(tmp_path, None, {})
     files.save_parts([part])
-    assert numbered(files.saved) == ["1.jpg"]
+    assert numbered(saved(files)) == ["1.jpg"]
 
 
 def test_png_carries_the_metadata(tmp_path):
     files = OutputFiles(tmp_path, "png", {"prompt": "a cat", "model": "m"})
     files.save_parts([image_part()])
-    with Image.open(files.saved[0]) as img:
+    with Image.open(saved(files)[0]) as img:
         assert img.info["prompt"] == "a cat"
         assert img.info["model"] == "m"
 
@@ -88,38 +99,55 @@ def test_files_are_numbered_across_responses(tmp_path):
     files = OutputFiles(tmp_path, "png", {})
     files.save_parts([image_part("red"), image_part("blue")])
     files.save_parts([image_part("green")])
-    assert numbered(files.saved) == ["1.png", "2.png", "3.png"]
-    assert all(path.parent == tmp_path for path in files.saved)
+    assert numbered(saved(files)) == ["1.png", "2.png", "3.png"]
+    assert all(path.parent == tmp_path for path in saved(files))
 
 
 def test_a_response_without_parts_saves_nothing(tmp_path):
     files = OutputFiles(tmp_path, "png", {})
     files.save_parts(None)
-    assert files.saved == ()
+    assert saved(files) == ()
 
 
 def test_webp_output(tmp_path):
     files = OutputFiles(tmp_path, "webp", {})
     files.save_parts([image_part()])
-    assert numbered(files.saved) == ["1.webp"]
-    with Image.open(files.saved[0]) as img:
+    assert numbered(saved(files)) == ["1.webp"]
+    with Image.open(saved(files)[0]) as img:
         assert img.format == "WEBP"
 
 
 def test_webp_falls_back_to_png_when_the_image_exceeds_webps_limit(tmp_path, caplog):
-    files = OutputFiles(tmp_path, "webp", {"model": "m"})
+    files = OutputFiles(tmp_path, "webp", {"prompt": "a secret"})
     files.save_parts([blob_part(png_bytes(size=(16383 + 1, 2)))])
-    assert numbered(files.saved) == ["1.png"]
-    with Image.open(files.saved[0]) as img:
+    assert numbered(saved(files)) == ["1.png"]
+    with Image.open(saved(files)[0]) as img:
         assert img.format == "PNG"
-        assert img.info["model"] == "m"
+        # WebP was asked for, which records nothing: the fallback does not either.
+        assert "prompt" not in img.info
     assert "saving as PNG instead" in caplog.text
+
+
+def test_an_image_saved_as_png_for_want_of_a_known_format_records_nothing(tmp_path):
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buffer, format="BMP")
+    files = OutputFiles(tmp_path, None, {"prompt": "a secret"})
+    files.save_parts([blob_part(buffer.getvalue(), "image/bmp")])
+    with Image.open(saved(files)[0]) as img:
+        assert "prompt" not in img.info
+
+
+def test_an_empty_image_is_not_saved(tmp_path, caplog):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_parts([blob_part(b"", "image/png"), jpeg_part()])
+    assert numbered(saved(files)) == ["1.jpg"]
+    assert "Skipped a returned image that was empty" in caplog.text
 
 
 def test_an_image_of_exactly_webps_limit_is_saved_as_webp(tmp_path):
     files = OutputFiles(tmp_path, "webp", {})
     files.save_parts([blob_part(png_bytes(size=(16383, 2)))])
-    assert numbered(files.saved) == ["1.webp"]
+    assert numbered(saved(files)) == ["1.webp"]
 
 
 def test_a_returned_image_is_kept_however_pillow_reports_that_it_cannot_convert_it(
@@ -133,8 +161,8 @@ def test_a_returned_image_is_kept_however_pillow_reports_that_it_cannot_convert_
     monkeypatch.setattr(Image.Image, "save", broken)
     files = OutputFiles(tmp_path, "webp", {})
     files.save_parts([returned])
-    assert numbered(files.saved) == ["1.png"]
-    assert files.saved[0].read_bytes() == returned.inline_data.data
+    assert numbered(saved(files)) == ["1.png"]
+    assert saved(files)[0].read_bytes() == returned.inline_data.data
     assert "could not be converted (broken PNG file); saving it as it came" in caplog.text
 
 
@@ -146,7 +174,7 @@ def test_jpeg_is_encoded_at_quality_90(tmp_path):
     files.save_parts([blob_part(buffer.getvalue())])
     expected = io.BytesIO()
     gradient.save(expected, format="JPEG", quality=90)
-    with Image.open(files.saved[0]) as img, Image.open(expected) as reference:
+    with Image.open(saved(files)[0]) as img, Image.open(expected) as reference:
         assert isinstance(img, JpegImageFile)
         assert isinstance(reference, JpegImageFile)
         assert img.quantization == reference.quantization
@@ -155,10 +183,20 @@ def test_jpeg_is_encoded_at_quality_90(tmp_path):
 def test_jpeg_shows_what_is_transparent_on_white(tmp_path):
     files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([blob_part(png_bytes((0, 0, 0, 0), mode="RGBA"))])
-    assert numbered(files.saved) == ["1.jpg"]
-    with Image.open(files.saved[0]) as img:
+    assert numbered(saved(files)) == ["1.jpg"]
+    with Image.open(saved(files)[0]) as img:
         assert img.format == "JPEG"
         assert img.mode == "RGB"
+        assert img.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_jpeg_shows_a_colour_marked_transparent_on_white(tmp_path):
+    # An RGB PNG has no alpha channel, but can name one colour as transparent.
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), (0, 255, 0)).save(buffer, format="PNG", transparency=(0, 255, 0))
+    files = OutputFiles(tmp_path, "jpeg", {})
+    files.save_parts([blob_part(buffer.getvalue())])
+    with Image.open(saved(files)[0]) as img:
         assert img.getpixel((0, 0)) == (255, 255, 255)
 
 
@@ -169,7 +207,7 @@ def test_every_format_keeps_the_colour_profile(tmp_path, output_format):
     Image.new("RGB", (4, 4), "red").save(buffer, format="PNG", icc_profile=profile)
     files = OutputFiles(tmp_path, output_format, {})
     files.save_parts([blob_part(buffer.getvalue())])
-    with Image.open(files.saved[0]) as img:
+    with Image.open(saved(files)[0]) as img:
         assert img.info["icc_profile"] == profile
 
 
@@ -177,7 +215,7 @@ def test_jpeg_bytes_from_the_model_are_written_unchanged(tmp_path):
     part = jpeg_part()
     files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([part])
-    assert files.saved[0].read_bytes() == part.inline_data.data
+    assert saved(files)[0].read_bytes() == part.inline_data.data
 
 
 @pytest.mark.parametrize("mime_type", ["IMAGE/JPEG", "image/jpeg; charset=binary"])
@@ -185,15 +223,15 @@ def test_a_mime_type_is_read_whatever_its_case_or_parameters(tmp_path, mime_type
     data = jpeg_part().inline_data.data
     files = OutputFiles(tmp_path, None, {})
     files.save_parts([blob_part(data, mime_type)])
-    assert numbered(files.saved) == ["1.jpg"]
-    assert files.saved[0].read_bytes() == data
+    assert numbered(saved(files)) == ["1.jpg"]
+    assert saved(files)[0].read_bytes() == data
 
 
 def test_png_from_the_model_is_rewritten_to_carry_the_metadata(tmp_path):
     part = image_part()
     files = OutputFiles(tmp_path, "png", {"prompt": "a cat"})
     files.save_parts([part])
-    assert files.saved[0].read_bytes() != part.inline_data.data
+    assert saved(files)[0].read_bytes() != part.inline_data.data
 
 
 def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
@@ -201,9 +239,9 @@ def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
     # Real responses lead with signature-only parts that carry neither text nor data.
     files.save_parts([types.Part(), svg_part(), image_part()])
     files.save_parts([svg_part(), image_part()])
-    assert numbered(files.saved) == ["1.svg", "1.png", "2.svg", "2.png"]
-    assert files.saved[0].read_bytes().startswith(b"<?xml")
-    with Image.open(files.saved[1]) as img:
+    assert numbered(saved(files)) == ["1.svg", "1.png", "2.svg", "2.png"]
+    assert saved(files)[0].read_bytes().startswith(b"<?xml")
+    with Image.open(saved(files)[1]) as img:
         assert img.info["svg_preview"] == "true"
     assert caplog.text.count("(SVG preview)") == 2
 
@@ -212,13 +250,13 @@ def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
 def test_svg_preview_takes_the_output_format(tmp_path, preview):
     files = OutputFiles(tmp_path, "jpeg", {})
     files.save_parts([svg_part(), preview()])
-    assert numbered(files.saved) == ["1.svg", "1.jpg"]
+    assert numbered(saved(files)) == ["1.svg", "1.jpg"]
 
 
 def test_unreadable_part_is_skipped_with_a_warning(tmp_path, caplog):
     files = OutputFiles(tmp_path, "png", {})
     files.save_parts([image_part("red"), blob_part(b"RIFFxxxx", "audio/wav"), image_part("blue")])
-    assert numbered(files.saved) == ["1.png", "2.png"]
+    assert numbered(saved(files)) == ["1.png", "2.png"]
     assert "Skipped a returned part of type 'audio/wav'" in caplog.text
 
 
@@ -226,7 +264,7 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
     files = OutputFiles(tmp_path, "png", {})
     files.save_parts([svg_part(), blob_part(b"junk", "application/octet-stream")])
     files.save_parts([svg_part(), image_part()])
-    assert numbered(files.saved) == ["1.svg", "2.svg", "2.png"]
+    assert numbered(saved(files)) == ["1.svg", "2.svg", "2.png"]
     assert "not a readable image" in caplog.text
 
 
@@ -234,17 +272,29 @@ def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, c
     files = OutputFiles(tmp_path, "png", {})
     junk = blob_part(b"junk", "application/octet-stream")
     files.save_parts([svg_part(), junk, image_part()])
-    assert numbered(files.saved) == ["1.svg", "2.png"]
+    assert numbered(saved(files)) == ["1.svg", "2.png"]
     assert "(SVG preview)" not in caplog.text
 
 
-def test_save_parts_returns_the_files_that_response_made(tmp_path):
+def test_images_are_every_image_saved_so_far(tmp_path):
     files = OutputFiles(tmp_path, "png", {})
-    assert numbered(files.save_parts([image_part(), image_part()])) == ["1.png", "2.png"]
-    assert files.save_parts([types.Part(text="No.")]) == ()
-    assert files.save_parts(None) == ()
-    assert numbered(files.save_parts([image_part()])) == ["3.png"]
-    assert numbered(files.saved) == ["1.png", "2.png", "3.png"]
+    files.save_parts([image_part(), image_part()])
+    assert numbered(image.path for image in files.images) == ["1.png", "2.png"]
+    files.save_parts([types.Part(text="No.")])
+    files.save_parts(None)
+    files.save_parts([image_part()])
+    # Asking does not use them up.
+    assert numbered(image.path for image in files.images) == ["1.png", "2.png", "3.png"]
+    assert files.count == 3
+    assert numbered(image.path for image in files.saved_since(2)) == ["3.png"]
+    assert files.saved_since(3) == ()
+
+
+def test_each_image_file_is_announced_as_it_is_saved(tmp_path):
+    announced: list[Path] = []
+    files = OutputFiles(tmp_path, None, {}, name="tabby", record={}, on_saved=announced.append)
+    files.save_parts([jpeg_part(), svg_part(), image_part()])
+    assert [path.name for path in announced] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
 
 
 def test_thoughts_and_text_are_not_saved(tmp_path):
@@ -260,7 +310,7 @@ def test_thoughts_and_text_are_not_saved(tmp_path):
             image_part("blue"),
         ]
     )
-    assert numbered(files.saved) == ["1.png"]
+    assert numbered(saved(files)) == ["1.png"]
 
 
 def test_runs_started_in_the_same_second_do_not_overwrite_each_other(tmp_path):
@@ -268,25 +318,45 @@ def test_runs_started_in_the_same_second_do_not_overwrite_each_other(tmp_path):
     first.save_parts([image_part("red")])
     second = OutputFiles(tmp_path, "png", {}, started=SAME_SECOND)
     second.save_parts([image_part("blue")])
-    assert [p.name for p in first.saved] == ["gemini_20261219_213550_1.png"]
-    assert [p.name for p in second.saved] == ["gemini_20261219_213550-2_1.png"]
-    with Image.open(first.saved[0]) as img:
+    assert [p.name for p in saved(first)] == ["gemini_20261219_213550_1.png"]
+    assert [p.name for p in saved(second)] == ["gemini_20261219_213550-2_1.png"]
+    with Image.open(saved(first)[0]) as img:
         assert img.getpixel((0, 0)) == (255, 0, 0)
 
 
 def test_files_take_the_name_they_are_given(tmp_path):
     files = OutputFiles(tmp_path, None, {}, name="tabby")
     files.save_parts([jpeg_part(), svg_part(), image_part()])
-    assert [p.name for p in files.saved] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
+    assert [p.name for p in saved(files)] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
 
 
-def test_a_sidecar_is_written_for_each_number_and_is_not_among_the_images(tmp_path):
+def test_each_image_names_its_preview_and_its_sidecar(tmp_path):
     files = OutputFiles(tmp_path, None, {}, name="tabby", record={"prompt": "a cat", "inputs": []})
-    saved = files.save_parts([jpeg_part(), svg_part(), image_part()])
-    assert [p.name for p in saved] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
-    sidecars = sorted(tmp_path.glob("*.json"))
-    assert [p.name for p in sidecars] == ["tabby_1.json", "tabby_2.json"]
-    assert json.loads(sidecars[0].read_text(encoding="utf-8")) == {"prompt": "a cat", "inputs": []}
+    files.save_parts([jpeg_part(), svg_part(), image_part()])
+    photo, drawing = files.images
+    assert (photo.path.name, photo.preview, photo.sidecar) == (
+        "tabby_1.jpg",
+        None,
+        tmp_path / "tabby_1.json",
+    )
+    assert (drawing.path.name, drawing.preview, drawing.sidecar) == (
+        "tabby_2.svg",
+        tmp_path / "tabby_2.png",
+        tmp_path / "tabby_2.json",
+    )
+    assert json.loads((tmp_path / "tabby_1.json").read_text(encoding="utf-8")) == {
+        "prompt": "a cat",
+        "inputs": [],
+    }
+
+
+def test_an_image_whose_sidecar_could_not_be_written_names_none(tmp_path):
+    files = OutputFiles(tmp_path, None, {}, name="tabby", record={"prompt": "a cat"})
+    (tmp_path / "tabby_1.json").mkdir()
+    with pytest.raises(FileExistsError):
+        files.save_parts([jpeg_part()])
+    (image,) = files.images
+    assert (image.path, image.sidecar) == (tmp_path / "tabby_1.jpg", None)
 
 
 def test_no_sidecar_is_written_unless_a_record_is_given(tmp_path):
@@ -297,11 +367,30 @@ def test_no_sidecar_is_written_unless_a_record_is_given(tmp_path):
 def test_a_name_that_is_taken_gains_a_suffix(tmp_path):
     for _ in range(3):
         OutputFiles(tmp_path, "png", {}, name="tabby").save_parts([image_part()])
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "tabby-2_1.png",
-        "tabby-3_1.png",
-        "tabby_1.png",
-    ]
+    assert left_in(tmp_path) == ["tabby-2_1.png", "tabby-3_1.png", "tabby_1.png"]
+
+
+def test_a_name_is_claimed_before_any_file_is_written_under_it(tmp_path):
+    # Two runs at once, one saving a JPEG and one a PNG: neither file would
+    # stop the other being created, so the name itself has to be one run's.
+    with (
+        OutputFiles(tmp_path, None, {}, name="pair", record={"prompt": "one"}) as first,
+        OutputFiles(tmp_path, None, {}, name="pair", record={"prompt": "two"}) as second,
+    ):
+        second.save_parts([image_part()])
+        first.save_parts([jpeg_part()])
+    assert left_in(tmp_path) == ["pair-2_1.json", "pair-2_1.png", "pair_1.jpg", "pair_1.json"]
+    assert json.loads((tmp_path / "pair-2_1.json").read_text(encoding="utf-8")) == {"prompt": "two"}
+
+
+def test_the_claim_on_a_name_ends_with_the_run(tmp_path):
+    with OutputFiles(tmp_path, None, {}, name="tabby"):
+        assert [path.name for path in tmp_path.iterdir()] == [".tabby.claimed"]
+    assert list(tmp_path.iterdir()) == []
+    # Nothing was written under it, so it is free again.
+    with OutputFiles(tmp_path, None, {}, name="tabby") as again:
+        again.save_parts([jpeg_part()])
+    assert left_in(tmp_path) == ["tabby_1.jpg"]
 
 
 def test_a_name_is_taken_literally_when_looking_for_earlier_files(tmp_path):
@@ -309,7 +398,7 @@ def test_a_name_is_taken_literally_when_looking_for_earlier_files(tmp_path):
     (tmp_path / "a_1.png").write_bytes(b"another run's")
     for _ in range(2):
         OutputFiles(tmp_path, "png", {}, name="[ab]").save_parts([image_part()])
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["[ab]-2_1.png", "[ab]_1.png", "a_1.png"]
+    assert left_in(tmp_path) == ["[ab]-2_1.png", "[ab]_1.png", "a_1.png"]
 
 
 def test_a_run_keeps_one_name_for_all_its_files(tmp_path):
@@ -320,11 +409,11 @@ def test_a_run_keeps_one_name_for_all_its_files(tmp_path):
     first.save_parts([image_part()])
     second.save_parts([svg_part(), image_part()])
     first.save_parts([image_part()])
-    assert [p.name for p in first.saved] == [
+    assert [p.name for p in saved(first)] == [
         "gemini_20261219_213550_1.png",
         "gemini_20261219_213550_2.png",
     ]
-    assert [p.name for p in second.saved] == [
+    assert [p.name for p in saved(second)] == [
         "gemini_20261219_213550-2_1.svg",
         "gemini_20261219_213550-2_1.png",
     ]
@@ -335,18 +424,18 @@ def test_a_file_that_appears_under_the_runs_name_is_not_overwritten(tmp_path):
     files.save_parts([image_part()])
     intruder = tmp_path / "gemini_20261219_213550_2.png"
     intruder.write_bytes(b"someone else's")
-    files.save_parts([image_part()])
+    # The name is the run's own, so the file is not its doing: the run fails
+    # sooner than write over it or go on under another name.
+    with pytest.raises(FileExistsError):
+        files.save_parts([image_part()])
     assert intruder.read_bytes() == b"someone else's"
-    assert [p.name for p in files.saved] == [
-        "gemini_20261219_213550_1.png",
-        "gemini_20261219_213550-2_2.png",
-    ]
+    assert [p.name for p in saved(files)] == ["gemini_20261219_213550_1.png"]
 
 
 def test_the_directory_is_created_and_checked_when_the_files_are_set_up(tmp_path):
     OutputFiles(tmp_path / "a" / "b", None, {})
     assert (tmp_path / "a" / "b").is_dir()
-    assert list((tmp_path / "a" / "b").iterdir()) == []
+    assert left_in(tmp_path / "a" / "b") == []
     blocker = tmp_path / "a_file"
     blocker.write_text("in the way")
     with pytest.raises(OSError, match="a_file"):
@@ -374,5 +463,102 @@ def test_a_file_that_is_not_written_in_full_is_not_left_behind(tmp_path, monkeyp
     monkeypatch.setattr(Path, "open", open_a_file_that_fills_the_disk)
     with pytest.raises(type(failure), match="No space left"):
         files.save_parts([jpeg_part()])
-    assert files.saved == ()
-    assert list(tmp_path.iterdir()) == []
+    assert files.images == ()
+    assert left_in(tmp_path) == []
+
+
+class _FailsOnClose:
+    """A file that takes what is written to it and fails when it is closed, as a full disk can."""
+
+    def __init__(self, opened):
+        self._opened = opened
+
+    def write(self, data):
+        return self._opened.write(data[:5])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self._opened.close()
+        raise OSError(27, "File too large")
+
+
+@pytest.mark.parametrize("ending", ["_1.jpg", "_1.json"])
+def test_a_file_that_fails_as_it_is_closed_is_not_left_behind(tmp_path, monkeypatch, ending):
+    real_open = Path.open
+
+    def open_(self, mode="r", *args, **kwargs):
+        opened = real_open(self, mode, *args, **kwargs)
+        return _FailsOnClose(opened) if self.name.endswith(ending) else opened
+
+    monkeypatch.setattr(Path, "open", open_)
+    files = OutputFiles(tmp_path, None, {}, name="tabby", record={"prompt": "a cat"})
+    with pytest.raises(OSError, match="File too large"):
+        files.save_parts([jpeg_part()])
+    assert all(not name.endswith(ending) for name in left_in(tmp_path))
+
+
+def test_a_file_in_the_way_is_not_removed(tmp_path):
+    files = OutputFiles(tmp_path, None, {}, name="tabby")
+    (tmp_path / "tabby_1.jpg").write_bytes(b"someone else's")
+    with pytest.raises(FileExistsError):
+        files.save_parts([jpeg_part()])
+    assert (tmp_path / "tabby_1.jpg").read_bytes() == b"someone else's"
+
+
+def test_names_that_differ_only_in_case_are_one_name(tmp_path):
+    # On a disk that ignores case, sun_1.png would otherwise have Sun_1.json for its sidecar.
+    with OutputFiles(tmp_path, None, {}, name="Sun", record={"prompt": "red"}) as first:
+        first.save_parts([jpeg_part()])
+    with OutputFiles(tmp_path, None, {}, name="sun") as second:
+        second.save_parts([image_part()])
+    with OutputFiles(tmp_path, None, {}, name="SUN") as third:
+        third.save_parts([jpeg_part()])
+    assert left_in(tmp_path) == ["SUN-3_1.jpg", "Sun_1.jpg", "Sun_1.json", "sun-2_1.png"]
+
+
+def test_a_claim_that_cannot_be_removed_is_warned_about(tmp_path, monkeypatch, caplog):
+    def unlink(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    with OutputFiles(tmp_path, None, {}, name="tabby") as files:
+        files.save_parts([jpeg_part()])
+        monkeypatch.setattr(Path, "unlink", unlink)
+    assert f"Could not remove {tmp_path / '.tabby.claimed'}: Permission denied." in caplog.text
+
+
+def test_an_empty_preview_is_still_the_svgs_preview(tmp_path, caplog):
+    files = OutputFiles(tmp_path, "png", {})
+    files.save_parts([svg_part(), blob_part(b"", "image/png"), image_part()])
+    assert numbered(saved(files)) == ["1.svg", "2.png"]
+    assert files.images[0].preview is None
+    assert "(SVG preview)" not in caplog.text
+
+
+def test_two_spellings_of_one_name_do_not_share_a_sidecar(tmp_path):
+    # The e with its accent as one code point and as two: one name to the disk of a Mac.
+    composed = "Caf\N{LATIN SMALL LETTER E WITH ACUTE}"
+    decomposed = "Cafe\N{COMBINING ACUTE ACCENT}"
+    record = record_of(ImageRequest("first"))
+    with OutputFiles(tmp_path, None, {}, name=composed, record=record) as first:
+        first.save_parts([jpeg_part()])
+    second_request = ImageRequest("second", output_format="png")
+    with OutputFiles(tmp_path, "png", second_request.metadata(), name=decomposed) as second:
+        second.save_parts([image_part()])
+    (image,) = second.images
+    # Its own spelling, and its own name.
+    assert image.path.name == f"{decomposed}-2_1.png"
+    assert read_record(image.path).options["prompt"] == "second"
+    assert read_record(first.images[0].path).options["prompt"] == "first"
+
+
+def test_names_that_differ_only_in_case_cannot_both_be_claimed(tmp_path):
+    # Also where the disk tells them apart: the claim is made under one spelling.
+    with (
+        OutputFiles(tmp_path, None, {}, name="Sun") as first,
+        OutputFiles(tmp_path, None, {}, name="sun") as second,
+    ):
+        first.save_parts([jpeg_part()])
+        second.save_parts([jpeg_part()])
+    assert left_in(tmp_path) == ["Sun_1.jpg", "sun-2_1.jpg"]

@@ -1,39 +1,45 @@
 """Where the command line's options get their values, and the requests they make.
 
-An option's value is the one given on the command line, else the one recorded
-with the image named by --like, else the config file's, else the default.
---unset keeps the record and the config file from setting an option, and
---sweep makes a request for each of the values it lists.
+Each option's value comes from the highest of four layers that names it: the
+defaults, the config file, the record of the image --like names, and what
+was given explicitly, which is the command line together with the values of
+a --sweep. --unset keeps the config file and the record from naming an
+option.
 
-The options are told here by the parser's own actions, so a name the parser
-takes is a name the config file, --sweep and --unset take.
+The explicit layer is never altered. Where an explicit value and an
+inherited one cannot be combined, the inherited one gives way, for the few
+pairs listed in _clashes(); two explicit values that cannot be combined are
+an error, as they are to ImageRequest.
 """
 
-import argparse
 import itertools
 import os
 import re
 import tomllib
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 from .core import DEFAULT_OUTPUT_DIR, check_name
 from .errors import RequestError
+from .formats import OUTPUT_FORMATS, stores_alpha
 from .output import timed_name
 from .records import read_record
-from .request import ImageOptions, ImageRequest, giving_way
+from .request import ImageOptions, ImageRequest, custom_dimensions_of
 
 __all__ = [
     "CONFIG_VARIABLE",
     "STANDING",
     "SWEPT",
     "UNSETTABLE",
+    "Layer",
+    "Option",
     "Plan",
     "Run",
     "listed",
-    "long_names",
+    "names_of",
+    "plan",
     "planned",
 ]
 
@@ -41,8 +47,8 @@ __all__ = [
 # gemini-imagegen/config.toml under $XDG_CONFIG_HOME (~/.config if unset).
 CONFIG_VARIABLE = "GEMINI_IMAGEGEN_CONFIG"
 _CONFIG_FILE = Path("gemini-imagegen", "config.toml")
-# Options are named below by where the parser stores them, which for an
-# option of the request is the field of ImageRequest.
+# Options are named below by the field they set: for an option of the
+# request, the field of ImageRequest.
 # The ones --sweep can vary.
 SWEPT = ("model", "aspect_ratio", "output_format", "image_size", "thinking_level", "temperature")
 # The ones the config file can set: those, and three that make sense as a
@@ -55,119 +61,274 @@ _REQUEST_FIELDS = frozenset({"prompt", *ImageOptions.__annotations__})
 
 
 @dataclass(frozen=True)
+class Option:
+    """An option of the command line that has a value to set.
+
+    Attributes:
+        field: The field it sets.
+        names: Its long names without their dashes, the one to show first.
+        parse: Turns its value from text, as the parser does; None if the
+            value is the text.
+    """
+
+    field: str
+    names: tuple[str, ...]
+    parse: Callable[[str], object] | None = None
+
+
+@dataclass(frozen=True)
+class Layer:
+    """Values for some of the options, by field, and where they came from.
+
+    origin is said in an error about one of the values; it is empty for
+    values the user gave explicitly, who knows where those came from.
+    """
+
+    values: Mapping[str, object]
+    origin: str = ""
+
+
+@dataclass(frozen=True)
+class _Chosen:
+    """The value an option ends up with, and the layer that gave it."""
+
+    value: object
+    rank: int
+    origin: str
+
+
+@dataclass(frozen=True)
 class Run:
     """One request of the command, and what its files are to be called."""
 
     request: ImageRequest
     name: str | None  # None leaves the name to generate()
-    swept: Mapping[str, str]  # the values --sweep gave it, by option; empty without a sweep
+    swept: Mapping[str, str]  # the values --sweep gave it, by option name; empty without a sweep
 
     @property
     def sweep(self) -> str:
         """The values --sweep gave it, as they are shown: 'model=pro, aspect=16:9'."""
-        return _shown(self.swept)
+        return _sweep_text(self.swept)
 
 
 @dataclass(frozen=True)
 class Plan:
-    """What the command is to do: its requests, in order, and where their files go."""
+    """What the command is to do.
+
+    Attributes:
+        runs: Its requests, in order.
+        output_dir: Where their files go.
+        sidecar: Whether each image gets one.
+        notices: What the user should be told before anything is sent.
+    """
 
     runs: tuple[Run, ...]
     output_dir: Path
     sidecar: bool
+    notices: tuple[str, ...] = ()
 
 
-def _shown(swept: Mapping[str, str]) -> str:
-    return ", ".join(f"{option}={value}" for option, value in swept.items())
-
-
-def long_names(
-    options: Iterable[argparse.Action], stored: Collection[str]
-) -> dict[str, argparse.Action]:
-    """Each of options that stores into one of stored, under every long name it has, dashes off.
-
-    A flag's --no- form is not a name of its own.
-    """
+def names_of(options: Iterable[Option], fields: Iterable[str]) -> dict[str, Option]:
+    """The options that set one of fields, under each of their names, in the order of fields."""
+    by_field = {option.field: option for option in options}
     return {
-        name.removeprefix("--"): option
-        for option in options
-        if option.dest in stored
-        for name in option.option_strings
-        if name.startswith("--") and not name.startswith("--no-")
+        name: by_field[field]
+        for field in fields
+        if field in by_field
+        for name in by_field[field].names
     }
 
 
-def planned(given: Mapping[str, object], options: Sequence[argparse.Action]) -> Plan:
-    """The plan for a command line that gave given, parsed with options.
+def planned(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
+    """The plan for a parsed command line: plan(), with the files it names read.
 
-    given holds what the command line gave, under the names the parser
-    stores it by, and the prompt if there is one; options are the parser's
-    actions for the options that have a value to set.
-
-    Every request is built here, so that none is sent if one cannot be.
-    Raises RequestError for a config file, record, sweep or request that
-    cannot be used, saying which of the config file and the record a value at
-    fault came from.
+    given holds what the command line gave, by field, and the prompt if
+    there is one; options are the parser's options that have a value to set.
+    Raises RequestError for a config file or a record that cannot be used,
+    and what plan() raises.
     """
-    unset = _unset(given, long_names(options, UNSETTABLE))
-    values: dict[str, object] = {"output_dir": Path(DEFAULT_OUTPUT_DIR), "sidecar": False}
-    sources: dict[str, str] = {}
-    for found, source in (_config(long_names(options, STANDING)), _recorded(given)):
-        layer = {name: value for name, value in found.items() if name not in unset}
-        values = _over(values, layer)
-        sources = {name: sources[name] for name in sources if name in values}
-        sources |= dict.fromkeys(layer, source)
-    values = _over(values, given)
-    sources = {name: sources[name] for name in sources if name in values and name not in given}
+    unset = _unset(given, names_of(options, UNSETTABLE))
+    config = _config(names_of(options, STANDING))
+    recorded = _recorded(given, unset)
+    inherited = [
+        Layer(
+            {name: value for name, value in layer.values.items() if name not in unset}, layer.origin
+        )
+        for layer in (config, recorded)
+    ]
+    # Named for now: the one thing here that is not the same every time.
+    return plan(given, inherited, options, sweep_name=timed_name())
 
+
+def plan(
+    given: Mapping[str, object],
+    inherited: Sequence[Layer],
+    options: Sequence[Option],
+    *,
+    sweep_name: str,
+) -> Plan:
+    """The plan for what was given explicitly over the inherited layers, lowest first.
+
+    Nothing is read here. Every request is built, so that none is sent if
+    one cannot be; sweep_name is what a sweep's files are named when given
+    names none. Raises RequestError for a sweep or
+    a request that cannot be used; the message says where a value at fault
+    came from, if a layer of inherited gave it.
+    """
     name = given.get("name")
     if name is not None:
         check_name(name)
-    builder = _Builder(sources, {option.dest: option.option_strings[0] for option in options})
-    asked = {name: value for name, value in values.items() if name in _REQUEST_FIELDS}
-    runs = _runs(asked, cast("str | None", name), given, long_names(options, SWEPT), builder)
-    return Plan(tuple(runs), cast("Path", values["output_dir"]), bool(values["sidecar"]))
+    layers = [Layer({"output_dir": Path(DEFAULT_OUTPUT_DIR), "sidecar": False}), *inherited]
+    explicit = {
+        field: value
+        for field, value in given.items()
+        if field in _REQUEST_FIELDS or field in STANDING
+    }
+    shown = {option.field: f"--{option.names[0]}" for option in options}
+    swept = names_of(options, SWEPT)
+    combinations = _combinations(cast("Iterable[str]", given.get("sweep", ())), swept, explicit)
+    base = cast("str | None", name)
+    if combinations != [{}] and base is None:
+        base = sweep_name
+
+    runs: list[Run] = []
+    seen: set[ImageRequest] = set()
+    for combination in combinations:
+        varied = {swept[key].field: _parsed(swept[key], text) for key, text in combination.items()}
+        chosen = _resolved([*layers, Layer({**explicit, **varied})])
+        where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
+        request = _request(chosen, shown, where)
+        if request in seen:
+            raise RequestError(
+                f"--sweep asks for the same request twice: {_sweep_text(combination)}"
+            )
+        seen.add(request)
+        run_name = base
+        if combination:
+            run_name = f"{base}_{'_'.join(_in_a_name(text) for text in combination.values())}"
+        runs.append(Run(request, run_name, combination))
+
+    chosen = _resolved([*layers, Layer(explicit)])
+    return Plan(
+        tuple(runs),
+        cast("Path", chosen["output_dir"].value),
+        bool(chosen["sidecar"].value),
+        _file_notices(chosen),
+    )
 
 
-def _over(lower: Mapping[str, object], upper: Mapping[str, object]) -> dict[str, object]:
-    """upper's values over lower's, less those of lower's that upper leaves no room for."""
-    return {**giving_way(lower, upper), **upper}
+def _resolved(layers: Sequence[Layer]) -> dict[str, _Chosen]:
+    """Each option's value, from the highest layer that names it; layers are lowest first.
+
+    Then, of two values that clash, the one from the lower layer is dropped.
+    Values from one layer are left as they are, clash or not.
+    """
+    chosen: dict[str, _Chosen] = {}
+    for rank, layer in enumerate(layers):
+        for name, value in layer.values.items():
+            chosen[name] = _Chosen(value, rank, layer.origin)
+    for stays, gives_way in _clashes({name: choice.value for name, choice in chosen.items()}):
+        if stays in chosen and gives_way in chosen and chosen[gives_way].rank < chosen[stays].rank:
+            del chosen[gives_way]
+    return chosen
 
 
-def _unset(given: Mapping[str, object], unsettable: Mapping[str, argparse.Action]) -> set[str]:
-    """Where the parser stores each option --unset named. Raises RequestError for another."""
-    stored = set()
-    for option in cast("Iterable[str]", given.get("unset", ())):
-        name = option.strip()
-        if name not in unsettable:
-            raise RequestError(f"--unset takes one of: {listed(unsettable)}; '{option}' is not one")
-        stored.add(unsettable[name].dest)
-    return stored
+def _clashes(values: Mapping[str, object]) -> list[tuple[str, str]]:
+    """(the option that stays, the one that gives way) for each clash among values.
+
+    These are the pairs ImageRequest refuses where giving way is what the
+    user means: an aspect ratio and a size in pixels both say the shape, so
+    the later word wins; an upscale has no use for an aspect ratio or a
+    number; and a transparent image cannot be saved in a format without alpha.
+    Everything else ImageRequest refuses stays an error.
+    """
+    clashes = []
+    size = values.get("image_size")
+    if (
+        isinstance(size, str)
+        and custom_dimensions_of(size)
+        and values.get("aspect_ratio") is not None
+    ):
+        clashes += [("image_size", "aspect_ratio"), ("aspect_ratio", "image_size")]
+    if values.get("upscale") is True:
+        clashes += [("upscale", "aspect_ratio"), ("upscale", "number")]
+    if values.get("transparent") is True and _stores_no_alpha(values.get("output_format")):
+        clashes.append(("transparent", "output_format"))
+    return clashes
 
 
-def listed(named: Mapping[str, argparse.Action]) -> str:
+def _stores_no_alpha(output_format: object) -> bool:
+    known = isinstance(output_format, str) and output_format.lower() in OUTPUT_FORMATS
+    return known and not stores_alpha(str(output_format).lower())
+
+
+def _request(chosen: Mapping[str, _Chosen], shown: Mapping[str, str], where: str) -> ImageRequest:
+    """The request the chosen values make.
+
+    where is added to the message of the RequestError it raises, and so is
+    the origin of each value the error is about that the user did not give.
+    """
+    # The values come from the command line and from files, so their types
+    # are for ImageRequest to check, which it does.
+    options: dict[str, Any] = {
+        name: choice.value for name, choice in chosen.items() if name in _REQUEST_FIELDS
+    }
+    try:
+        return ImageRequest(**options)
+    except RequestError as e:
+        origins = "".join(
+            f"\n  {shown.get(name, name)} comes from {chosen[name].origin}"
+            for name in e.options
+            if name in chosen and chosen[name].origin
+        )
+        raise RequestError(f"{e}{where}{origins}", e.options) from e
+
+
+def _file_notices(chosen: Mapping[str, _Chosen]) -> tuple[str, ...]:
+    """A notice for the files a record names, which are read and sent without being given."""
+    notices = []
+    for name in ("inputs", "mask"):
+        choice = chosen.get(name)
+        if choice is None or not choice.origin or not choice.value:
+            continue
+        files = choice.value if isinstance(choice.value, tuple) else (choice.value,)
+        listed = ", ".join(str(getattr(item, "path", getattr(item, "url", item))) for item in files)
+        notices.append(f"Using the {name} named by {choice.origin}: {listed}")
+    return tuple(notices)
+
+
+def _unset(given: Mapping[str, object], unsettable: Mapping[str, Option]) -> set[str]:
+    """The field of each option --unset named. Raises RequestError for another."""
+    fields = set()
+    for name in cast("Iterable[str]", given.get("unset", ())):
+        if name.strip() not in unsettable:
+            raise RequestError(f"--unset takes one of: {listed(unsettable)}; '{name}' is not one")
+        fields.add(unsettable[name.strip()].field)
+    return fields
+
+
+def listed(named: Mapping[str, Option]) -> str:
     """The options in named, each by the first of its names."""
-    first: dict[str, str] = {}
-    for name, option in named.items():
-        first.setdefault(option.dest, name)
-    return ", ".join(first.values())
+    return ", ".join(dict.fromkeys(option.names[0] for option in named.values()))
 
 
 def _config_file() -> Path | None:
     """The config file to read, if there is one. Raises RequestError if a named one is missing."""
     named = os.environ.get(CONFIG_VARIABLE)
-    if named:
-        path = Path(named).expanduser()
-        if not path.is_file():
-            raise RequestError(f"The config file {CONFIG_VARIABLE} names is not there: {path}")
-        return path
-    home = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
-    path = home / _CONFIG_FILE
+    try:
+        if named:
+            path = Path(named).expanduser()
+            if not path.is_file():
+                raise RequestError(f"The config file {CONFIG_VARIABLE} names is not there: {path}")
+            return path
+        path = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser() / _CONFIG_FILE
+    except RuntimeError as e:  # a ~user that is nobody
+        raise RequestError(f"Cannot find the config file: {e}") from e
     return path if path.is_file() else None
 
 
-def _config(standing: Mapping[str, argparse.Action]) -> tuple[dict[str, object], str]:
-    """The config file's settings, each under the name the parser stores it by, and the file.
+def _config(standing: Mapping[str, Option]) -> Layer:
+    """The config file's settings, by field.
 
     Whether a value suits its option is for ImageRequest to say, as it is of
     one from the command line. Raises RequestError for a file that cannot be
@@ -175,7 +336,7 @@ def _config(standing: Mapping[str, argparse.Action]) -> tuple[dict[str, object],
     """
     path = _config_file()
     if path is None:
-        return {}, ""
+        return Layer({})
     try:
         written = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:  # ValueError: not UTF-8, or not TOML
@@ -188,157 +349,93 @@ def _config(standing: Mapping[str, argparse.Action]) -> tuple[dict[str, object],
                 f"Unknown setting '{key}' in the config file {path}. "
                 f"Choose from: {listed(standing)}"
             )
-        if option.dest in config:
+        if option.field in config:
             raise RequestError(
-                f"The config file {path} sets {option.option_strings[0]} twice, "
-                f"the second time as '{key}'"
+                f"The config file {path} sets --{option.names[0]} twice, the second time as '{key}'"
             )
-        config[option.dest] = value
+        config[option.field] = value
     output_dir = config.get("output_dir")
     if output_dir is not None:
-        if not isinstance(output_dir, str):
-            raise RequestError(f"output-dir must be a path, in the config file {path}")
-        # No shell has been at it.
-        config["output_dir"] = Path(output_dir).expanduser()
+        try:
+            # No shell has been at it.
+            config["output_dir"] = Path(cast("str", output_dir)).expanduser()
+        except (TypeError, RuntimeError) as e:  # not a path, or a ~user that is nobody
+            raise RequestError(f"output-dir must be a path, in the config file {path}") from e
     if not isinstance(config.get("sidecar", False), bool):
         raise RequestError(f"sidecar must be true or false, in the config file {path}")
-    return config, f"the config file {path}"
+    return Layer(config, f"the config file {path}")
 
 
-def _recorded(given: Mapping[str, object]) -> tuple[dict[str, object], str]:
-    """The prompt and options recorded with the image --like names, and where they were.
+def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> Layer:
+    """The prompt and options recorded with the image --like names.
 
-    Raises RequestError if nothing was recorded, or if what was cannot make
-    the request again.
+    Raises RequestError if nothing was recorded, or if the record says the
+    request had files that it does not name and that are neither given nor
+    in unset.
     """
     image = given.get("like")
     if not isinstance(image, Path):
-        return {}, ""
+        return Layer({})
     record = read_record(image)
     if not record.entries:
         raise RequestError(
             f"No recorded options found for {image}: a sidecar (--sidecar) or a PNG "
             "saved with --format png holds them"
         )
-    # A PNG's text says that there was a mask, and not which file.
-    if "mask_edit" in record.entries and "mask" not in given:
+    unnamed = [name for name in record.lacks if name not in given and name not in unset]
+    if unnamed:
+        flags = " and ".join({"inputs": "--input", "mask": "--mask"}[name] for name in unnamed)
         raise RequestError(
-            f"{image} was a mask edit, and its record does not name the files: "
-            "give them again with --input and --mask"
+            f"{image} was made from files its record does not name: give them again with "
+            f"{flags}, or leave them out with --unset"
         )
-    return dict(record.options), f"the record of {image}"
-
-
-class _Builder:
-    """Builds the requests, and says where a value that one is refused for came from."""
-
-    def __init__(self, sources: Mapping[str, str], names: Mapping[str, str]) -> None:
-        self._sources = sources  # by option, for each that the command line did not give
-        self._names = names  # each option as the command line names it
-
-    def request(
-        self, options: Mapping[str, Any], varied: Collection[str] = (), where: str = ""
-    ) -> ImageRequest:
-        """The request with these options, of which a sweep gave those in varied.
-
-        The values come from the command line and from files, so their types
-        are for ImageRequest to check, which it does. where is added to the
-        message of the RequestError it raises.
-        """
-        try:
-            return ImageRequest(**options)
-        except RequestError as e:
-            notes = [
-                f"\n  {self._names.get(name, name)} comes from {source}"
-                for name, source in self._sources.items()
-                if name in options and name not in varied and _can_be_built(options, without=name)
-            ]
-            raise RequestError(f"{e}{where}{''.join(notes)}") from e
-
-
-def _can_be_built(options: Mapping[str, Any], without: str) -> bool:
-    try:
-        ImageRequest(**{name: value for name, value in options.items() if name != without})
-    except RequestError:
-        return False
-    return True
+    return Layer(record.options, f"the record of {image}")
 
 
 def _combinations(
-    sweeps: Iterable[str], swept: Mapping[str, argparse.Action], given: Mapping[str, object]
+    sweeps: Iterable[str], swept: Mapping[str, Option], explicit: Mapping[str, object]
 ) -> list[dict[str, str]]:
-    """Each combination of the values that --sweep OPTION=VALUE,VALUE gave, by option.
+    """Each combination of the values that --sweep OPTION=VALUE,VALUE gave, by option name.
 
     One empty combination if there was no sweep. Raises RequestError for a
     sweep that is not written that way, or of an option that is given too.
     """
     values: dict[str, list[str]] = {}
     for sweep in sweeps:
-        option, _, after = sweep.partition("=")
-        option = option.strip()
-        chosen = [value.strip() for value in after.split(",")]
-        if option not in swept or not all(chosen):
+        name, _, after = sweep.partition("=")
+        name = name.strip()
+        texts = [value.strip() for value in after.split(",")]
+        if name not in swept or not all(texts):
             raise RequestError(
                 f"--sweep takes OPTION=VALUE,VALUE, not '{sweep}'. "
                 f"OPTION is one of: {listed(swept)}"
             )
-        stored = swept[option].dest
-        if any(swept[other].dest == stored for other in values):
-            raise RequestError(f"--sweep was given '{option}' twice")
-        if stored in given:
+        field = swept[name].field
+        if any(swept[other].field == field for other in values):
+            raise RequestError(f"--sweep was given '{name}' twice")
+        if field in explicit:
             raise RequestError(
-                f"{swept[option].option_strings[0]} is given and swept: which value is meant?"
+                f"--{swept[name].names[0]} is given and swept: which value is meant?"
             )
-        values[option] = chosen
+        values[name] = texts
     return [
         dict(zip(values, combination, strict=True))
         for combination in itertools.product(*values.values())
     ]
 
 
-def _value(option: argparse.Action, text: str) -> object:
+def _parsed(option: Option, text: str) -> object:
     """text as the value the parser would have stored for option."""
-    if not callable(option.type):
+    if option.parse is None:
         return text
     try:
-        return option.type(text)
+        return option.parse(text)
     except ValueError as e:
-        raise RequestError(
-            f"--sweep: '{text}' is not a value {option.option_strings[0]} takes"
-        ) from e
+        raise RequestError(f"--sweep: '{text}' is not a value --{option.names[0]} takes") from e
 
 
-def _runs(
-    asked: Mapping[str, object],
-    name: str | None,
-    given: Mapping[str, object],
-    swept: Mapping[str, argparse.Action],
-    builder: _Builder,
-) -> list[Run]:
-    """The requests the command makes: one, or one for each combination of a sweep."""
-    combinations = _combinations(cast("Iterable[str]", given.get("sweep", ())), swept, given)
-    if combinations == [{}]:
-        return [Run(builder.request(asked), name, {})]
-    # One name for the whole sweep, with each run's values after it.
-    base = timed_name() if name is None else name
-    runs: list[Run] = []
-    for combination in combinations:
-        varied = {
-            swept[option].dest: _value(swept[option], text) for option, text in combination.items()
-        }
-        run = Run(
-            builder.request(
-                _over(asked, varied),
-                varied,
-                f" (in the sweep: {_shown(combination)})",
-            ),
-            f"{base}_{'_'.join(_in_a_name(text) for text in combination.values())}",
-            combination,
-        )
-        if any(run.request == other.request for other in runs):
-            raise RequestError(f"--sweep asks for the same request twice: {run.sweep}")
-        runs.append(run)
-    return runs
+def _sweep_text(swept: Mapping[str, str]) -> str:
+    return ", ".join(f"{name}={value}" for name, value in swept.items())
 
 
 def _in_a_name(value: str) -> str:

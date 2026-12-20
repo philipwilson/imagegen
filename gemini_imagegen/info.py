@@ -40,7 +40,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not record.entries:
         print("No recorded options found.")
     for key, value in record.entries.items():
-        print(f"{key}: {_shown(value)}")
+        # A sidecar names every option; the ones not in use say nothing here.
+        # By identity: a temperature of 0.0 equals False, and is worth showing.
+        if key != "format" and value is not None and value is not False and value != []:
+            print(f"{key}: {_shown(value)}")
     return 0
 
 
@@ -48,6 +51,8 @@ def _shown(value: object) -> str:
     """A recorded value on one line: a list's items side by side, a flag as JSON spells it."""
     if isinstance(value, list):
         return ", ".join(map(_shown, value))
+    if isinstance(value, dict):  # an input: its file or its address says which
+        return str(value.get("path", value.get("url", value)))
     return str(value).lower() if isinstance(value, bool) else str(value)
 
 

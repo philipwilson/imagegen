@@ -1,7 +1,9 @@
 """Fakes and fixtures shared by the test modules."""
 
 import io
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from google.genai import types
 from PIL import Image
@@ -85,3 +87,15 @@ def mask_files(tmp_path, base_size=(8, 8), mask_size=(8, 8), mask_format="PNG", 
         mask_image.putpixel((0, 0), 255)
     mask_image.save(mask, format=mask_format)
     return base, mask
+
+
+def refuse_to_create(monkeypatch: Any, ending: str, error: BaseException) -> None:
+    """Make creating a file whose name ends with ending raise error; other files open as usual."""
+    real_open = Path.open
+
+    def open_(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "x" in mode and self.name.endswith(ending):
+            raise error
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_)

@@ -1,10 +1,10 @@
 """Saving what the model returned: which parts are files, and under what names."""
 
-import glob
 import io
 import logging
-import tempfile
-from collections.abc import Iterable, Iterator, Mapping
+import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -14,24 +14,26 @@ from PIL import Image
 from ._images import UNREADABLE_IMAGE
 from .formats import FALLBACK_FORMAT, Format, format_named, format_of, media_type
 from .records import SIDECAR_SUFFIX, sidecar_bytes
+from .result import SavedImage
 
-__all__ = ["SAVED_FILE", "SVG_SUFFIX", "OutputFiles", "timed_name"]
+__all__ = ["SVG_SUFFIX", "OutputFiles", "timed_name"]
 
 log = logging.getLogger(__name__)
 
 _SVG_MIME_TYPE = "image/svg+xml"
-# The log record that announces a saved image has its path as this attribute,
-# for a handler that wants the path and not the sentence.
-SAVED_FILE = "saved_file"
 # What an SVG is saved under, by which a saved file is known to be one.
 SVG_SUFFIX = ".svg"
 
 
 def _returned_images(parts: Iterable[types.Part] | None) -> Iterator[tuple[bytes, str]]:
-    """(data, MIME type) of each image among a response's parts, the model's thoughts aside."""
+    """(data, MIME type) of each image among a response's parts, the model's thoughts aside.
+
+    An image that came empty is among them: it still has a place in their order.
+    """
     for part in parts or ():
-        if not part.thought and part.inline_data is not None and part.inline_data.data is not None:
-            yield part.inline_data.data, part.inline_data.mime_type or ""
+        if part.thought or part.inline_data is None or part.inline_data.data is None:
+            continue
+        yield part.inline_data.data, part.inline_data.mime_type or ""
 
 
 def _file_for(
@@ -43,8 +45,9 @@ def _file_for(
     The bytes are kept as they came if no format was asked for, or if the
     one asked for is the one they are in and has nothing to add to them.
     Otherwise they are converted, to the format asked for or, for an image
-    in a format not in the table, to the fallback format; a format that
-    records the request's options is given metadata to record.
+    in a format not in the table, to the fallback format. metadata is
+    recorded only in a format that was asked for and records it: an image
+    that falls back to such a format was not asked to carry the prompt.
 
     Nothing the model returned is lost to a conversion: an image that
     cannot be converted is kept as it came, with a warning. Only data that
@@ -57,8 +60,9 @@ def _file_for(
         asked is None or (asked is returned and not asked.embeds_metadata)
     ):
         return f".{returned.extension}", data
+    recorded = metadata if asked is not None and asked.embeds_metadata else {}
     try:
-        return _converted(data, asked or FALLBACK_FORMAT, metadata)
+        return _converted(data, asked or FALLBACK_FORMAT, recorded)
     except UNREADABLE_IMAGE as e:
         if returned is None:
             log.warning(
@@ -93,24 +97,40 @@ def timed_name(started: datetime | None = None) -> str:
     return f"gemini_{(started or datetime.now()).strftime('%Y%m%d_%H%M%S')}"
 
 
+def _as_compared(name: str) -> str:
+    """name as a disk that ignores case and Unicode composition compares it.
+
+    'Sun' and 'sun' come out the same, and so do the two ways of writing
+    'Café', with one code point for the é or with two. The files themselves
+    keep the spelling they were given.
+    """
+    decomposed = unicodedata.normalize("NFD", name).casefold()
+    # Again: folding the case of some letters gives ones that decompose.
+    return unicodedata.normalize("NFD", decomposed)
+
+
 class OutputFiles:
-    """The files one run writes: it names them, numbers them and never overwrites one.
+    """The files one run writes, under a name that is the run's alone.
 
-    Building one creates directory and makes sure a file can be written into
-    it, so that an image is not generated only to have nowhere to go; it
-    raises OSError if that fails.
+    Files are named <name>_<number>.<extension>; left out, name is
+    timed_name(started). Building one creates directory and claims the name
+    there, so that an image is not generated only to have nowhere to go; it
+    raises OSError if that fails. If the name is taken, by files already
+    there or by a run in progress, the run takes <name>-2, <name>-3 and so
+    on. From then on every file it writes has that name, so an image, its
+    preview and its sidecar always belong together, and no run writes over
+    another's files.
 
-    Files are named <name>_<number>.<extension>. Left out, name is
-    timed_name(started). saved holds each path as soon as it is written, so
-    it stays accurate if a later response fails.
+    The claim is an empty file, .<name>.claimed, that close() removes; use
+    the object in a with statement. A run that is killed leaves it behind,
+    which costs later runs of that name a suffix and nothing else.
 
     output_format is one of OUTPUT_FORMATS to convert every image to, or None
     to save each one as the model returned it; metadata is what a format that
-    records the request's options is given to record.
-
-    record, if given, is written beside each image as a sidecar file,
-    <name>_<number>.json; an SVG and its preview share one. Sidecars are not
-    among saved, which holds the images.
+    records the request's options is given to record. record, if given, is
+    written beside each image as a sidecar, <name>_<number>.json; an SVG and
+    its preview share one. on_saved is called with the path of each image
+    file, previews included, as soon as it is written.
     """
 
     def __init__(
@@ -122,89 +142,141 @@ class OutputFiles:
         name: str | None = None,
         record: Mapping[str, object] | None = None,
         started: datetime | None = None,
+        on_saved: Callable[[Path], None] | None = None,
     ) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryFile(dir=directory):
-            pass
-        self._saved: list[Path] = []
         self._directory = directory
         self._format = output_format
         self._metadata = metadata
-        self._name = timed_name(started) if name is None else name
-        self._record = record
-        self._attempt = 1
+        self._sidecar = None if record is None else sidecar_bytes(record)
+        self._on_saved = on_saved
+        self._images: list[SavedImage] = []
         self._count = 0
+        self._name, self._claim = self._claimed(timed_name(started) if name is None else name)
+
+    def __enter__(self) -> "OutputFiles":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Give up the claim on the run's name; its files keep the name taken.
+
+        A claim that cannot be removed is warned about and left: it costs a
+        later run a suffix, which is no reason to lose what this run came to.
+        """
+        try:
+            self._claim.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("Could not remove %s: %s.", self._claim, e.strerror or e)
+
+    def _claimed(self, name: str) -> tuple[str, Path]:
+        """The first of name, name-2, name-3... that is free, and the file that claims it.
+
+        The claim is created exclusively, so of two runs that want a name at
+        the same moment only one gets it. A name with files under it is
+        taken too, by a run that has finished.
+        """
+        attempt = 1
+        while True:
+            run = name if attempt == 1 else f"{name}-{attempt}"
+            # Under the name as a disk may compare it, so that Sun and sun
+            # cannot both be claimed where the disk tells them apart.
+            claim = self._directory / f".{_as_compared(run)}.claimed"
+            attempt += 1
+            try:
+                claim.open("x").close()
+            except FileExistsError:
+                continue
+            # On a volume that takes two spellings for one name, Sun_1.json is
+            # the sidecar of sun_1.png too. Where it does not, this costs a
+            # suffix that was not needed, and nothing else.
+            prefix = _as_compared(f"{run}_")
+            if any(
+                _as_compared(file.name).startswith(prefix) for file in self._directory.iterdir()
+            ):
+                claim.unlink()
+                continue
+            return run, claim
 
     @property
-    def saved(self) -> tuple[Path, ...]:
-        """Every file written so far, in order."""
-        return tuple(self._saved)
+    def count(self) -> int:
+        """How many images have been saved so far."""
+        return len(self._images)
 
-    def save_parts(self, parts: Iterable[types.Part] | None) -> tuple[Path, ...]:
-        """Save every image in one response's parts; returns the files that made.
+    def saved_since(self, count: int) -> tuple[SavedImage, ...]:
+        """The images saved since there were count of them: see images."""
+        return tuple(self._images[count:])
+
+    @property
+    def images(self) -> tuple[SavedImage, ...]:
+        """Every image saved so far, in order, the last of them perhaps in part.
+
+        Each has the files that were written for it: after a failure or an
+        interrupt, an image can be without the preview or the sidecar it
+        would have had.
+        """
+        return tuple(self._images)
+
+    def save_parts(self, parts: Iterable[types.Part] | None) -> None:
+        """Save every image in one response's parts, adding them to images.
 
         A response asked for as SVG holds the SVG followed by a flattened
         raster preview, and the pair shares one file number.
         """
-        saved_before = len(self._saved)
         # A raster that follows an SVG is its preview. That order is the only
         # one the API has been seen to use (December 2026); a raster that came
         # first would be saved as an image of its own.
-        previous_was_svg = False
+        awaiting_preview = False
         for data, mime_type in _returned_images(parts):
             is_svg = media_type(mime_type) == _SVG_MIME_TYPE
-            is_preview = previous_was_svg and not is_svg
-            previous_was_svg = is_svg
+            # What follows an SVG was its preview, empty or unreadable or not.
+            is_preview, awaiting_preview = awaiting_preview and not is_svg, False
+            if not data:
+                log.warning("Skipped a returned image that was empty.")
+                continue
             if is_svg:
-                file: tuple[str, bytes] | None = (SVG_SUFFIX, data)
-            else:
-                file = _file_for(data, mime_type, self._format, self._metadata)
+                self._save_image(SVG_SUFFIX, data)
+                awaiting_preview = True
+                continue
+            file = _file_for(data, mime_type, self._format, self._metadata)
             if file is None:
                 continue
-            if not is_preview:
-                self._count += 1
-            self._write(*file, note=" (SVG preview)" if is_preview else "")
-            if self._record is not None and not is_preview:
-                sidecar = self._create(SIDECAR_SUFFIX, sidecar_bytes(self._record))
-                log.info("Recorded: %s", sidecar)
-        return tuple(self._saved[saved_before:])
+            if is_preview:
+                self._images[-1] = replace(self._images[-1], preview=self._create(*file))
+                self._announce(self._images[-1].files[-1], " (SVG preview)")
+            else:
+                self._save_image(*file)
 
-    def _run(self) -> str:
-        """What this run's files are named, before their numbers."""
-        return self._name if self._attempt == 1 else f"{self._name}-{self._attempt}"
+    def _save_image(self, suffix: str, data: bytes) -> None:
+        """Write the next image, and its sidecar if the run keeps them."""
+        self._count += 1
+        self._images.append(SavedImage(self._create(suffix, data)))
+        self._announce(self._images[-1].path)
+        if self._sidecar is not None:
+            sidecar = self._create(SIDECAR_SUFFIX, self._sidecar)
+            self._images[-1] = replace(self._images[-1], sidecar=sidecar)
+            log.info("Recorded: %s", sidecar)
 
-    def _write(self, suffix: str, data: bytes, note: str = "") -> None:
-        """Write the current number's image with this suffix, and count it as saved."""
-        path = self._create(suffix, data)
-        self._saved.append(path)
-        log.info("Saved: %s%s", path, note, extra={SAVED_FILE: path})
+    def _announce(self, path: Path, note: str = "") -> None:
+        log.info("Saved: %s%s", path, note)
+        if self._on_saved is not None:
+            self._on_saved(path)
 
     def _create(self, suffix: str, data: bytes) -> Path:
         """Write the current number's file with this suffix; returns its path.
 
-        Before its first file, the run settles on a name no earlier run has
-        used: if one has the name already, having started in the same second
-        or been given the same name, this one's gains a suffix, -2, -3 and so
-        on. Every file is then created exclusively, so a run that takes the
-        same name at the same moment still cannot overwrite this one's files;
-        the loser of that race moves on to the next suffix.
-
-        A file that is not written in full is removed again, whether the
-        write failed or was interrupted, so that every file a run leaves
-        behind is a whole image.
+        The file is created exclusively: the run's name is its own, so one
+        that is there already was put there by something else, and is left
+        alone (FileExistsError). A file that is not written in full is
+        removed again, whether the write failed or was interrupted, so that
+        every file a run leaves behind is whole.
         """
-        if not self._saved:
-            while any(self._directory.glob(f"{glob.escape(self._run())}_*")):
-                self._attempt += 1
-        while True:
-            path = self._directory / f"{self._run()}_{self._count}{suffix}"
-            try:
-                new_file = path.open("xb")
-            except FileExistsError:
-                self._attempt += 1
-                continue
-            break
+        path = self._directory / f"{self._name}_{self._count}{suffix}"
+        new_file = path.open("xb")  # outside the handler: a file in the way is not ours to remove
         try:
+            # Closing is part of writing: it is when the last of the data goes to disk.
             with new_file:
                 new_file.write(data)
         except BaseException:  # an interrupt too; it is raised again

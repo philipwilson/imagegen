@@ -5,10 +5,13 @@ Anything else that escapes generate() is a bug and keeps its traceback.
 
 from .result import GenerationResult
 
-__all__ = ["CredentialsError", "GenerationError", "ImagegenError", "RequestError"]
-
-
-_NOTHING = GenerationResult(())
+__all__ = [
+    "CredentialsError",
+    "GenerationError",
+    "GenerationInterrupted",
+    "ImagegenError",
+    "RequestError",
+]
 
 
 class ImagegenError(Exception):
@@ -16,7 +19,16 @@ class ImagegenError(Exception):
 
 
 class RequestError(ImagegenError, ValueError):
-    """An option, an input file or the output directory cannot be used. Nothing was sent."""
+    """An option, an input file or the output directory cannot be used. Nothing was sent.
+
+    options names the options of ImageRequest at fault, when the error is
+    about some: one for a value that is wrong by itself, more for values that
+    are wrong together.
+    """
+
+    def __init__(self, message: str, options: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.options = options
 
 
 class CredentialsError(ImagegenError):
@@ -27,13 +39,24 @@ class GenerationError(ImagegenError):
     """A run failed once it was under way.
 
     The API refused or failed a request, the network failed, or a file could
-    not be written. result is what the run came to before that, as generate()
-    would have returned it: its files are the images saved, often none, and
-    its responses the ones received. If the failure came while a response was
-    being saved, the files that response did give are a last outcome of their
-    own, with what the model said. __cause__ is the underlying error.
+    not be written. result is what the run came to before that: every
+    response received, the last of them possibly saved only in part.
+    __cause__ is the underlying error.
     """
 
-    def __init__(self, message: str, result: GenerationResult = _NOTHING) -> None:
+    def __init__(self, message: str, result: GenerationResult | None = None) -> None:
         super().__init__(message)
+        self.result = GenerationResult() if result is None else result
+
+
+class GenerationInterrupted(KeyboardInterrupt):
+    """A run was interrupted (Ctrl-C) once it was under way.
+
+    It is a KeyboardInterrupt, so a caller that does nothing about it stops
+    as usual. result is what the run came to before the interrupt, as on
+    GenerationError.
+    """
+
+    def __init__(self, result: GenerationResult) -> None:
+        super().__init__()
         self.result = result

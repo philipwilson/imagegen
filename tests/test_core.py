@@ -1,5 +1,6 @@
 """generate() against a fake client: what is sent, what comes back, and how a run fails."""
 
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -447,6 +448,18 @@ def test_the_files_take_the_name_given(tmp_path, fake_api):
     assert [path.name for path in saved] == ["tabby_1.jpg", "tabby_2.jpg"]
     again = generate(ImageRequest("a cat"), tmp_path, name="tabby").files
     assert [path.name for path in again] == ["tabby-2_1.jpg"]
+
+
+def test_a_sidecar_records_the_request_beside_each_image(tmp_path, fake_api):
+    fake_api()
+    request = ImageRequest("a cat", model="pro", number=2)
+    saved = generate(request, tmp_path, name="tabby", sidecar=True).files
+    assert [path.name for path in saved] == ["tabby_1.jpg", "tabby_2.jpg"]
+    for path in saved:
+        record = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+        assert record == request.record()
+    assert generate_image("a cat", output_dir=tmp_path / "b", sidecar=True).files
+    assert len(list((tmp_path / "b").glob("*.json"))) == 1
 
 
 @pytest.mark.parametrize("name", ["", "cats/tabby", "/tmp/tabby", "..", "tabby/", 7])

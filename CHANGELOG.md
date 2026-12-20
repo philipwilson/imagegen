@@ -4,6 +4,12 @@
 
 ### Added
 
+- `--quiet` prints only the paths of the files saved, and `--json` one JSON document describing the run, so that a script can read the result. Progress lines are flushed as they are printed, so they keep their place among the warnings when piped.
+- `--sidecar` (`sidecar=True` in Python) writes a `.json` file beside each image with the prompt, the options and the names of the inputs. An image saved as the model returned it can now keep both its Content Credentials and a record of what made it. `gemini-imageinfo` shows a sidecar's contents for an image that has one.
+- `--like IMAGE` asks again for what made an image, reading its sidecar or what a PNG holds; anything on the command line replaces what is recorded.
+- `--sweep OPTION=VALUE,VALUE` runs the request once for each value, and for every combination when repeated, with each run's files named for its values.
+- A config file, `~/.config/gemini-imagegen/config.toml` or the one `GEMINI_IMAGEGEN_CONFIG` names, sets standing choices for the command line: the model, the output directory, sidecars and six more.
+- `--list-models` shows what each model can do.
 - `--name` (`name=` in Python) says what the files are called: `--name sunset` saves `sunset_1.jpg`. A name that is taken gains a suffix, so nothing is overwritten.
 - A prompt of `-` is read from standard input.
 - `--aspect-ratio`, `--thinking-level` and `--google-search` are accepted beside `--aspect`, `--thinking` and `--search`, matching the Python names.

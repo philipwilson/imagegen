@@ -26,6 +26,15 @@ def _no_real_credentials(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def config_home(monkeypatch, tmp_path_factory):
+    """Keep the developer's own config file out of the tests; returns where one would go."""
+    home = tmp_path_factory.mktemp("config")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    monkeypatch.delenv(cli.CONFIG_VARIABLE, raising=False)
+    return home / "gemini-imagegen" / "config.toml"
+
+
+@pytest.fixture(autouse=True)
 def _capture_progress(caplog):
     """Let caplog see the library's progress messages, which are logged at INFO."""
     caplog.set_level(logging.INFO, logger="gemini_imagegen")

@@ -157,6 +157,12 @@ A model that Google deprecates is removed from this table once its replacement i
 | `--format` | | Save each image as `png`, `webp` or `jpeg` (saved as `.jpg`), converting it unless it came in that format. Without it an image is saved as the model returned it (see Output files below). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files record the prompt and options |
 | `--output-dir` | `-o` | Directory to save the files in (default: `output/`). It is created, and checked for being writable, once credentials are found and before anything is sent. `--output` is an older name for the same option |
 | `--name` | | What to call the files: `--name sunset` saves `sunset_1.jpg`, `sunset_2.jpg` (see Output files below). Default: `gemini_<date>_<time>` |
+| `--sidecar` | | Record the prompt, the options and the names of the inputs in a `.json` file beside each image (see Records below). `--no-sidecar` turns off one the config file asked for |
+| `--like` | | Ask again for what made an image: `--like IMAGE` reads the prompt and options recorded with it, and anything else on the command line replaces what is recorded (see Records below) |
+| `--sweep` | | Run once for each value of an option: `--sweep model=pro,nb3`. Repeatable, for every combination (see Sweeps below) |
+| `--quiet` | `-q` | Print only the paths of the files saved, one to a line |
+| `--json` | | Print one JSON document when the run ends, and nothing else (see Scripting below) |
+| `--list-models` | | Show what each model can do, and exit |
 | `--image-size` | | Output size `1K`, `2K`, `4K` or `8K`, or with `nb3` custom pixel dimensions as `WIDTHxHEIGHT` (each side 512-2048, e.g. `1280x720`); these cannot be combined with `--aspect`. The sizes each model accepts are in the table above. |
 | `--thinking` | | Reasoning depth: `minimal`, `low`, `medium` or `high`. The levels each model accepts are in the table above. Also spelt `--thinking-level` |
 | `--search` | | Enable Google Search grounding for real-world/current facts (not `flash-lite`). Also spelt `--google-search` |
@@ -167,7 +173,37 @@ A model that Google deprecates is removed from this table once its replacement i
 
 The command exits with status 0 if it saved at least one file, 1 if the run failed or saved nothing (it then says `No image was saved.`), 2 if the request could not be sent as written (a mistake on the command line, an unusable input file or an output directory that cannot be written to) and 130 if interrupted. `python -m gemini_imagegen` runs the same command.
 
-The command first prints what the request asks for, then a line for each request as it is sent and each file as it is saved. When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request the API refuses because it is overloaded (HTTP 503) or because requests are coming too fast (429) is sent again after 2 seconds and, if need be, once more after another 8, each wait announced by a warning; any other refusal ends the run. A request that takes more than ten minutes fails.
+Without `--quiet` or `--json`, the command first prints what the request asks for, then a line for each request as it is sent and each file as it is saved. When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request the API refuses because it is overloaded (HTTP 503) or because requests are coming too fast (429) is sent again after 2 seconds and, if need be, once more after another 8, each wait announced by a warning; any other refusal ends the run. A request that takes more than ten minutes fails.
+
+### Scripting
+
+Standard output carries the progress of the run; warnings and errors always go to standard error. Two options make the output something a program can read:
+
+- `--quiet` prints only the paths of the files saved, one to a line: `gemini-imagegen -q "A tin robot" | xargs open`.
+- `--json` prints one JSON document when the run ends. Its `files` are the paths saved; `runs` has one entry for the request (one for each combination of a sweep), with that run's `files`, the values its `sweep` gave it, and its `responses`, each with its `files`, the `text` the model said and the `no_image_reason` if it held no image; `error` is the message of the error that ended the command, or `null`. It is printed for a run that failed too, with what was saved before the failure.
+
+### Sweeps
+
+`--sweep OPTION=VALUE,VALUE` sends the request once for each value, and several of them send it for every combination:
+
+```bash
+gemini-imagegen --sweep model=pro,nb3 --sweep temperature=0.5,1.5 --name boat "A paper boat"
+# boat_pro_0.5_1.jpg  boat_pro_1.5_1.jpg  boat_nb3_0.5_1.jpg  boat_nb3_1.5_1.jpg
+```
+
+`OPTION` is `model`, `aspect`, `format`, `image-size`, `thinking` or `temperature`. Each run's files are named for its values, after `--name` or after one `gemini_<date>_<time>` for the whole sweep. Every combination is checked before any request is sent, so one the model cannot do costs nothing. A run that fails ends the sweep.
+
+### Config file
+
+Standing choices go in `~/.config/gemini-imagegen/config.toml` (under `$XDG_CONFIG_HOME` if that is set), or in the file `GEMINI_IMAGEGEN_CONFIG` names:
+
+```toml
+model = "pro"
+output-dir = "~/Pictures/generated"
+sidecar = true
+```
+
+It can set `model`, `aspect`, `format`, `image-size`, `thinking`, `temperature`, `number`, `output-dir` and `sidecar`. An option's value is the one given on the command line, else the one `--like` finds recorded, else the config file's, else the default. The Python API reads no config file.
 
 ### Aspect ratios
 
@@ -227,6 +263,22 @@ So the two things a file can carry exclude each other: Google's credentials, or 
 
 A returned image that cannot be converted is saved as it came, with a warning.
 
+## Records
+
+An image saved as the model returned it holds no trace of the prompt that made it. `--sidecar` writes one beside it: `gemini_<date>_<time>_1.json` next to `gemini_<date>_<time>_1.jpg`, holding the entries listed below and, by name, the `inputs` and the `mask`. An SVG and its preview share one. The image itself is untouched, so it keeps its Content Credentials.
+
+`--like IMAGE` asks again for what made an image. It reads the image's sidecar or, if it has none, what a PNG saved with `--format png` holds, and uses that prompt and those options unless the command line gives others:
+
+```bash
+# The same request again
+gemini-imagegen --like output/gemini_20261219_123456_1.jpg
+
+# The same, but four images from pro
+gemini-imagegen --like output/gemini_20261219_123456_1.jpg --model pro -n 4
+```
+
+A PNG records no inputs, so a request that had some needs them given again with `-i`; a sidecar names them, as they were written on the command line. Neither records `--number` or `--format`.
+
 ## PNG Metadata
 
 Files saved with `--format png` record the options that produced them, as text entries. No other file does.
@@ -246,19 +298,19 @@ View them with:
 gemini-imageinfo output/gemini_20261219_123456_1.png
 ```
 
-It shows only the entries listed above, whatever else the file holds, and says that it found none for a file saved without `--format png`.
+It shows only the entries listed above, whatever else the file holds, and says that it found none for a file saved without `--format png`. For an image with a sidecar it shows what the sidecar holds, whatever the image's format.
 
 Or via Python:
 ```python
 from PIL import Image
 
-img = Image.open("output/gemini_20261219_123456_1.png")
-print(img.info)  # {'prompt': '...', 'model': '...', ...}
+with Image.open("output/gemini_20261219_123456_1.png") as img:
+    print(img.info)  # {'prompt': '...', 'model': '...', ...}
 ```
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", name=None, client=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
+`generate_image(prompt, *, output_dir="output", name=None, sidecar=False, client=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `RequestError`. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
 
 The package itself is the interface: import from `gemini_imagegen`, not from the modules inside it, which can change between releases.
 
@@ -321,6 +373,9 @@ logging.basicConfig(level=logging.INFO)
 result = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
 result = generate_image(inputs=["photo.jpg"], upscale=True, image_size="4K")  # no prompt
 result = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
+
+# Saved as it came, with the request recorded in a .json file beside it
+result = generate_image(prompt="A fox in fresh snow", name="fox", sidecar=True)
 
 # Converted to PNG with the options recorded in it, and exact pixel dimensions
 # (nb3; leave aspect_ratio unset)

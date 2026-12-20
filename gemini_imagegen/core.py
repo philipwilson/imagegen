@@ -141,7 +141,7 @@ def prepared(
     however many requests name it and whatever they use it as, so that all
     of them send the same bytes; the client is made, if none is given; and
     each request's name is claimed in output_dir, with room for the names of
-    as many images as it has requests (see OutputFiles). After the block the
+    as many images as it asks for (see OutputFiles). After the block the
     claims are given up and a client made here is closed.
 
     Raises RequestError and CredentialsError as generate() does.
@@ -220,7 +220,8 @@ def _output_files(
             request.output_format,
             request.metadata(),
             name=name,
-            expected=request.number,
+            # An upscale is one request that returns an image for each input.
+            expected=len(request.inputs) if request.upscale else request.number,
             record=record_of(request) if sidecar else None,
             on_saved=on_saved,
         )

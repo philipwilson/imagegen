@@ -748,3 +748,21 @@ def test_a_file_used_twice_in_one_request_is_read_once(tmp_path, fake_api, monke
     assert reads == [base, mask]
     _, edited, _, reference = calls[0]["contents"]
     assert edited.inline_data.data == reference.inline_data.data
+
+
+def test_an_upscale_needs_room_for_an_image_of_each_input(tmp_path, fake_api):
+    calls = fake_api()
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(png_bytes())
+    # One request, but an image and a sidecar for every input: NAME_1000.json is too long.
+    request = ImageRequest(inputs=[photo] * 1000, upscale=True, image_size="4K")
+    with pytest.raises(RequestError, match="Cannot write to the output directory"):
+        generate(request, tmp_path / "out", name="a" * 246, sidecar=True)
+    assert calls == []
+    assert list((tmp_path / "out").iterdir()) == []
+    generate(
+        ImageRequest(inputs=[photo] * 999, upscale=True, image_size="4K"),
+        tmp_path / "out",
+        name="a" * 246,
+    )
+    assert len(calls) == 1

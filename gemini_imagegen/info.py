@@ -1,6 +1,9 @@
-"""Display the options gemini-imagegen records in the PNG files it converts to.
+"""Display the options gemini-imagegen recorded with an image.
 
-Exit status: 0 if the file was read, 2 if it is missing or not an image.
+They are in the PNG files it converts to, and in the sidecar file beside an
+image saved with one.
+
+Exit status: 0 if the file was read, 2 if it is missing or cannot be read.
 """
 
 import argparse
@@ -8,11 +11,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from PIL import Image
-
 from . import __version__
-from ._images import UNREADABLE_IMAGE
-from .request import METADATA_KEYS
+from .errors import RequestError
+from .records import read_record
 
 __all__ = ["main"]
 
@@ -22,29 +23,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="gemini-imageinfo",
         description=(
-            "Display the prompt and options gemini-imagegen recorded in a PNG file "
-            "(one saved with --format png)"
+            "Display the prompt and options gemini-imagegen recorded with an image: in a "
+            "PNG file (one saved with --format png), or in the sidecar beside an image "
+            "saved with --sidecar"
         ),
     )
     parser.add_argument("--version", "-V", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("image", type=Path, help="Path to a PNG image file")
+    parser.add_argument("image", type=Path, help="Path to an image file, or to its sidecar")
     args = parser.parse_args(argv)
 
     try:
-        with Image.open(args.image) as img:
-            # Only what gemini-imagegen writes: a file can hold other text
-            # (the program that made it, a comment) and Pillow adds facts
-            # about the file itself (DPI, ICC profile).
-            metadata = {key: img.info[key] for key in METADATA_KEYS if key in img.info}
-    except FileNotFoundError:
-        return _unusable(f"File not found: {args.image}")
-    except UNREADABLE_IMAGE as e:
-        return _unusable(f"Cannot read {args.image} as an image: {e}")
+        record = read_record(args.image)
+    except RequestError as e:
+        return _unusable(str(e))
 
-    if not metadata:
+    if not record:
         print("No recorded options found.")
-    for key, value in metadata.items():
-        print(f"{key}: {value}")
+    for key, value in record.items():
+        shown = ", ".join(map(str, value)) if isinstance(value, list) else value
+        print(f"{key}: {shown}")
     return 0
 
 

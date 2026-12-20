@@ -17,7 +17,7 @@ The capability flags in `MODEL_SPECS` (`models.py`) and the local rejections in 
 
 ## Tests stay off the API
 
-The repo's `.env` holds a real key, and the CLI loads it. `tests/conftest.py` blocks `genai.Client` and the CLI's `.env` loading, so a test that stops raising fails instead of making a billed call. New tests that call `generate()` take the `fake_api` fixture, which installs a fake client.
+The repo's `.env` holds a real key, and the CLI loads it. `tests/conftest.py` blocks `genai.Client` and the CLI's `.env` loading, so a test that stops raising fails instead of making a billed call. New tests that call `generate()` take the `fake_api` fixture, which installs a fake client. The same file points the CLI at an empty config directory, so the developer's own config file cannot change a test; a test that wants one writes it at the path the `config_home` fixture returns.
 
 ## Changing things
 

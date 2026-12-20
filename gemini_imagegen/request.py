@@ -16,9 +16,12 @@ __all__ = [
     "CUSTOM_DIMENSION_MIN",
     "DEFAULT_ASPECT_RATIO",
     "METADATA_KEYS",
+    "RECORD_KEYS",
     "UPSCALE_IMAGE_SIZES",
     "ImageOptions",
     "ImageRequest",
+    "custom_dimensions_of",
+    "options_from_record",
 ]
 
 DEFAULT_ASPECT_RATIO = "1:1"
@@ -50,6 +53,8 @@ METADATA_KEYS = (
     "mask_edit",
     "upscale",
 )
+# The keys of ImageRequest.record(): those, and what a PNG's text leaves out.
+RECORD_KEYS = (*METADATA_KEYS, "inputs", "mask")
 
 
 class ImageOptions(TypedDict, total=False):
@@ -204,8 +209,7 @@ class ImageRequest:
     @property
     def custom_dimensions(self) -> tuple[int, int] | None:
         """(width, height) if image_size is a custom WIDTHxHEIGHT value, else None."""
-        match = _CUSTOM_DIMENSIONS.fullmatch(self.image_size or "")
-        return (int(match[1]), int(match[2])) if match else None
+        return custom_dimensions_of(self.image_size or "")
 
     @property
     def effective_aspect_ratio(self) -> str | None:
@@ -244,6 +248,75 @@ class ImageRequest:
             "upscale": "true" if self.upscale else None,
         }
         return {key: value for key, value in optional.items() if value is not None}
+
+    def record(self) -> dict[str, object]:
+        """metadata() and, by name, the inputs and the mask: what a sidecar file holds.
+
+        Its keys are among RECORD_KEYS; options_from_record() turns it back
+        into the options of a request.
+        """
+        record: dict[str, object] = dict(self.metadata())
+        if self.inputs:
+            record["inputs"] = [
+                item.url if isinstance(item, YouTubeVideo) else str(item.path)
+                for item in self.inputs
+            ]
+        if self.mask is not None:
+            record["mask"] = str(self.mask)
+        return record
+
+
+def custom_dimensions_of(image_size: str) -> tuple[int, int] | None:
+    """(width, height) if image_size is a custom WIDTHxHEIGHT value, in any case, else None."""
+    match = _CUSTOM_DIMENSIONS.fullmatch(image_size.lower())
+    return (int(match[1]), int(match[2])) if match else None
+
+
+# The options a record states as a word under a key of its own.
+_RECORDED_FLAGS = {
+    "google_search": ("google_search", "true"),
+    "transparent": ("background", "transparent"),
+    "svg": ("svg_preview", "true"),
+    "upscale": ("upscale", "true"),
+}
+
+
+def options_from_record(record: Mapping[str, object]) -> dict[str, object]:
+    """The options, prompt included, of the request that record was made from.
+
+    record is what ImageRequest.record() gave, or metadata() as a PNG holds
+    it, which names neither inputs nor mask. What it does not say is left
+    out, for the defaults to fill; number and output_format are never
+    recorded. The values are passed on as they are for ImageRequest to check,
+    but a model is named by its alias if it still has one.
+
+    Raises RequestError if the temperature is not a number.
+    """
+    options = {
+        key: record[key]
+        for key in ("prompt", "aspect_ratio", "image_size", "thinking_level", "inputs", "mask")
+        if key in record
+    }
+    # What is recorded is the ratio that was sent, so the default may be one
+    # nobody asked for. Leaving it out asks for the same image, except of a
+    # mask edit or an upscale, which keep their input's shape without one.
+    keeps_shape = any(key in record for key in ("mask", "mask_edit", "upscale"))
+    if options.get("aspect_ratio") == DEFAULT_ASPECT_RATIO and not keeps_shape:
+        del options["aspect_ratio"]
+    if "model" in record:
+        aliases = {spec.model_id: alias for alias, spec in MODEL_SPECS.items()}
+        options["model"] = aliases.get(str(record["model"]), record["model"])
+    if "temperature" in record:
+        try:
+            options["temperature"] = float(str(record["temperature"]))
+        except ValueError as e:
+            raise RequestError(
+                f"The recorded temperature is not a number: '{record['temperature']}'"
+            ) from e
+    for option, (key, word) in _RECORDED_FLAGS.items():
+        if record.get(key) == word:
+            options[option] = True
+    return options
 
 
 def _choose_from(choices: Iterable[str]) -> str:

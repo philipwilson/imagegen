@@ -1,7 +1,9 @@
 """The gemini-imagegen and gemini-imageinfo command lines."""
 
 import io
+import json
 import logging
+import re
 import shlex
 import subprocess
 import sys
@@ -9,10 +11,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from google.genai import types
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import (
+    MODEL_SPECS,
     CredentialsError,
     GenerationError,
     GenerationResult,
@@ -74,12 +78,14 @@ def test_options_become_a_request(generate, tmp_path):
         thinking_level="high",
         google_search=True,
     )
-    generate.assert_called_once_with(request, tmp_path, name=None)
+    generate.assert_called_once_with(request, tmp_path, name=None, sidecar=False)
 
 
 def test_defaults_match_the_librarys(generate):
     assert run(["A cat"]) == 0
-    generate.assert_called_once_with(ImageRequest("A cat"), Path("output"), name=None)
+    generate.assert_called_once_with(
+        ImageRequest("A cat"), Path("output"), name=None, sidecar=False
+    )
 
 
 def test_transparent_and_svg(generate):
@@ -266,6 +272,16 @@ def test_a_named_value_is_taken_in_any_case(generate, option, given, stored):
     assert stored in (request.model, request.output_format, request.thinking_level)
 
 
+@pytest.fixture
+def recorded_image(tmp_path, monkeypatch):
+    """The image the examples of --like name, with a sidecar, in the working directory."""
+    monkeypatch.chdir(tmp_path)
+    Path("output").mkdir()
+    record = ImageRequest("A fox in fresh snow", model="pro", temperature=0.7).record()
+    Path("output/gemini_20261219_123456_1.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.usefixtures("recorded_image")
 def test_every_example_in_the_help_is_a_request_that_can_be_sent(generate, tmp_path):
     examples = [
         line.split("%(prog)s", 1)[1]
@@ -362,12 +378,13 @@ _EXAMPLES = [
 
 
 @pytest.mark.parametrize("argv", _EXAMPLES, ids=" ".join)
+@pytest.mark.usefixtures("recorded_image")
 def test_every_example_in_the_help_and_the_readme_is_a_valid_request(generate, tmp_path, argv):
     prompt_file = tmp_path / "prompt.txt"
     prompt_file.write_text("A cat", encoding="utf-8")
     argv = [str(prompt_file) if arg == "prompt.txt" else arg for arg in argv]
     assert run(argv) == 0
-    generate.assert_called_once()
+    assert generate.called
 
 
 def test_there_are_examples_to_check():
@@ -483,3 +500,305 @@ def test_both_commands_report_the_version(command, capsys):
         command.main(["--version"])
     assert exit_.value.code == 0
     assert __version__ in capsys.readouterr().out
+
+
+# --- what is printed ---
+
+
+@pytest.mark.usefixtures("generate")
+def test_quiet_prints_only_the_paths_of_the_files(tmp_path, capsys):
+    assert run(["A cat", "--quiet"]) == 0
+    out, err = capsys.readouterr()
+    assert out == f"{tmp_path / 'gemini_1.png'}\n"
+    assert err == ""
+
+
+def test_quiet_still_warns_and_reports_errors(fake_api, tmp_path, capsys):
+    fake_api([response(), GenerationError("unused")])
+    assert run(["A cat", "-q", "-o", str(tmp_path)]) == cli.EXIT_FAILED
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "Warning: Response held no image" in err
+    assert "No image was saved." in err
+
+
+def test_json_prints_one_document(fake_api, tmp_path, capsys):
+    fake_api([response(types.Part(text="Here you are."), image_part()), response()])
+    assert run(["A cat", "--json", "-n", "2", "--format", "png", "-o", str(tmp_path)]) == 0
+    out, err = capsys.readouterr()
+    document = json.loads(out)
+    (saved,) = tmp_path.iterdir()
+    assert document == {
+        "files": [str(saved)],
+        "runs": [
+            {
+                "sweep": {},
+                "files": [str(saved)],
+                "responses": [
+                    {"files": [str(saved)], "text": ["Here you are."], "no_image_reason": None},
+                    {"files": [], "text": [], "no_image_reason": "the model gave no reason"},
+                ],
+            }
+        ],
+        "error": None,
+    }
+    assert "Warning: Response 2/2 held no image" in err
+
+
+def test_json_names_the_error_and_the_files_of_a_run_that_failed(fake_api, tmp_path, capsys):
+    fake_api([response(image_part()), OSError("connection reset")])
+    assert run(["A cat", "--json", "-n", "2", "-o", str(tmp_path)]) == cli.EXIT_FAILED
+    out, err = capsys.readouterr()
+    document = json.loads(out)
+    assert document["error"] == "connection reset"
+    assert document["files"] == [str(path) for path in tmp_path.iterdir()]
+    assert len(document["files"]) == 1
+    assert "Error generating image: connection reset" in err
+    assert "stopped early" not in err
+
+
+def test_json_reports_a_request_that_could_not_be_sent(capsys):
+    assert run(["A cat", "--json", "--model", "nope"]) == cli.EXIT_USAGE
+    out, err = capsys.readouterr()
+    document = json.loads(out)
+    assert document["files"] == document["runs"] == []
+    assert document["error"].startswith("Unknown model 'nope'")
+    assert err.startswith("Error: Unknown model 'nope'")
+
+
+def test_quiet_and_json_cannot_be_combined(capsys):
+    assert run(["A cat", "--quiet", "--json"]) == 2
+    assert "not allowed with" in capsys.readouterr().err
+
+
+def test_list_models_shows_what_each_model_can_do(capsys):
+    assert run(["--list-models"]) == 0
+    out = capsys.readouterr().out
+    for alias, spec in MODEL_SPECS.items():
+        assert f"{spec.name}, {spec.model_id}" in out
+        assert f"\n\n{alias}" in f"\n\n{out}"
+    assert "nb3 (default): Nano Banana 3" in out
+    assert "Image sizes: 1K, 2K, 4K, 8K, WIDTHxHEIGHT" in out
+    assert "Also supports: search, transparent, svg, custom dimensions, mask, upscale, video" in out
+    assert "flash-lite: Nano Banana 2 Lite" in out
+    assert "Also supports: video\n" in out
+
+
+# --- the config file ---
+
+
+def test_the_config_file_sets_defaults(generate, config_home):
+    config_home.parent.mkdir(parents=True)
+    config_home.write_text(
+        'model = "pro"\nimage_size = "2k"\noutput-dir = "~/pictures"\nsidecar = true\n'
+        "temperature = 1\nnumber = 2\n",
+        encoding="utf-8",
+    )
+    assert run(["A cat"]) == 0
+    request = sent(generate)
+    assert (request.model, request.image_size, request.temperature, request.number) == (
+        "pro",
+        "2K",
+        1,
+        2,
+    )
+    assert generate.call_args.args[1] == Path("~/pictures").expanduser()
+    assert generate.call_args.kwargs["sidecar"] is True
+
+
+def test_the_command_line_wins_over_the_config_file(generate, config_home):
+    config_home.parent.mkdir(parents=True)
+    config_home.write_text('model = "pro"\nsidecar = true\naspect = "16:9"\n', encoding="utf-8")
+    assert run(["A cat", "--model", "nb3", "--no-sidecar", "--image-size", "1280x720"]) == 0
+    request = sent(generate)
+    assert (request.model, request.image_size) == ("nb3", "1280x720")
+    # The size given says the shape, so the file's aspect ratio gives way.
+    assert request.aspect_ratio is None
+    assert generate.call_args.kwargs["sidecar"] is False
+
+
+def test_the_config_file_can_be_named_by_the_environment(generate, tmp_path, monkeypatch):
+    config = tmp_path / "mine.toml"
+    config.write_text('thinking-level = "low"\nmodel = "pro"\n', encoding="utf-8")
+    monkeypatch.setenv(cli.CONFIG_VARIABLE, str(config))
+    assert run(["A cat"]) == 0
+    assert sent(generate).thinking_level == "low"
+
+
+@pytest.mark.parametrize(
+    ("written", "message"),
+    [
+        ('prompt = "A cat"', "Unknown setting 'prompt' in the config file"),
+        ("model = ", "Cannot read the config file"),
+        ("output-dir = 3", "output-dir must be a path"),
+        ('sidecar = "yes"', "sidecar must be true or false"),
+        ("model = 3", "model must be a string, not int"),
+    ],
+)
+def test_a_config_file_that_cannot_be_used_is_a_usage_error(
+    generate, config_home, capsys, written, message
+):
+    config_home.parent.mkdir(parents=True)
+    config_home.write_text(written, encoding="utf-8")
+    assert run(["A cat"]) == cli.EXIT_USAGE
+    assert message in capsys.readouterr().err
+    generate.assert_not_called()
+
+
+@pytest.mark.usefixtures("generate")
+def test_a_config_file_that_is_named_must_be_there(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(cli.CONFIG_VARIABLE, str(tmp_path / "missing.toml"))
+    assert run(["A cat"]) == cli.EXIT_USAGE
+    assert "is not there" in capsys.readouterr().err
+
+
+# --- sweeps ---
+
+
+def test_a_sweep_runs_every_combination_under_a_name_that_says_which(generate, capsys):
+    argv = ["A cat", "--sweep", "model=pro,nb3", "--sweep", "aspect=16:9, 1:1", "--name", "cat"]
+    assert run(argv) == 0
+    runs = [
+        (call.args[0].model, call.args[0].aspect_ratio, call.kwargs["name"])
+        for call in generate.call_args_list
+    ]
+    assert runs == [
+        ("pro", "16:9", "cat_pro_16-9"),
+        ("pro", "1:1", "cat_pro_1-1"),
+        ("nb3", "16:9", "cat_nb3_16-9"),
+        ("nb3", "1:1", "cat_nb3_1-1"),
+    ]
+    out = capsys.readouterr().out
+    assert "Sweep 3/4: model=nb3, aspect=16:9" in out
+    assert "Saved 4 files" in out
+
+
+def test_a_sweep_without_a_name_shares_one_timed_name(generate):
+    assert run(["A cat", "--sweep", "temperature=0.5,1.5"]) == 0
+    names = [call.kwargs["name"] for call in generate.call_args_list]
+    assert [call.args[0].temperature for call in generate.call_args_list] == [0.5, 1.5]
+    assert re.fullmatch(r"gemini_\d{8}_\d{6}_0\.5", names[0])
+    assert names[1] == names[0].removesuffix("0.5") + "1.5"
+
+
+def test_nothing_of_a_sweep_is_sent_if_one_combination_cannot_be(generate, capsys):
+    assert run(["A cat", "--sweep", "model=nb3,pro", "--image-size", "8K"]) == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "Image size '8K' is not supported by 'pro'" in err
+    assert "(in the sweep: model=pro)" in err
+    generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("sweeps", "message"),
+    [
+        (["model"], "--sweep takes OPTION=VALUE,VALUE, not 'model'"),
+        (["model=pro,,nb3"], "--sweep takes OPTION=VALUE,VALUE"),
+        (["number=1,2"], "OPTION is one of: model, aspect"),
+        (["aspect=1:1", "aspect-ratio=16:9"], "--sweep was given 'aspect-ratio' twice"),
+        (["temperature=warm,hot"], "A temperature in --sweep must be a number, not 'warm'"),
+    ],
+)
+def test_a_sweep_that_is_not_written_right_is_a_usage_error(generate, capsys, sweeps, message):
+    argv = ["A cat", *(word for sweep in sweeps for word in ("--sweep", sweep))]
+    assert run(argv) == cli.EXIT_USAGE
+    assert message in capsys.readouterr().err
+    generate.assert_not_called()
+
+
+def test_a_sweep_that_fails_keeps_what_the_earlier_runs_saved(fake_api, tmp_path, capsys):
+    fake_api([response(image_part()), OSError("connection reset")])
+    argv = ["A cat", "--sweep", "model=pro,nb3", "--name", "cat", "--json", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_FAILED
+    document = json.loads(capsys.readouterr().out)
+    assert [Path(path).name for path in document["files"]] == ["cat_pro_1.png"]
+    assert [run_["sweep"] for run_ in document["runs"]] == [{"model": "pro"}, {"model": "nb3"}]
+    assert document["error"] == "connection reset"
+
+
+# --- sidecars, and asking again ---
+
+
+def test_a_sidecar_is_written_beside_each_image_and_shown_by_imageinfo(fake_api, tmp_path, capsys):
+    fake_api()
+    photo = tmp_path / "photo.jpg"
+    Image.new("RGB", (8, 8)).save(photo)
+    out_dir = tmp_path / "out"
+    argv = ["Add snow", "-i", str(photo), "--model", "pro", "--sidecar", "--name", "snow"]
+    assert run([*argv, "-o", str(out_dir)]) == 0
+    assert sorted(path.name for path in out_dir.iterdir()) == ["snow_1.jpg", "snow_1.json"]
+    out = capsys.readouterr().out
+    assert f"Recorded: {out_dir / 'snow_1.json'}" in out
+    assert "Saved 1 file\n" in out
+    assert info.main([str(out_dir / "snow_1.jpg")]) == 0
+    shown = capsys.readouterr().out
+    assert "prompt: Add snow\n" in shown
+    assert f"inputs: {photo}\n" in shown
+
+
+def test_like_asks_again_for_what_a_sidecar_records(generate, tmp_path):
+    original = ImageRequest(
+        "Add snow",
+        model="pro",
+        inputs=["photo.jpg", "notes.pdf"],
+        temperature=0.5,
+        image_size="2K",
+        thinking_level="low",
+        google_search=True,
+        aspect_ratio="4:3",
+    )
+    sidecar = tmp_path / "snow_1.json"
+    sidecar.write_text(json.dumps(original.record()), encoding="utf-8")
+    assert run(["--like", str(tmp_path / "snow_1.jpg")]) == 0
+    assert sent(generate) == original
+
+
+def test_what_the_command_line_gives_replaces_what_is_recorded(generate, tmp_path):
+    record = ImageRequest("Add snow", model="pro", aspect_ratio="4:3", inputs=["a.png"]).record()
+    sidecar = tmp_path / "snow_1.json"
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+    argv = ["--like", str(sidecar), "Add rain", "--model", "nb3", "--image-size", "1280x720"]
+    assert run([*argv, "-i", "b.png", "-n", "2"]) == 0
+    assert sent(generate) == ImageRequest(
+        "Add rain", model="nb3", image_size="1280x720", inputs=["b.png"], number=2
+    )
+
+
+def test_an_aspect_ratio_given_replaces_a_recorded_custom_size(generate, tmp_path):
+    sidecar = tmp_path / "thumb_1.json"
+    record = ImageRequest("A rocket", image_size="1280x720").record()
+    sidecar.write_text(json.dumps(record), encoding="utf-8")
+    assert run(["--like", str(sidecar), "--aspect", "16:9"]) == 0
+    assert sent(generate) == ImageRequest("A rocket", aspect_ratio="16:9")
+
+
+def test_like_reads_the_options_a_png_holds(generate, tmp_path):
+    image = tmp_path / "saved.png"
+    pnginfo = PngInfo()
+    for key, value in ImageRequest("A logo", transparent=True, temperature=1.5).metadata().items():
+        pnginfo.add_text(key, value)
+    Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
+    assert run(["--like", str(image)]) == 0
+    assert sent(generate) == ImageRequest("A logo", transparent=True, temperature=1.5)
+
+
+def test_like_needs_something_recorded(generate, tmp_path, capsys):
+    image = tmp_path / "plain.png"
+    Image.new("RGB", (4, 4)).save(image)
+    assert run(["--like", str(image)]) == cli.EXIT_USAGE
+    assert f"No recorded options found for {image}" in capsys.readouterr().err
+    assert run(["--like", str(tmp_path / "missing.png")]) == cli.EXIT_USAGE
+    assert "File not found" in capsys.readouterr().err
+    generate.assert_not_called()
+
+
+def test_like_will_not_repeat_a_mask_edit_without_its_files(generate, tmp_path, capsys):
+    image = tmp_path / "edited.png"
+    pnginfo = PngInfo()
+    pnginfo.add_text("prompt", "Add a balloon")
+    pnginfo.add_text("mask_edit", "true")
+    Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
+    assert run(["--like", str(image)]) == cli.EXIT_USAGE
+    assert "was a mask edit" in capsys.readouterr().err
+    assert run(["--like", str(image), "-i", "photo.jpg", "--mask", "sky.png"]) == 0
+    assert sent(generate).mask == Path("sky.png")

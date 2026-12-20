@@ -13,8 +13,9 @@ from PIL import Image
 
 from ._images import UNREADABLE_IMAGE
 from .formats import FALLBACK_FORMAT, Format, format_named, format_of, media_type
+from .records import SIDECAR_SUFFIX, sidecar_bytes
 
-__all__ = ["SVG_SUFFIX", "OutputFiles"]
+__all__ = ["SVG_SUFFIX", "OutputFiles", "timed_name"]
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +85,11 @@ def _converted(data: bytes, target: Format, metadata: Mapping[str, str]) -> tupl
         return f".{target.extension}", target.encode(image, metadata)
 
 
+def timed_name(started: datetime | None = None) -> str:
+    """What a run's files are named if no name is given: for the time started, or now."""
+    return f"gemini_{(started or datetime.now()).strftime('%Y%m%d_%H%M%S')}"
+
+
 class OutputFiles:
     """The files one run writes: it names them, numbers them and never overwrites one.
 
@@ -92,13 +98,16 @@ class OutputFiles:
     raises OSError if that fails.
 
     Files are named <name>_<number>.<extension>. Left out, name is
-    gemini_<time>, the time being when the run started: started, or now if
-    that is left out too. saved holds each path as soon as it is written, so
+    timed_name(started). saved holds each path as soon as it is written, so
     it stays accurate if a later response fails.
 
     output_format is one of OUTPUT_FORMATS to convert every image to, or None
     to save each one as the model returned it; metadata is what a format that
     records the request's options is given to record.
+
+    record, if given, is written beside each image as a sidecar file,
+    <name>_<number>.json; an SVG and its preview share one. Sidecars are not
+    among saved, which holds the images.
     """
 
     def __init__(
@@ -108,6 +117,7 @@ class OutputFiles:
         metadata: Mapping[str, str],
         *,
         name: str | None = None,
+        record: Mapping[str, object] | None = None,
         started: datetime | None = None,
     ) -> None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -117,9 +127,8 @@ class OutputFiles:
         self._directory = directory
         self._format = output_format
         self._metadata = metadata
-        if name is None:
-            name = f"gemini_{(started or datetime.now()).strftime('%Y%m%d_%H%M%S')}"
-        self._name = name
+        self._name = timed_name(started) if name is None else name
+        self._record = record
         self._attempt = 1
         self._count = 0
 
@@ -152,6 +161,9 @@ class OutputFiles:
             if not is_preview:
                 self._count += 1
             self._write(*file, note=" (SVG preview)" if is_preview else "")
+            if self._record is not None and not is_preview:
+                sidecar = self._create(SIDECAR_SUFFIX, sidecar_bytes(self._record))
+                log.info("Recorded: %s", sidecar)
         return tuple(self._saved[saved_before:])
 
     def _run(self) -> str:
@@ -159,7 +171,13 @@ class OutputFiles:
         return self._name if self._attempt == 1 else f"{self._name}-{self._attempt}"
 
     def _write(self, suffix: str, data: bytes, note: str = "") -> None:
-        """Write the current number's file with this suffix, and record it.
+        """Write the current number's image with this suffix, and count it as saved."""
+        path = self._create(suffix, data)
+        self._saved.append(path)
+        log.info("Saved: %s%s", path, note)
+
+    def _create(self, suffix: str, data: bytes) -> Path:
+        """Write the current number's file with this suffix; returns its path.
 
         Before its first file, the run settles on a name no earlier run has
         used: if one has the name already, having started in the same second
@@ -189,5 +207,4 @@ class OutputFiles:
         except BaseException:  # an interrupt too; it is raised again
             path.unlink(missing_ok=True)
             raise
-        self._saved.append(path)
-        log.info("Saved: %s%s", path, note)
+        return path

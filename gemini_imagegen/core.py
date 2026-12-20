@@ -3,8 +3,9 @@
 generate() sends an ImageRequest; generate_image() builds the request from
 keyword arguments first. The rest lives in models.py (the MODEL_SPECS table),
 request.py (ImageRequest and its checks), inputs.py (the inputs, classified
-by name), formats.py (the output formats and their encoders), parts.py (reading the input
-files), client.py (authentication), output.py (saving the images), result.py
+by name), formats.py (the output formats and their encoders), parts.py
+(reading the input files), client.py (authentication), output.py (saving the
+images), records.py (the record of a request kept with its images), result.py
 (what a run returns) and errors.py (what all of them raise).
 
 The first four know the rules and touch neither a file nor the network; the
@@ -15,6 +16,7 @@ nothing is printed.
 """
 
 import logging
+from collections.abc import Mapping
 from contextlib import ExitStack, closing
 from pathlib import Path
 from time import sleep
@@ -61,6 +63,7 @@ def generate(
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     *,
     name: str | None = None,
+    sidecar: bool = False,
     client: genai.Client | None = None,
 ) -> GenerationResult:
     """Send request and save the images it returns into output_dir.
@@ -69,6 +72,12 @@ def generate(
     'sunset' gives sunset_1.jpg, sunset_2.jpg. Left out, they are named for
     the time the run started. No file is overwritten either way: a name that
     is taken gains a suffix (sunset-2_1.jpg).
+
+    With sidecar, request.record() is written beside each image as a JSON
+    file of the same name (sunset_1.json): the prompt and options, and the
+    names of the inputs. It is how an image saved as the model returned it
+    keeps a record of what made it. The sidecars are not among the result's
+    files.
 
     client is the genai client to send it with, for a caller that has one or
     sends many requests. Left out, one is created from the environment (see
@@ -93,7 +102,8 @@ def generate(
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closing(create_client()))
-        files = _output_files(request, Path(output_dir), name)
+        record = request.record() if sidecar else None
+        files = _output_files(request, Path(output_dir), name, record)
         return _send(request, contents, client, files)
 
 
@@ -102,16 +112,18 @@ def generate_image(
     *,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     name: str | None = None,
+    sidecar: bool = False,
     client: genai.Client | None = None,
     **options: Unpack[ImageOptions],
 ) -> GenerationResult:
     """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
 
-    name and client are passed on to generate() too. options are the fields
+    name, sidecar and client are passed on to generate() too. options are the fields
     of ImageRequest, which documents them. Raises RequestError if one is not
     a field or is invalid for the model, and whatever generate() raises.
     """
-    return generate(ImageRequest(prompt, **options), output_dir, name=name, client=client)
+    request = ImageRequest(prompt, **options)
+    return generate(request, output_dir, name=name, sidecar=sidecar, client=client)
 
 
 def _check_name(name: object) -> None:
@@ -127,14 +139,18 @@ def _check_name(name: object) -> None:
         )
 
 
-def _output_files(request: ImageRequest, directory: Path, name: str | None) -> OutputFiles:
+def _output_files(
+    request: ImageRequest, directory: Path, name: str | None, record: Mapping[str, object] | None
+) -> OutputFiles:
     """Where the run's images go, once the directory is known to take them.
 
     Raises RequestError if it does not, so that an image is not generated
     only to have nowhere to go.
     """
     try:
-        return OutputFiles(directory, request.output_format, request.metadata(), name=name)
+        return OutputFiles(
+            directory, request.output_format, request.metadata(), name=name, record=record
+        )
     except OSError as e:
         raise RequestError(
             f"Cannot write to the output directory {directory}: {e.strerror or e}"

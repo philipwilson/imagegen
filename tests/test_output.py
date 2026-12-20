@@ -1,6 +1,7 @@
 """OutputFiles: which parts of a response are saved, in what format, under what names."""
 
 import io
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -277,6 +278,20 @@ def test_files_take_the_name_they_are_given(tmp_path):
     files = OutputFiles(tmp_path, None, {}, name="tabby")
     files.save_parts([jpeg_part(), svg_part(), image_part()])
     assert [p.name for p in files.saved] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
+
+
+def test_a_sidecar_is_written_for_each_number_and_is_not_among_the_images(tmp_path):
+    files = OutputFiles(tmp_path, None, {}, name="tabby", record={"prompt": "a cat", "inputs": []})
+    saved = files.save_parts([jpeg_part(), svg_part(), image_part()])
+    assert [p.name for p in saved] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
+    sidecars = sorted(tmp_path.glob("*.json"))
+    assert [p.name for p in sidecars] == ["tabby_1.json", "tabby_2.json"]
+    assert json.loads(sidecars[0].read_text(encoding="utf-8")) == {"prompt": "a cat", "inputs": []}
+
+
+def test_no_sidecar_is_written_unless_a_record_is_given(tmp_path):
+    OutputFiles(tmp_path, None, {"prompt": "a cat"}).save_parts([jpeg_part()])
+    assert list(tmp_path.glob("*.json")) == []
 
 
 def test_a_name_that_is_taken_gains_a_suffix(tmp_path):

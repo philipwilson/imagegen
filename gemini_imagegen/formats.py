@@ -88,6 +88,10 @@ class Format(NamedTuple):
     extension: str
     encode: Callable[[Image.Image, Mapping[str, str]], bytes]
     holds: Callable[[bytes], bool]  # whether data starts as a file in it does
+    # What a file in it is sent to the API as, untouched, when it is an input;
+    # None for a format that is only written. Said for each format, so that
+    # adding one to save in does not start sending it.
+    input_mime_type: str | None = None
     has_alpha: bool = True  # can hold a transparent image
     max_side: int | None = None  # the longest side it can encode, if limited
     embeds_metadata: bool = False  # the encoder writes the request's metadata
@@ -107,9 +111,18 @@ class Format(NamedTuple):
 _FORMATS = {
     known.name: known
     for known in (
-        Format("png", "png", _encode_png, _starts(b"\x89PNG\r\n\x1a\n"), embeds_metadata=True),
-        Format("webp", "webp", _encode_webp, _is_webp, max_side=_WEBP_MAX_SIDE),
-        Format("jpeg", "jpg", _encode_jpeg, _starts(b"\xff\xd8\xff"), has_alpha=False),
+        Format(
+            "png",
+            "png",
+            _encode_png,
+            _starts(b"\x89PNG\r\n\x1a\n"),
+            "image/png",
+            embeds_metadata=True,
+        ),
+        Format("webp", "webp", _encode_webp, _is_webp, "image/webp", max_side=_WEBP_MAX_SIDE),
+        Format(
+            "jpeg", "jpg", _encode_jpeg, _starts(b"\xff\xd8\xff"), "image/jpeg", has_alpha=False
+        ),
     )
 }
 OUTPUT_FORMATS = tuple(_FORMATS)

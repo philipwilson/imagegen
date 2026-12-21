@@ -908,11 +908,11 @@ def test_a_raster_after_an_svg_is_its_preview_whatever_it_is_called(tmp_path):
     assert len(list(tmp_path.glob("*.json"))) == 1
 
 
-def test_an_on_saved_that_is_owed_ends_the_run_when_it_fails(tmp_path):
+def test_what_on_saved_raises_is_for_whoever_passed_it(tmp_path):
     def told(_path: Path) -> None:
         raise LookupError("nowhere to say so")
 
-    files = OutputFiles(tmp_path, None, {}, name="tabby", on_saved=told, on_saved_is_owed=True)
+    files = OutputFiles(tmp_path, None, {}, name="tabby", on_saved=told)
     with pytest.raises(LookupError):
         files.save_images(returned_images([jpeg_part(), jpeg_part()]))
     assert [image.path.name for image in files.images] == ["tabby_1.jpg"]

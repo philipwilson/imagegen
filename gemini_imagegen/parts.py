@@ -10,6 +10,7 @@ from PIL import Image, UnidentifiedImageError
 
 from ._images import UNREADABLE_IMAGE, in_png_mode, upright
 from .errors import RequestError
+from .formats import format_holding
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
 
 __all__ = ["Reader", "input_part", "mask_edit_parts", "reading_once"]
@@ -28,11 +29,9 @@ _PDF_MIME_TYPE = "application/pdf"
 # picture (all verified December 2026). Any other image Pillow can read is
 # converted to PNG.
 #
-# Each is known by how the file starts and is not opened, so no limit of
-# Pillow's is put on a file that is sent untouched; what is wrong with one is
-# for the API to say.
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_JPEG_SIGNATURE = b"\xff\xd8\xff"
+# Each is known by how the file starts (see formats.format_holding) and is
+# not opened, so no limit of Pillow's is put on a file that is sent untouched;
+# what is wrong with one is for the API to say.
 # HEIF photos, the iPhone's format, are also sent as they are: the Gemini API
 # reads them (image/heic verified December 2026) and Pillow does not. They are
 # known by the brand in the file's header.
@@ -195,12 +194,9 @@ def _sent_image(path: Path, read: Reader) -> tuple[bytes, str]:
 
 def _passthrough_mime_type(data: bytes) -> str | None:
     """The MIME type of a file that is sent as it is, going by how it starts; else None."""
-    if data.startswith(_PNG_SIGNATURE):
-        return "image/png"
-    if data.startswith(_JPEG_SIGNATURE):
-        return "image/jpeg"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
+    known = format_holding(data)
+    if known is not None:
+        return known.input_mime_type
     if data[4:8] == b"ftyp":
         return _HEIF_MIME_TYPES.get(data[8:12])
     return None

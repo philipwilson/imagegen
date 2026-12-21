@@ -203,9 +203,9 @@ def _run(arguments: Sequence[str]) -> int:
                     [(run.request, run.name) for run in plan.runs],
                     plan.output_dir,
                     sidecar=plan.sidecar,
+                    # The paths are what --quiet is for: one that cannot be printed ends
+                    # the run, as whatever this function raises does.
                     on_saved=_print_path_in(plan.output_dir) if quiet else None,
-                    # The paths are what --quiet is for: one that cannot be printed ends the run.
-                    on_saved_is_owed=quiet,
                 )
             )
             for number, (run, prepared_run) in enumerate(

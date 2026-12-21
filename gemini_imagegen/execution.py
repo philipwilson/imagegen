@@ -87,15 +87,13 @@ def prepared(
     sidecar: bool = False,
     client: genai.Client | None = None,
     on_saved: Callable[[Path], None] | None = None,
-    on_saved_is_owed: bool = False,
 ) -> Iterator[tuple[PreparedRun, ...]]:
     """Several requests made ready to send, each with its files' name.
 
     The send() of each sends its request as generate() does, and returns or
     raises what generate() does once something is sent. The other arguments
-    are generate()'s, but for on_saved_is_owed: with it, what on_saved raises
-    ends the run as any bug would, where generate() only warns of it. It is
-    for a caller whose run is for the telling (see OutputFiles).
+    are generate()'s, but that what on_saved raises is not caught here: it
+    ends the run as any bug would. generate() passes one that only warns.
 
     What can be known to fail is known before the block starts, and so
     before anything is sent. In order: every input file is read, once
@@ -143,9 +141,7 @@ def prepared(
 
         runs = []
         for (request, name), content in zip(requests, contents, strict=True):
-            files = stack.enter_context(
-                _output_files(request, directory, name, sidecar, on_saved, on_saved_is_owed)
-            )
+            files = stack.enter_context(_output_files(request, directory, name, sidecar, on_saved))
             runs.append(PreparedRun(request, partial(send, request, content, files)))
         try:
             yield tuple(runs)
@@ -159,7 +155,6 @@ def _output_files(
     name: str | None,
     sidecar: bool,
     on_saved: Callable[[Path], None] | None,
-    on_saved_is_owed: bool,
 ) -> OutputFiles:
     """Where the run's images go, once the directory is known to take them.
 
@@ -176,7 +171,6 @@ def _output_files(
             expected=len(request.inputs) if request.upscale else request.number,
             record=record_of(request) if sidecar else None,
             on_saved=on_saved,
-            on_saved_is_owed=on_saved_is_owed,
         )
     except OSError as e:
         raise RequestError(

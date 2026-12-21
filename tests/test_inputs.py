@@ -6,8 +6,8 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
-from gemini_imagegen import ImageRequest, RequestError, generate
-from tests.helpers import fake_client, mask_files
+from gemini_imagegen import ImageRequest, RequestError, formats, generate, parts
+from tests.helpers import fake_client, mask_files, png_bytes
 
 
 def sent(tmp_path, *args, **kwargs):
@@ -297,3 +297,27 @@ def test_mask_that_does_not_fit_its_base_image_rejected(tmp_path, kwargs, messag
     base, mask = mask_files(tmp_path, **kwargs)
     with pytest.raises(RequestError, match=message):
         sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+
+
+SAMPLES = {
+    "a PNG": (png_bytes(), "png", "image/png"),
+    "a JPEG": (b"\xff\xd8\xff\xe0" + bytes(16), "jpeg", "image/jpeg"),
+    "a WebP": (b"RIFF\x10\x00\x00\x00WEBPVP8 ", "webp", "image/webp"),
+    "a HEIC photo": (b"\x00\x00\x00\x18ftypheic" + bytes(8), None, "image/heic"),
+    "a signature cut short": (b"\x89PNG\r\n", None, None),
+    "a TIFF": (b"II*\x00" + bytes(16), None, None),
+}
+
+
+@pytest.mark.parametrize("sample", SAMPLES)
+def test_a_file_is_known_the_same_way_whether_it_is_sent_or_saved(sample):
+    data, saved_as, sent_as = SAMPLES[sample]
+    known = formats.format_holding(data)
+    assert (known.name if known else None) == saved_as
+    assert parts._passthrough_mime_type(data) == sent_as
+
+
+def test_a_format_that_is_only_written_is_not_sent_as_it_is(monkeypatch):
+    only_written = formats.format_named("png")._replace(input_mime_type=None)
+    monkeypatch.setitem(formats._FORMATS, "png", only_written)
+    assert parts._passthrough_mime_type(png_bytes()) is None

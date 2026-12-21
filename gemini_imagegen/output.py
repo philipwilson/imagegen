@@ -301,10 +301,9 @@ class OutputFiles:
     written beside each image as a sidecar, <name>_<number>.json; an SVG and
     its preview share one. on_saved is called with the path of each image
     file, previews included, once it and its sidecar are written: a caller
-    told of an image finds the whole of it there. It is told and no more:
-    an Exception it raises is warned about, and the run goes on. Unless
-    on_saved_is_owed, for a caller whose run is for the telling, as the
-    command line's is with --quiet: what it raises then ends the run.
+    told of an image finds the whole of it there. What it raises is raised
+    here: what a failure to tell someone should cost is for the caller to
+    say, by what it passes.
 
     Where directory is, if it is a relative path, is settled as the object
     is built: every file is written and removed there, wherever the working
@@ -323,7 +322,6 @@ class OutputFiles:
         record: Mapping[str, object] | None = None,
         started: datetime | None = None,
         on_saved: Callable[[Path], None] | None = None,
-        on_saved_is_owed: bool = False,
     ) -> None:
         self._shown = directory
         self._directory = directory.absolute()
@@ -332,7 +330,6 @@ class OutputFiles:
         self._metadata = metadata
         self._sidecar = None if record is None else sidecar_bytes(record)
         self._on_saved = on_saved
-        self._on_saved_is_owed = on_saved_is_owed
         self._responses: list[ResponseImages] = []
         self._count = 0
         self._claim: Path | None
@@ -531,19 +528,9 @@ class OutputFiles:
         """Say that the current number's file with this suffix is saved."""
         file_name = f"{self._name}_{self._count}{suffix}"
         log.info("Saved: %s%s", self._shown / file_name, note)
-        if self._on_saved is None:
-            return
-        # Where the file is, whatever the working directory is by now.
-        path = self._directory / file_name
-        if self._on_saved_is_owed:
-            self._on_saved(path)
-            return
-        try:
-            self._on_saved(path)
-        except Exception as e:  # the caller's own code: whatever it raises
-            # The file is saved whatever became of telling someone, and the
-            # rest of the run is still owed. An interrupt is not caught.
-            log.warning("on_saved failed for %s: %r.", path, e, exc_info=True)
+        if self._on_saved is not None:
+            # Where the file is, whatever the working directory is by now.
+            self._on_saved(self._directory / file_name)
 
     def _create(self, suffix: str, data: bytes) -> Path:
         """Write the current number's file with this suffix; returns its path.

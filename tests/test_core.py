@@ -455,7 +455,11 @@ def test_a_sidecar_records_the_request_beside_each_image(tmp_path, fake_api):
     assert [path.name for path in saved] == ["tabby_1.jpg", "tabby_2.jpg"]
     for path in saved:
         record = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-        assert record == record_of(request)
+        image = record.pop("image")
+        assert {**record, "image": None} == record_of(request)
+        # Each says which file it was written for.
+        assert (image["file"], image["bytes"]) == (path.name, path.stat().st_size)
+        assert (image["position"], image["returned"], image["source"]) == (1, 1, None)
     assert generate_image("a cat", output_dir=tmp_path / "b", sidecar=True).files
     assert len(list((tmp_path / "b").glob("*.json"))) == 1
 

@@ -4,10 +4,15 @@ A sidecar, the JSON file beside an image saved with one, holds every option
 of the request, so that the request can be made again. Its layout is written
 out here, field by field: it is a file format, and outlives the code.
 
+A sidecar also says which file it was written for and where that image
+stood in its response, so that the record of one image is not taken for
+another's.
+
 A PNG this package converts to holds, in its text, what was sent; it says
 how many inputs there were and not which.
 """
 
+import hashlib
 import json
 import stat
 from collections.abc import Mapping
@@ -27,16 +32,24 @@ __all__ = [
     "RECORD_VERSION",
     "SIDECAR_SUFFIX",
     "Record",
+    "RecordedFile",
+    "RecordedImage",
+    "image_entry",
     "read_record",
     "record_of",
     "sidecar_bytes",
     "sidecar_of",
+    "with_image",
 ]
 
 # What marks a JSON file as a sidecar, and which layout it has. A change to
 # the layout that an older reader would get wrong takes the next number.
 RECORD_FORMAT = "gemini-imagegen-record"
-RECORD_VERSION = 1
+#
+# Version 1 holds the request alone. Version 2 adds "image": the file the
+# sidecar was written for, or null in a record of no file in particular.
+RECORD_VERSION = 2
+_READABLE_VERSIONS = (1, 2)
 SIDECAR_SUFFIX = ".json"
 # The options a sidecar holds as they are given to ImageRequest. It also
 # holds the model, the inputs and the mask, each in a form of its own, and
@@ -53,7 +66,10 @@ _PLAIN_OPTIONS = (
     "svg",
     "upscale",
 )
-_KEYS = frozenset({"format", "version", "model", "model_id", "inputs", "mask", *_PLAIN_OPTIONS})
+_KEYS_OF_VERSION_1 = frozenset(
+    {"format", "version", "model", "model_id", "inputs", "mask", *_PLAIN_OPTIONS}
+)
+_KEYS = {1: _KEYS_OF_VERSION_1, 2: _KEYS_OF_VERSION_1 | {"image"}}
 # The options a PNG's text states as a word under a key of its own.
 _FLAGS_IN_TEXT = {
     "google_search": ("google_search", "true"),
@@ -61,6 +77,45 @@ _FLAGS_IN_TEXT = {
     "svg": ("svg_preview", "true"),
     "upscale": ("upscale", "true"),
 }
+
+
+@dataclass(frozen=True)
+class RecordedFile:
+    """A file as a sidecar knows it: by its name when written, its size and its SHA-256."""
+
+    name: str
+    size: int
+    sha256: str
+
+    def holds(self, data: bytes) -> bool:
+        """Whether data is this file as it was saved, whatever it is called now."""
+        return len(data) == self.size and hashlib.sha256(data).hexdigest() == self.sha256
+
+
+@dataclass(frozen=True)
+class RecordedImage:
+    """What a sidecar says of the image it was written for.
+
+    Attributes:
+        file: The image file.
+        preview: The raster preview of an SVG, which shares the sidecar.
+        position: Where the image stood among those its response returned,
+            from 1, and returned: how many there were.
+        source: The input an upscaled image is the enlarged copy of; None
+            if it is not an upscale, or which input it came from was not known.
+        converted: Whether the file was re-encoded here.
+    """
+
+    file: RecordedFile
+    preview: RecordedFile | None
+    position: int
+    returned: int
+    source: Path | None
+    converted: bool
+
+    def is_of(self, data: bytes) -> bool:
+        """Whether data is the image, or its preview, as it was saved."""
+        return self.file.holds(data) or (self.preview is not None and self.preview.holds(data))
 
 
 @dataclass(frozen=True)
@@ -75,11 +130,14 @@ class Record:
         lacks: The options the request had that the file does not name:
             'inputs' or 'mask', for a PNG's text, which says only that there
             were some. The request cannot be made again without them.
+        image: The file a sidecar was written for; None for a PNG's text,
+            a version 1 sidecar and a record of no file in particular.
     """
 
     entries: Mapping[str, object]
     options: Mapping[str, object]
     lacks: tuple[str, ...] = ()
+    image: RecordedImage | None = None
 
 
 def sidecar_of(image: Path) -> Path:
@@ -88,7 +146,7 @@ def sidecar_of(image: Path) -> Path:
 
 
 def record_of(request: ImageRequest) -> dict[str, object]:
-    """What a sidecar holds for an image that request made.
+    """What a sidecar holds of request; with_image() adds the file it is written for.
 
     Every option is named, at its default or not, so that reading the record
     does not depend on what the defaults are by then. The model is named by
@@ -112,7 +170,80 @@ def record_of(request: ImageRequest) -> dict[str, object]:
         "upscale": request.upscale,
         "inputs": [_input_entry(item) for item in request.inputs],
         "mask": None if request.mask is None else str(request.mask.absolute()),
+        "image": None,
     }
+
+
+def image_entry(
+    *,
+    name: str,
+    data: bytes,
+    position: int,
+    returned: int,
+    source: Path | None = None,
+    converted: bool = False,
+    preview: tuple[str, bytes] | None = None,
+) -> dict[str, object]:
+    """What a sidecar says of the image it is written for: the "image" of a record.
+
+    name and data are the file's; preview is the name and data of an SVG's
+    raster preview. A file is known again by its size and SHA-256, so the
+    record still fits an image that has been renamed, and no longer fits
+    one that has been edited.
+    """
+    return {
+        **_file_entry(name, data),
+        "position": position,
+        "returned": returned,
+        "source": None if source is None else str(source.absolute()),
+        "converted": converted,
+        "preview": None if preview is None else _file_entry(*preview),
+    }
+
+
+def _file_entry(name: str, data: bytes) -> dict[str, object]:
+    return {"file": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _recorded_file(entry: Mapping[str, object]) -> RecordedFile | None:
+    name, size, digest = entry.get("file"), entry.get("bytes"), entry.get("sha256")
+    if isinstance(name, str) and type(size) is int and isinstance(digest, str):
+        return RecordedFile(name, size, digest)
+    return None
+
+
+def _image_from(entry: object, inputs: tuple[Input, ...], record: Path) -> RecordedImage | None:
+    """The image a sidecar's "image" describes. Raises RequestError if it describes none."""
+    if entry is None:
+        return None
+    wrong = RequestError(f"Cannot read the record {record}: its image is not described")
+    keys = {"file", "bytes", "sha256", "position", "returned", "source", "converted", "preview"}
+    if not isinstance(entry, dict) or entry.keys() != keys:
+        raise wrong
+    file = _recorded_file(entry)
+    preview = entry["preview"]
+    if preview is not None:
+        if not isinstance(preview, dict) or preview.keys() != {"file", "bytes", "sha256"}:
+            raise wrong
+        preview = _recorded_file(preview)
+        if preview is None:
+            raise wrong
+    position, returned, converted = entry["position"], entry["returned"], entry["converted"]
+    if (
+        file is None
+        or type(position) is not int
+        or type(returned) is not int
+        or not isinstance(converted, bool)
+        or not isinstance(entry["source"], str | None)
+    ):
+        raise wrong
+    source = None if entry["source"] is None else _absolute_path(entry["source"], record)
+    if source is not None and ImageFile(source) not in inputs:
+        raise RequestError(
+            f"Cannot read the record {record}: its image is of '{source}', "
+            "which is not one of its inputs"
+        )
+    return RecordedImage(file, preview, position, returned, source, converted)
 
 
 def _input_entry(item: Input) -> dict[str, str]:
@@ -139,6 +270,11 @@ def _input_from(entry: object, record: Path) -> Input:
         case {"kind": "image", "path": str(path), **rest} if not rest:
             return ImageFile(_absolute_path(path, record))
     raise RequestError(f"Cannot read the record {record}: '{entry}' does not describe an input")
+
+
+def with_image(record: Mapping[str, object], image: Mapping[str, object]) -> dict[str, object]:
+    """record as it is written beside the file that image, an image_entry(), describes."""
+    return {**record, "image": dict(image)}
 
 
 def sidecar_bytes(record: Mapping[str, object]) -> bytes:
@@ -186,7 +322,26 @@ def read_record(path: Path) -> Record:
         entries = _sidecar_entries(sidecar)
     except FileNotFoundError:
         entries = None
-    return _text_record(path) if entries is None else _sidecar_record(entries, sidecar)
+    if entries is None:
+        return _text_record(path)
+    record = _sidecar_record(entries, sidecar)
+    if record.image is not None:
+        _check_is_of(record.image, path, sidecar)
+    return record
+
+
+def _check_is_of(image: RecordedImage, path: Path, sidecar: Path) -> None:
+    """Raise RequestError unless the file at path is the one the sidecar was written for."""
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise RequestError(f"Cannot read {path}: {e.strerror or e}") from e
+    if not image.is_of(data):
+        raise RequestError(
+            f"{sidecar} is not the record of {path}: it was written for "
+            f"{image.file.name} ({image.file.size} bytes), and this is not that file as it "
+            "was saved. If it is the record you mean, select it directly"
+        )
 
 
 def _hint_of_a_record_at(sidecar: Path) -> str:
@@ -226,17 +381,18 @@ def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
     """The record a sidecar's entries make. Raises RequestError unless they have its layout."""
     version = entries.get("version")
     # An integer and nothing like one: True and 1.0 are both 1 to ==.
-    if type(version) is not int or version != RECORD_VERSION:
+    if type(version) is not int or version not in _READABLE_VERSIONS:
         raise RequestError(
-            f"Cannot read the record {path}: its layout is version {version!r}, "
-            f"and this gemini-imagegen reads version {RECORD_VERSION}"
+            f"Cannot read the record {path}: its layout is version {version!r}, and this "
+            f"gemini-imagegen reads versions {' and '.join(map(str, _READABLE_VERSIONS))}"
         )
-    missing, unknown = sorted(_KEYS - entries.keys()), sorted(entries.keys() - _KEYS)
+    keys = _KEYS[version]
+    missing, unknown = sorted(keys - entries.keys()), sorted(entries.keys() - keys)
     if missing or unknown:
         problem = f"it lacks '{missing[0]}'" if missing else f"it holds '{unknown[0]}'"
         raise RequestError(
             f"Cannot read the record {path}: {problem}, which is not the layout of "
-            f"version {RECORD_VERSION}"
+            f"version {version}"
         )
     inputs, mask = entries["inputs"], entries["mask"]
     if not isinstance(inputs, list) or not isinstance(mask, str | None):
@@ -248,9 +404,12 @@ def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
     options: dict[str, object] = {name: entries[name] for name in _PLAIN_OPTIONS}
     # By the id: an alias can come to mean another model.
     options["model"] = _alias_of(model_id)
-    options["inputs"] = tuple(_input_from(entry, path) for entry in inputs)
+    recorded_inputs = tuple(_input_from(entry, path) for entry in inputs)
+    options["inputs"] = recorded_inputs
     options["mask"] = None if mask is None else _absolute_path(mask, path)
-    return Record(entries, options)
+    # Version 1 says nothing of the file it was written for.
+    image = _image_from(entries.get("image"), recorded_inputs, path)
+    return Record(entries, options, image=image)
 
 
 def _absolute_path(written: str, record: Path) -> Path:

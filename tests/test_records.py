@@ -15,10 +15,12 @@ from gemini_imagegen.inputs import VideoFile
 from gemini_imagegen.records import (
     RECORD_FORMAT,
     RECORD_VERSION,
+    image_entry,
     read_record,
     record_of,
     sidecar_bytes,
     sidecar_of,
+    with_image,
 )
 
 
@@ -57,6 +59,10 @@ REQUESTS = [
 ]
 
 
+# What a sidecar says of the file it was written for.
+AN_IMAGE = image_entry(name="saved.jpg", data=b"an image", position=1, returned=1)
+
+
 def marked(**entries: object) -> bytes:
     """A sidecar's contents: a whole record, with entries in place of its own."""
     return json.dumps({**record_of(ImageRequest("A cat")), **entries}).encode()
@@ -91,6 +97,7 @@ def test_a_sidecar_can_name_every_option_but_the_number(tmp_path):
         "version",
         "model_id",
         "prompt",
+        "image",
         *ImageOptions.__annotations__,
     } - {"number"}
     record = read_record(in_a_sidecar(everything, tmp_path / "saved.json"))
@@ -104,7 +111,7 @@ def test_a_record_holds_values_as_json_has_them_and_paths_in_full(tmp_path, monk
     )
     assert json.loads(sidecar_bytes(record_of(request_))) == {
         "format": "gemini-imagegen-record",
-        "version": 1,
+        "version": 2,
         "prompt": "Add snow",
         "model": "nb3",
         "model_id": "gemini-nano-banana-3",
@@ -119,6 +126,7 @@ def test_a_record_holds_values_as_json_has_them_and_paths_in_full(tmp_path, monk
         "upscale": False,
         "inputs": [{"kind": "image", "path": str(Path.cwd() / "photo.jpg")}],
         "mask": str(Path.cwd() / "sky.png"),
+        "image": None,
     }
 
 
@@ -239,7 +247,19 @@ def test_a_file_that_only_has_the_sidecars_name_is_passed_over(tmp_path, written
         (b'["a list"]', "gemini-imagegen did not write it"),
         (b'{"prompt": "x"}', "gemini-imagegen did not write it"),
         (b'{"version": 1, "prompt": "x"}', "gemini-imagegen did not write it"),
-        (marked(version=2), "its layout is version 2"),
+        (marked(version=3), "its layout is version 3, and this gemini-imagegen reads versions 1"),
+        (marked(image="saved.jpg"), "its image is not described"),
+        (marked(image={"file": "saved.jpg"}), "its image is not described"),
+        (marked(image={**AN_IMAGE, "bytes": True}), "its image is not described"),
+        (marked(image={**AN_IMAGE, "position": "1"}), "its image is not described"),
+        (marked(image={**AN_IMAGE, "preview": "saved.png"}), "its image is not described"),
+        (
+            marked(image={**AN_IMAGE, "preview": {"file": 1, "bytes": 2, "sha256": "3"}}),
+            "its image",
+        ),
+        (marked(image={**AN_IMAGE, "source": "photo.jpg"}), "'photo.jpg' is not a path in full"),
+        (marked(image={**AN_IMAGE, "source": "/a/photo.jpg"}), "which is not one of its inputs"),
+        (marked(version=1), "it holds 'image', which is not the layout of version 1"),
         (marked(version=True), "its layout is version True"),
         (marked(version=1.0), r"its layout is version 1\.0"),
         (marked(model=3), "its model is not a name"),
@@ -264,8 +284,8 @@ def test_a_sidecar_that_cannot_be_read_is_a_request_error(tmp_path, written, mes
 
 def test_a_sidecar_in_a_layout_not_known_is_not_passed_over(tmp_path):
     image = in_a_png(ImageRequest("from the image"), tmp_path / "saved.png")
-    sidecar_of(image).write_text(json.dumps({"format": RECORD_FORMAT, "version": 2}))
-    with pytest.raises(RequestError, match="its layout is version 2"):
+    sidecar_of(image).write_text(json.dumps({"format": RECORD_FORMAT, "version": 3}))
+    with pytest.raises(RequestError, match="its layout is version 3"):
         read_record(image)
 
 
@@ -364,3 +384,83 @@ def test_a_directory_with_the_sidecars_name_is_not_offered_as_a_record(tmp_path)
     with pytest.raises(RequestError) as refused:
         read_record(tmp_path / "saved.jpg")
     assert str(refused.value) == f"File not found: {tmp_path / 'saved.jpg'}"
+
+
+def version_1(request_: ImageRequest) -> bytes:
+    """A sidecar as version 1 wrote it: the request, and nothing of the file."""
+    record = {**record_of(request_), "version": 1}
+    del record["image"]
+    return sidecar_bytes(record)
+
+
+def test_a_version_1_sidecar_is_still_read(tmp_path):
+    request_ = ImageRequest("Add snow", inputs=[HERE / "photo.jpg"], temperature=0.5)
+    sidecar = tmp_path / "saved.json"
+    sidecar.write_bytes(version_1(request_))
+    record = read_record(sidecar)
+    assert request_from(record.options) == request_
+    assert record.image is None
+    # Nor can it be checked against the image beside it, which is read as its own.
+    (tmp_path / "saved.jpg").write_bytes(b"any image at all")
+    assert read_record(tmp_path / "saved.jpg") == record
+
+
+def saved_with_a_sidecar(directory: Path, data: bytes = b"the image") -> tuple[Path, Path]:
+    """An image file and the sidecar written for it."""
+    image, sidecar = directory / "saved.jpg", directory / "saved.json"
+    image.write_bytes(data)
+    entry = image_entry(name=image.name, data=data, position=2, returned=3, converted=True)
+    sidecar.write_bytes(sidecar_bytes(with_image(record_of(ImageRequest("A cat")), entry)))
+    return image, sidecar
+
+
+def test_a_sidecar_says_which_file_it_was_written_for(tmp_path):
+    image, _sidecar = saved_with_a_sidecar(tmp_path)
+    of = read_record(image).image
+    assert of is not None
+    assert (of.file.name, of.file.size, of.position, of.returned) == ("saved.jpg", 9, 2, 3)
+    assert (of.source, of.converted, of.preview) == (None, True, None)
+
+
+def test_a_sidecar_is_not_the_record_of_another_image_beside_it(tmp_path):
+    image, sidecar = saved_with_a_sidecar(tmp_path)
+    image.write_bytes(b"something else, put there since")
+    with pytest.raises(RequestError) as refused:
+        read_record(image)
+    assert str(refused.value).startswith(f"{sidecar} is not the record of {image}: ")
+    assert "saved.jpg (9 bytes)" in str(refused.value)
+    # Chosen as itself, it is read: whoever names a record means that record.
+    assert read_record(sidecar).options["prompt"] == "A cat"
+
+
+def test_an_image_and_its_sidecar_can_be_renamed_together(tmp_path):
+    image, sidecar = saved_with_a_sidecar(tmp_path)
+    image.rename(tmp_path / "best.jpg")
+    sidecar.rename(tmp_path / "best.json")
+    assert read_record(tmp_path / "best.jpg").options["prompt"] == "A cat"
+
+
+def test_the_preview_of_an_svg_shares_its_record(tmp_path):
+    drawing, preview = tmp_path / "icon.svg", tmp_path / "icon.png"
+    drawing.write_bytes(b"<svg/>")
+    preview.write_bytes(b"its preview")
+    entry = image_entry(
+        name="icon.svg",
+        data=b"<svg/>",
+        position=1,
+        returned=1,
+        preview=("icon.png", b"its preview"),
+    )
+    record = with_image(record_of(ImageRequest("An icon", svg=True)), entry)
+    (tmp_path / "icon.json").write_bytes(sidecar_bytes(record))
+    assert read_record(drawing) == read_record(preview)
+    assert read_record(preview).image.preview.name == "icon.png"  # type: ignore[union-attr]
+
+
+def test_an_image_that_cannot_be_read_is_not_checked_against_its_record(tmp_path, monkeypatch):
+    image, _sidecar = saved_with_a_sidecar(tmp_path)
+    monkeypatch.setattr(
+        Path, "read_bytes", Mock(side_effect=PermissionError(13, "Permission denied"))
+    )
+    with pytest.raises(RequestError, match=r"Cannot read .*saved\.jpg: Permission denied"):
+        read_record(image)

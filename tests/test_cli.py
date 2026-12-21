@@ -1599,3 +1599,56 @@ def test_like_reports_a_missing_image_whose_sidecar_name_would_not_fit(generate,
     assert (document["runs"], document["error"]) == ([], f"File not found: {image}")
     assert info.main([str(image)]) == 2
     generate.assert_not_called()
+
+
+def _upscaled(tmp_path: Path, fake_api: Any) -> tuple[list[Path], list[Path]]:
+    """Two photos and the enlarged copy of each, saved with sidecars by one request."""
+    inputs = [tmp_path / "blue.png", tmp_path / "green.png"]
+    for path, color in zip(inputs, ("blue", "green"), strict=True):
+        path.write_bytes(png_bytes(color))
+    fake_api([response(image_part("blue"), image_part("green"))])
+    argv = ["--upscale", "--image-size", "4K", "--sidecar", "--name", "big", "-o"]
+    assert run([*argv, str(tmp_path / "out"), "-i", str(inputs[0]), "-i", str(inputs[1])]) == 0
+    return inputs, [tmp_path / "out" / "big_1.png", tmp_path / "out" / "big_2.png"]
+
+
+def test_like_one_image_of_an_upscale_sends_the_input_it_was_made_from(fake_api, tmp_path, capsys):
+    inputs, saved = _upscaled(tmp_path, fake_api)
+    calls = fake_api([response(image_part("green"))])
+    capsys.readouterr()
+    assert run(["--like", str(saved[1]), "-o", str(tmp_path / "again")]) == 0
+    (call,) = calls
+    assert len(call["contents"]) == 1
+    assert (
+        f"Using the inputs named by the record of {saved[1]}, as the one of its 2 inputs "
+        f"this image was enlarged from: {inputs[1]}"
+    ) in capsys.readouterr().err
+
+
+def test_like_an_upscaled_image_takes_inputs_given_in_place_of_its_own(fake_api, tmp_path):
+    inputs, saved = _upscaled(tmp_path, fake_api)
+    calls = fake_api([response(image_part(), image_part())])
+    argv = ["--like", str(saved[1]), "-i", str(inputs[0]), "-i", str(inputs[1])]
+    assert run([*argv, "-o", str(tmp_path / "again")]) == 0
+    assert len(calls[0]["contents"]) == 2
+
+
+def test_like_will_not_take_the_record_of_a_file_that_has_been_replaced(fake_api, tmp_path, capsys):
+    _inputs, saved = _upscaled(tmp_path, fake_api)
+    calls = fake_api()
+    saved[0].write_bytes(png_bytes("red"))
+    capsys.readouterr()
+    assert run(["--like", str(saved[0]), "--json"]) == cli.EXIT_USAGE
+    document = json.loads(capsys.readouterr().out)
+    assert "is not the record of" in document["error"]
+    assert (document["runs"], calls) == ([], [])
+
+
+def test_imageinfo_shows_what_a_sidecar_says_of_its_image(fake_api, tmp_path, capsys):
+    inputs, saved = _upscaled(tmp_path, fake_api)
+    capsys.readouterr()
+    assert info.main([str(saved[1])]) == 0
+    out = capsys.readouterr().out
+    assert "image file: big_2.png" in out
+    assert "image position: 2 of 2" in out
+    assert f"image source: {inputs[1]}" in out

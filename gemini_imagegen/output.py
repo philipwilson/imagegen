@@ -2,7 +2,7 @@
 
 import io
 import logging
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -21,7 +21,7 @@ from .formats import (
     format_named,
     media_type,
 )
-from .records import SIDECAR_SUFFIX, sidecar_bytes
+from .records import SIDECAR_SUFFIX, image_entry, sidecar_bytes, with_image
 from .reservation import Reservation
 from .result import SavedImage, UnsavedImage
 
@@ -284,12 +284,12 @@ class OutputFiles:
     output_format is one of OUTPUT_FORMATS to convert every image to, or None
     to save each one as the model returned it; metadata is what a format that
     records the request's options is given to record. record, if given, is
-    written beside each image as a sidecar, <name>_<number>.json; an SVG and
-    its preview share one. on_saved is called with the path of each image
-    file, previews included, once it and its sidecar are written: a caller
-    told of an image finds the whole of it there. What it raises is raised
-    here: what a failure to tell someone should cost is for the caller to
-    say, by what it passes.
+    written beside each image as a sidecar, <name>_<number>.json, with what
+    is known of that image added to it; an SVG and its preview share one.
+    on_saved is called with the path of each image file, previews included,
+    once it and its sidecar are written: a caller told of an image finds the
+    whole of it there. What it raises is raised here: what a failure to tell
+    someone should cost is for the caller to say, by what it passes.
 
     The paths reported are under the directory as it was given; on_saved is
     given absolute ones, since by then the working directory may have moved.
@@ -307,11 +307,20 @@ class OutputFiles:
         self._reservation = reservation
         self._format = output_format
         self._metadata = metadata
-        self._sidecar = None if record is None else sidecar_bytes(record)
+        self._record = record
+        if record is not None:
+            # Now, while nothing is paid for: a record that cannot be written
+            # (see sidecar_bytes) is the request's fault and not any image's.
+            sidecar_bytes(record)
         self._on_saved = on_saved
         self._count = 0
 
-    def save_groups(self, images: tuple[ReturnedGroup, ...], progress: ResponseImages) -> None:
+    def save_groups(
+        self,
+        images: tuple[ReturnedGroup, ...],
+        progress: ResponseImages,
+        sources: Sequence[Path] | None = None,
+    ) -> None:
         """Save what group_images() made of a response, noting in progress what became of each.
 
         Every image has its position, and one that is not saved is
@@ -320,11 +329,15 @@ class OutputFiles:
         ResponseImages.all_unsaved). An SVG and its preview are one image,
         with one file number.
 
+        sources, if it is known which input each image is of, has the
+        input for each position, in order; a sidecar says it of its image.
+
         Raises WriteError if a file cannot be written.
         """
         for image in images:
+            source = None if sources is None else sources[image.position - 1]
             try:
-                self._save(image, progress)
+                self._save(image, progress, len(images), source)
             except BaseException as e:  # an interrupt too; it is raised again
                 # Unless it was saved, or set down as unsaved, before the stop.
                 last = [known.position for known in progress.saved[-1:]]
@@ -338,7 +351,9 @@ class OutputFiles:
                     progress.unsaved.append(UnsavedImage(image.position, why))
                 raise
 
-    def _save(self, image: ReturnedGroup, progress: ResponseImages) -> None:
+    def _save(
+        self, image: ReturnedGroup, progress: ResponseImages, returned: int, source: Path | None
+    ) -> None:
         """Write one returned image and its preview, or note it as unsaved with a warning."""
         try:
             file = self._file_of(image.main, is_svg=image.is_svg)
@@ -347,26 +362,44 @@ class OutputFiles:
             progress.unsaved.append(UnsavedImage(image.position, str(e)))
             log.warning("Skipped returned image %d: %s.", image.position, e)
             return
+        # Made ready before anything is written, since the sidecar says what it is.
+        preview, no_preview = None, None
+        if image.preview is not None:
+            try:
+                preview = self._file_of(image.preview, is_svg=False)
+            except _NotAnImageError as e:
+                no_preview = e
         self._count += 1
         path = self._create(file.suffix, file.data)
         progress.saved.append(SavedImage(path, position=image.position, converted=file.converted))
-        if self._sidecar is not None:
-            sidecar = self._create(SIDECAR_SUFFIX, self._sidecar)
+        if self._record is not None:
+            entry = image_entry(
+                name=self._file_name(file.suffix),
+                data=file.data,
+                position=image.position,
+                returned=returned,
+                source=source,
+                converted=file.converted,
+                preview=None
+                if preview is None
+                else (self._file_name(preview.suffix), preview.data),
+            )
+            sidecar = self._create(SIDECAR_SUFFIX, sidecar_bytes(with_image(self._record, entry)))
             progress.saved[-1] = replace(progress.saved[-1], sidecar=sidecar)
         self._announce(file.suffix)
         if progress.saved[-1].sidecar is not None:
             log.info("Recorded: %s", progress.saved[-1].sidecar)
-        if image.preview is None:
+        if no_preview is not None:
+            log.warning("Skipped the preview of an SVG: %s.", no_preview)
+        if preview is None:
             return
-        try:
-            preview = self._file_of(image.preview, is_svg=False)
-        except _NotAnImageError as e:
-            log.warning("Skipped the preview of an SVG: %s.", e)
-            return
-        progress.saved[-1] = replace(
-            progress.saved[-1], preview=self._create(preview.suffix, preview.data)
-        )
+        written = self._create(preview.suffix, preview.data)
+        progress.saved[-1] = replace(progress.saved[-1], preview=written)
         self._announce(preview.suffix, " (SVG preview)")
+
+    def _file_name(self, suffix: str) -> str:
+        """The name of the current number's file with this suffix."""
+        return f"{self._reservation.name}_{self._count}{suffix}"
 
     def _file_of(self, returned: ReturnedImage, *, is_svg: bool) -> _File:
         if not returned.data:
@@ -377,7 +410,7 @@ class OutputFiles:
 
     def _announce(self, suffix: str, note: str = "") -> None:
         """Say that the current number's file with this suffix is saved."""
-        file_name = f"{self._reservation.name}_{self._count}{suffix}"
+        file_name = self._file_name(suffix)
         log.info("Saved: %s%s", self._reservation.display_directory / file_name, note)
         if self._on_saved is not None:
             # Where the file is, whatever the working directory is by now.
@@ -393,7 +426,7 @@ class OutputFiles:
         behind is whole. Raises WriteError if it cannot be written.
         """
         self._reservation.check_active()
-        file_name = f"{self._reservation.name}_{self._count}{suffix}"
+        file_name = self._file_name(suffix)
         path = self._reservation.directory / file_name
         shown = self._reservation.display_directory / file_name
         try:

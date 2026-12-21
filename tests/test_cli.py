@@ -1517,3 +1517,16 @@ def test_a_command_with_no_standard_output_sends_nothing(
     assert run(["A cat", mode, "-n", "3", "-o", str(tmp_path)]) == cli.EXIT_FAILED
     assert calls == []
     assert "Error: Cannot write to standard output: there is none" in capsys.readouterr().err
+
+
+def test_json_lists_a_whole_response_once_when_the_run_stops_right_after(
+    fake_api, tmp_path, capsys, interrupted_at
+):
+    fake_api([response(image_part())])
+    interrupted_at("Response held no SVG")
+    argv = ["An icon", "--svg", "--sidecar", "--json", "--name", "icon", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_INTERRUPTED
+    (answer,) = json.loads(capsys.readouterr().out)["runs"][0]["responses"]
+    (image,) = answer["images"]
+    assert (Path(image["path"]).name, Path(image["sidecar"]).name) == ("icon_1.png", "icon_1.json")
+    assert answer["unsaved"] == []

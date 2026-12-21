@@ -1,12 +1,26 @@
 """Fakes and fixtures shared by the test modules."""
 
 import io
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from google.genai import types
 from PIL import Image
+
+from gemini_imagegen import SavedImage, UnsavedImage
+from gemini_imagegen.naming import timed_name
+from gemini_imagegen.output import (
+    OutputFiles,
+    ResponseImages,
+    ReturnedImage,
+    group_images,
+    longest_expected_suffix,
+)
+from gemini_imagegen.reservation import reserved
 
 
 def png_bytes(color="red", mode="RGB", size=(4, 4)):
@@ -99,3 +113,62 @@ def refuse_to_create(monkeypatch: Any, ending: str, error: BaseException) -> Non
         return real_open(self, mode, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", open_)
+
+
+class RunFiles:
+    """What a run writes, for a test: a name reserved in directory, and the writer under it.
+
+    Takes what prepared() works out for a run. started stands for when the
+    run began, for the name of one that is given none. Closing it gives up
+    the name, as the end of a prepared() block does.
+    """
+
+    def __init__(
+        self,
+        directory: Path,
+        output_format: str | None = None,
+        metadata: Mapping[str, str] | None = None,
+        *,
+        name: str | None = None,
+        expected: int = 1,
+        record: Mapping[str, object] | None = None,
+        started: datetime | None = None,
+        on_saved: Callable[[Path], None] | None = None,
+    ) -> None:
+        self._stack = ExitStack()
+        self.responses: list[ResponseImages] = []
+        self.reservation = self._stack.enter_context(
+            reserved(
+                directory,
+                timed_name(started) if name is None else name,
+                longest_expected_suffix(expected),
+            )
+        )
+        with self._stack.pop_all() as held:
+            self.writer = OutputFiles(
+                self.reservation, output_format, metadata or {}, record=record, on_saved=on_saved
+            )
+            self._stack = held.pop_all()
+
+    def __enter__(self) -> "RunFiles":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._stack.close()
+
+    def save_images(self, returned: Iterable[ReturnedImage]) -> None:
+        """Save the images one response returned, as a run does: put in order, then written."""
+        groups = group_images(returned)
+        self.responses.append(ResponseImages(len(groups), len(groups)))
+        self.writer.save_groups(groups, self.responses[-1])
+
+    @property
+    def images(self) -> tuple[SavedImage, ...]:
+        return tuple(image for response in self.responses for image in response.saved)
+
+    @property
+    def unsaved(self) -> tuple[UnsavedImage, ...]:
+        return tuple(image for response in self.responses for image in response.all_unsaved())

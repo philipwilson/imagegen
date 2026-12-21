@@ -16,6 +16,7 @@ __all__ = [
     "PdfFile",
     "VideoFile",
     "YouTubeVideo",
+    "location_of",
     "parse_input",
 ]
 
@@ -101,6 +102,15 @@ class YouTubeVideo:
 
 
 Input = ImageFile | PdfFile | VideoFile | YouTubeVideo
+
+
+def location_of(item: object) -> str:
+    """Where an input is, as it is shown: a video's URL, a file's path, anything else as it is."""
+    if isinstance(item, YouTubeVideo):
+        return item.url
+    if isinstance(item, ImageFile | PdfFile | VideoFile):
+        return str(item.path)
+    return str(item)
 
 
 def parse_input(ref: Path | str | Input) -> Input:

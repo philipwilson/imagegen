@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .inputs import YouTubeVideo
+from .inputs import location_of
 from .request import ImageRequest
 from .result import GenerationResult
 from .settings import Run
@@ -149,10 +149,7 @@ def summary(request: ImageRequest) -> str:
     if request.output_format is not None:
         lines.append(f"  Format: {request.output_format.upper()}")
     # Each by name: with --like they come from a record, and are sent all the same.
-    lines.extend(
-        f"  Input: {item.url if isinstance(item, YouTubeVideo) else item.path}"
-        for item in request.inputs
-    )
+    lines.extend(f"  Input: {location_of(item)}" for item in request.inputs)
     return "\n".join(lines)
 
 

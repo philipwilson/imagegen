@@ -27,8 +27,9 @@ from gemini_imagegen import (
     generate,
     generate_image,
     models,
+    reservation,
 )
-from gemini_imagegen.output import in_order
+from gemini_imagegen.output import group_images
 from gemini_imagegen.records import record_of
 from gemini_imagegen.translation import read_response
 from tests.conftest import _InterruptedAt
@@ -1133,8 +1134,10 @@ def test_a_stop_while_images_are_put_in_order_leaves_each_response_its_own(
             response(types.Part(text="Two."), image_part(), image_part()),
         ]
     )
-    calls: Iterator[Callable[..., object]] = iter([in_order, Mock(side_effect=KeyboardInterrupt())])
-    monkeypatch.setattr(execution, "in_order", lambda images: next(calls)(images))
+    calls: Iterator[Callable[..., object]] = iter(
+        [group_images, Mock(side_effect=KeyboardInterrupt())]
+    )
+    monkeypatch.setattr(execution, "group_images", lambda images: next(calls)(images))
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
     first, second = stopped.value.result.responses
@@ -1143,3 +1146,98 @@ def test_a_stop_while_images_are_put_in_order_leaves_each_response_its_own(
     # Not yet told apart, so each part is taken for an image that was not reached.
     assert [image.position for image in second.unsaved] == [1, 2]
     assert stopped.value.result.files == (tmp_path / "cat_1.png",)
+
+
+def test_a_last_name_that_does_not_fit_gives_up_the_names_before_it(tmp_path, fake_api):
+    calls = fake_api()
+    requests = [(ImageRequest("a cat"), "tabby"), (ImageRequest("a cat"), "a" * 300)]
+    with (
+        pytest.raises(RequestError, match="Cannot write to the output directory"),
+        execution.prepared(requests, tmp_path),
+    ):
+        pass
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_response_that_is_whole_is_reported_once_when_the_run_stops_right_after(
+    tmp_path, fake_api, interrupted_at
+):
+    fake_api([response(image_part())])
+    # The first thing a run does once a response is among its outcomes.
+    interrupted_at("Response held no SVG")
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("An icon", svg=True), tmp_path, name="icon", sidecar=True)
+    result = stopped.value.result
+    assert len(result.responses) == 1
+    assert [path.name for path in result.files] == ["icon_1.png"]
+    assert [path.name for path in result.sidecars] == ["icon_1.json"]
+
+
+def test_no_image_is_taken_to_be_of_an_input_before_the_images_are_put_in_order(
+    tmp_path, fake_api, monkeypatch
+):
+    request, _inputs = _upscale_of(tmp_path, "blue", "green", "red")
+    # Three parts for three inputs, but two images: an SVG, its preview and a PNG.
+    fake_api([response(svg_part(), image_part(), image_part())])
+    monkeypatch.setattr(execution, "group_images", Mock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(request, tmp_path / "out")
+    (outcome,) = stopped.value.result.responses
+    assert outcome.images == ()
+    assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
+        (place, "the run stopped before it was reached", None) for place in (1, 2, 3)
+    ]
+
+
+def test_a_sidecar_that_fails_part_way_through_an_upscale_loses_nothing_known(
+    tmp_path, fake_api, monkeypatch
+):
+    request, inputs = _upscale_of(tmp_path, "blue", "green", "red")
+    fake_api([response(image_part("blue"), image_part("green"), image_part("red"))])
+    refuse_to_create(monkeypatch, "_2.json", OSError(28, "No space left on device"))
+    told: list[str] = []
+    with pytest.raises(OutputError) as exc:
+        generate(
+            request,
+            tmp_path / "out",
+            name="big",
+            sidecar=True,
+            on_saved=lambda p: told.append(p.name),
+        )
+    (outcome,) = exc.value.result.responses
+    assert [
+        (image.position, image.path.name, image.sidecar and image.sidecar.name, image.source)
+        for image in outcome.images
+    ] == [(1, "big_1.png", "big_1.json", inputs[0]), (2, "big_2.png", None, inputs[1])]
+    assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
+        (3, "the run stopped before it was reached", inputs[2])
+    ]
+    # Told of the one that is whole, and not of the one without its sidecar.
+    assert told == ["big_1.png"]
+
+
+def test_a_stop_as_a_name_is_reserved_leaves_no_claim_behind(tmp_path, fake_api, monkeypatch):
+    calls = fake_api()
+    made: Iterator[Callable[..., object]] = iter(
+        [reservation.Reservation, Mock(side_effect=KeyboardInterrupt())]
+    )
+    monkeypatch.setattr(reservation, "Reservation", lambda *args: next(made)(*args))
+    requests = [(ImageRequest("a cat"), "one"), (ImageRequest("a cat"), "two")]
+    with pytest.raises(KeyboardInterrupt), execution.prepared(requests, tmp_path):
+        pass
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_bug_in_making_an_outcome_is_raised_as_it_is_with_what_was_saved(
+    tmp_path, fake_api, monkeypatch
+):
+    fake_api([response(image_part()), response(image_part())])
+    real = execution._outcome
+    made: Iterator[Callable[..., object]] = iter([real, Mock(side_effect=RuntimeError("a bug"))])
+    monkeypatch.setattr(execution, "_outcome", lambda *args, **kw: next(made)(*args, **kw))
+    with pytest.raises(RuntimeError, match="a bug") as exc:
+        generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
+    (note,) = exc.value.__notes__
+    assert note == f"Saved before this error: {tmp_path / 'cat_1.png'}, {tmp_path / 'cat_2.png'}"

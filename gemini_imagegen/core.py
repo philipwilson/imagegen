@@ -17,6 +17,7 @@ Doing the work:
     translation.py  what the SDK is given for a request, and what its response says
     parts.py        reading the input files
     client.py       authentication
+    reservation.py  a run's name, claimed in its output directory
     output.py       saving the images
     records.py      the record of a request kept with its images
 
@@ -33,6 +34,7 @@ Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
 What a run did is in what generate() returns or raises, never only in the log.
 """
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Unpack
@@ -46,6 +48,8 @@ from .request import ImageOptions, ImageRequest
 from .result import GenerationResult
 
 __all__ = ["generate", "generate_image"]
+
+log = logging.getLogger(__name__)
 
 
 def generate(
@@ -104,7 +108,11 @@ def generate(
     result = None
     try:
         with prepared(
-            [(request, name)], output_dir, sidecar=sidecar, client=client, on_saved=on_saved
+            [(request, name)],
+            output_dir,
+            sidecar=sidecar,
+            client=client,
+            on_saved=_observer(on_saved),
         ) as (run,):
             try:
                 result = run.send()
@@ -118,6 +126,26 @@ def generate(
         # what it came to is kept.
         raise GenerationInterrupted(result) from e
     return result
+
+
+def _observer(on_saved: Callable[[Path], None] | None) -> Callable[[Path], None] | None:
+    """on_saved as a run of generate()'s calls it: told, and no more.
+
+    An Exception it raises is warned about and the run goes on: the file
+    is saved whatever became of telling someone, and the rest of the run is
+    still owed. An interrupt is not caught. What is not a function is
+    passed on as it is, for prepared() to refuse.
+    """
+    if on_saved is None or not callable(on_saved):
+        return on_saved
+
+    def notify_safely(path: Path) -> None:
+        try:
+            on_saved(path)
+        except Exception as e:  # the caller's own code: whatever it raises
+            log.warning("on_saved failed for %s: %r.", path, e, exc_info=True)
+
+    return notify_safely
 
 
 def generate_image(

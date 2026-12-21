@@ -20,7 +20,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dotenv import dotenv_values, find_dotenv
 
@@ -46,6 +46,9 @@ from .reporting import (
 )
 from .result import GenerationResult
 from .settings import Plan, Run, load_plan
+
+if TYPE_CHECKING:  # the module loads the SDK, which a command that sends nothing leaves alone
+    from .execution import PreparedRun
 
 __all__ = ["build_parser", "main"]
 
@@ -203,44 +206,12 @@ def _run(arguments: Sequence[str]) -> int:
                     [(run.request, run.name) for run in plan.runs],
                     plan.output_dir,
                     sidecar=plan.sidecar,
+                    # The paths are what --quiet is for: one that cannot be printed ends
+                    # the run, as whatever this function raises does.
                     on_saved=_print_path_in(plan.output_dir) if quiet else None,
-                    # The paths are what --quiet is for: one that cannot be printed ends the run.
-                    on_saved_is_owed=quiet,
                 )
             )
-            for number, (run, prepared_run) in enumerate(
-                zip(plan.runs, ready, strict=True), start=1
-            ):
-                if progress:
-                    if run.swept:
-                        write_stdout(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
-                    write_stdout(summary(run.request))
-                # A run that fails is not the end of the command: the next may
-                # fare better. Unless what failed was writing a file: the rest
-                # write to the same place, and would be paid for all the same.
-                cannot_write = False
-                try:
-                    outcome = RunOutcome(run, prepared_run.send())
-                except GenerationError as e:
-                    outcome = RunOutcome(run, e.result, str(e))
-                    cannot_write = isinstance(e, OutputError)
-                except GenerationInterrupted as e:
-                    outcomes.append(RunOutcome(run, e.result, "Interrupted"))
-                    raise
-                # Kept before it is reported: a stop during the report does not lose it.
-                outcomes.append(outcome)
-                if outcome.error is not None:
-                    report_failure(outcome, progress)
-                if cannot_write:
-                    not_sent = _not_sent(plan.runs[number:], _CANNOT_WRITE)
-                    outcomes.extend(not_sent)
-                    if not_sent:
-                        print(
-                            f"{format_count(len(not_sent), 'run')} after it not sent: "
-                            f"{_CANNOT_WRITE}.",
-                            file=sys.stderr,
-                        )
-                    break
+            _send_each(plan.runs, ready, outcomes, progress=progress)
     except ImagegenError as e:
         # Nothing a later run could do better: a mistake in the command, or no credentials.
         if as_json:
@@ -258,6 +229,63 @@ def _run(arguments: Sequence[str]) -> int:
 
     if as_json:
         print_document(outcomes, None)
+    return _status(outcomes, progress=progress)
+
+
+def _send_each(
+    runs: Sequence[Run],
+    ready: Sequence["PreparedRun"],
+    outcomes: list[RunOutcome],
+    *,
+    progress: bool,
+) -> None:
+    """Send the runs in order, adding what became of each to outcomes as it is known.
+
+    outcomes is the caller's, so that it has them whatever ends this. What
+    ends it, and what does not:
+
+    - The API refuses a run, after any retries: the failure is its outcome,
+      and the next run is sent. It may fare better.
+    - A file cannot be written: the runs after it are not sent, and say so.
+      They write to the same place, and would be paid for all the same.
+    - An interrupt: the run's outcome is what it had come to, and the
+      interrupt is raised again. The runs after it have no outcome yet.
+    """
+    for number, (run, prepared_run) in enumerate(zip(runs, ready, strict=True), start=1):
+        if progress:
+            if run.swept:
+                write_stdout(f"Sweep {number}/{len(runs)}: {run.sweep}")
+            write_stdout(summary(run.request))
+        cannot_write = False
+        try:
+            outcome = RunOutcome(run, prepared_run.send())
+        except GenerationError as e:
+            outcome = RunOutcome(run, e.result, str(e))
+            cannot_write = isinstance(e, OutputError)
+        except GenerationInterrupted as e:
+            outcomes.append(RunOutcome(run, e.result, "Interrupted"))
+            raise
+        # Kept before it is reported: a stop during the report does not lose it.
+        outcomes.append(outcome)
+        if outcome.error is not None:
+            report_failure(outcome, progress)
+        if cannot_write:
+            unsent = _not_sent(runs[number:], _CANNOT_WRITE)
+            outcomes.extend(unsent)
+            if unsent:
+                print(
+                    f"{format_count(len(unsent), 'run')} after it not sent: {_CANNOT_WRITE}.",
+                    file=sys.stderr,
+                )
+            return
+
+
+def _status(outcomes: Sequence[RunOutcome], *, progress: bool) -> int:
+    """The exit status of a command that ran to its end, with the line that explains it.
+
+    A run that failed makes it EXIT_FAILED, and so does a command that
+    saved nothing; one that was given up counts as neither sent nor failed.
+    """
     given_up = sum(outcome.given_up for outcome in outcomes)
     failed = sum(outcome.error is not None for outcome in outcomes) - given_up
     if failed:

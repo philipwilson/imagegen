@@ -23,6 +23,7 @@ from typing import Any, cast
 
 from .errors import RequestError
 from .formats import OUTPUT_FORMATS, stores_alpha
+from .inputs import location_of
 from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
 from .records import read_record
 from .request import ImageOptions, ImageRequest, custom_dimensions_of
@@ -155,7 +156,6 @@ def load_plan(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
         )
         for layer in (config, recorded)
     ]
-    # Named for now: the one thing here that is not the same every time.
     return build_plan(given, inherited, options, sweep_name=timed_name())
 
 
@@ -184,14 +184,13 @@ def build_plan(
     }
     shown = {option.field: f"--{option.names[0]}" for option in options}
     swept = names_of(options, SWEPT)
-    combinations = _combinations(cast("Iterable[str]", given.get("sweep", ())), swept, explicit)
-    base = cast("str | None", name)
-    if combinations != [{}] and base is None:
-        base = sweep_name
+    values = _swept_values(cast("Iterable[str]", given.get("sweep", ())), swept, explicit)
 
     runs: list[Run] = []
     seen: set[ImageRequest] = set()
-    for combination in combinations:
+    # With no sweep there is one combination, of nothing, and so one run.
+    for texts in itertools.product(*values.values()):
+        combination = dict(zip(values, texts, strict=True))
         varied = {swept[key].field: _parsed(swept[key], text) for key, text in combination.items()}
         chosen = _resolved([*layers, Layer({**explicit, **varied})])
         where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
@@ -201,9 +200,11 @@ def build_plan(
                 f"--sweep asks for the same request twice: {_sweep_text(combination)}"
             )
         seen.add(request)
-        run_name = base
+        run_name = cast("str | None", name)
         if combination:
-            run_name = f"{base}_{'_'.join(_filename_part(text) for text in combination.values())}"
+            stem = run_name if run_name is not None else sweep_name
+            suffix = "_".join(_filename_part(text) for text in combination.values())
+            run_name = f"{stem}_{suffix}"
         runs.append(Run(request, run_name, combination))
 
     chosen = _resolved([*layers, Layer(explicit)])
@@ -294,8 +295,8 @@ def _file_notices(chosen: Mapping[str, _Chosen]) -> tuple[str, ...]:
         if choice is None or not choice.origin or not choice.value:
             continue
         files = choice.value if isinstance(choice.value, tuple) else (choice.value,)
-        listed = ", ".join(str(getattr(item, "path", getattr(item, "url", item))) for item in files)
-        notices.append(f"Using the {name} named by {choice.origin}: {listed}")
+        locations = ", ".join(location_of(item) for item in files)
+        notices.append(f"Using the {name} named by {choice.origin}: {locations}")
     return tuple(notices)
 
 
@@ -394,13 +395,13 @@ def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> Layer:
     return Layer(record.options, f"the record of {image}")
 
 
-def _combinations(
+def _swept_values(
     sweeps: Iterable[str], swept: Mapping[str, Option], explicit: Mapping[str, object]
-) -> list[dict[str, str]]:
-    """Each combination of the values that --sweep OPTION=VALUE,VALUE gave, by option name.
+) -> dict[str, list[str]]:
+    """The values that each --sweep OPTION=VALUE,VALUE gave, by option name, in the order given.
 
-    One empty combination if there was no sweep. Raises RequestError for a
-    sweep that is not written that way, or of an option that is given too.
+    Raises RequestError for a sweep that is not written that way, or of an
+    option that is given too.
     """
     values: dict[str, list[str]] = {}
     for sweep in sweeps:
@@ -420,10 +421,7 @@ def _combinations(
                 f"--{swept[name].names[0]} is given and swept: which value is meant?"
             )
         values[name] = texts
-    return [
-        dict(zip(values, combination, strict=True))
-        for combination in itertools.product(*values.values())
-    ]
+    return values
 
 
 def _parsed(option: Option, text: str) -> object:

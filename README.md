@@ -180,8 +180,8 @@ Without `--quiet` or `--json`, the command first prints what the request asks fo
 
 Standard output carries the progress of the run; warnings and errors always go to standard error. Two options make the output something a program can read:
 
-- `--quiet` prints only the path of each file, as soon as it and its sidecar are saved, one to a line: `gemini-imagegen -q "A tin robot" | xargs open`. With `--sidecar` a path is printed once its sidecar is there, so a run that is interrupted between the two has saved an image it did not print; `--json` accounts for everything a run saved, however it ended.
-- `--json` prints one JSON document when the command ends. Its `files` are the paths saved; `runs` has one entry for the request (one for each combination of a sweep), with that run's `files`, the `sidecars` that were written beside them, the values its `sweep` gave it, its `responses`, each with its `images` (the `path` of each, with its `preview` and its `sidecar`, or `null`), the `text` the model said, and the `no_image_reason` if it held no image with its `no_image_kind` (`blocked`, `stopped`, `text_only`, `unreadable`, `empty` or `unexplained`), which is the one for a program to test, and its `error`, the message if it failed and `null` if not; the document's own `error` is the first error there was, or `null`. It is printed for a command that failed or was interrupted too, with what was saved and said before that, and for a command line that could not be understood, with no runs.
+- `--quiet` prints only the path of each file, as soon as it and its sidecar are saved, one to a line: `gemini-imagegen -q "A tin robot" | xargs open`. If a path cannot be printed (the disk behind a redirection is full, or the stream's encoding cannot spell the name), the command stops there with status 1 and sends nothing more. With `--sidecar` a path is printed once its sidecar is there, so a run that is interrupted between the two has saved an image it did not print; `--json` accounts for everything a run saved, however it ended.
+- `--json` prints one JSON document when the command ends. Its `files` are the paths saved; `runs` has one entry for the request (one for each combination of a sweep), with that run's `files`, the `sidecars` that were written beside them, the values its `sweep` gave it, whether it was `sent` (the API was asked at least once) and how many `requests` it made of it, its `responses`, each with its `images` (the `path` of each, with its `preview` and its `sidecar`, or `null`, its `position` among the images the response returned, the `source` input it is the enlarged copy of when upscaling, and whether it was `converted`), the returned images that were `unsaved` (each with its `position`, the `reason` and its `source`), the `text` the model said, and the `no_image_reason` if it held no image with its `no_image_kind` (`blocked`, `stopped`, `text_only`, `unreadable`, `empty` or `unexplained`), which is the one for a program to test, and its `error`, the message if it failed and `null` if not; the document's own `error` is the first error there was, or `null`. It is printed for a command that failed or was interrupted too, with what was saved and said before that, and for a command line that could not be understood, with no runs.
 
 ### Sweeps
 
@@ -192,7 +192,7 @@ gemini-imagegen --sweep model=pro,nb3 --sweep temperature=0.5,1.5 --name boat "A
 # boat_pro_0.5_1.jpg  boat_pro_1.5_1.jpg  boat_nb3_0.5_1.jpg  boat_nb3_1.5_1.jpg
 ```
 
-`OPTION` is `model`, `aspect`, `format`, `image-size`, `thinking` or `temperature`. Each run's files are named for its values, after `--name` or after one `gemini_<date>_<time>` for the whole sweep. Every combination is checked before any request is sent, so one the model cannot do costs nothing; so is a value listed twice, and an option that is both swept and given. The sweep then says how much it is about to ask for (`Sweep: 4 runs, 4 requests`) before it sends the first. Each input file is read once, before the first request, so every run sends the same bytes. Every run's file name is claimed then too, and the directory is asked whether it has room for the name of the last image the run asks for; a response that holds more images than were asked for can still run past that. A run that fails does not stop the ones after it: each failure is reported, and the command exits with status 1.
+`OPTION` is `model`, `aspect`, `format`, `image-size`, `thinking` or `temperature`. Each run's files are named for its values, after `--name` or after one `gemini_<date>_<time>` for the whole sweep. Every combination is checked before any request is sent, so one the model cannot do costs nothing; so is a value listed twice, and an option that is both swept and given. The sweep then says how much it is about to ask for (`Sweep: 4 runs, 4 requests`) before it sends the first. Each input file is read once, before the first request, so every run sends the same bytes. Every run's file name is claimed then too, and the directory is asked whether it has room for the name of the last image the run asks for; a response that holds more images than were asked for can still run past that. A run that fails does not stop the ones after it: each failure is reported, and the command exits with status 1. The exception is a run that fails because a file cannot be written, on a full disk for one: the runs after it would write to the same place, so they are not sent, and `--json` lists each with `"sent": false`, as it does the runs a Ctrl-C came before.
 
 ### Config file
 
@@ -228,7 +228,7 @@ At the default `1K` size a panoramic image is short on its narrow side (an `8:1`
 
 **Masked editing** (`--mask`, `nb3` only) restricts an edit to part of an image. The first `-i` is the base image; the mask is a PNG with exactly the same pixel dimensions, white where the model may paint and black where the image must stay as it is. Pixels along the mask boundary can still shift slightly for blending. Further `-i` images act as ordinary references. The output keeps the base image's shape unless you pass `--aspect`. The base image must be opaque, and `--mask` cannot be combined with `--svg`; it does work with `--transparent`.
 
-**Upscaling** (`--upscale`, `nb3` only) returns one enlarged image per `-i` input, in order. `8K` needs an input of at least 2K.
+**Upscaling** (`--upscale`, `nb3` only) returns one enlarged image per `-i` input, in order. `8K` needs an input of at least 2K. If one of them comes back empty or unreadable, the files are still numbered without a gap, so go by `--json` and not by the numbers: each image there names the input it is of (`source`), and the one that is missing is among `unsaved`. If the response holds more or fewer images than there were inputs, which is of which is not known: a warning says so, and `source` is `null`.
 
 With an API key, `--mask` and `--upscale` are sent to the `v1alpha` API version, like `--transparent` and `--svg` below.
 
@@ -251,7 +251,7 @@ only when the viewer can load it. The options cannot be recorded in an
 
 Files are named `gemini_<date>_<time>_<number>`, or `<name>_<number>` with `--name`, and a run never overwrites one: if files of that name are there already, the run's name gains a suffix (`sunset-2_1.jpg`). Names that differ only in the case of their letters, or in how Unicode writes an accented one, count as one, since on many disks they are (`Sunset` after `sunset` becomes `Sunset-2`). While it is going, a run holds its name with an empty file, `.sunset.claimed`, so that two runs started at the same moment cannot share one and mix their files; it is removed when the run ends. A file that cannot be written in full, on a full disk for one, is removed again.
 
-Without `--format`, each image is saved byte for byte as the model returned it. Every model returns a JPEG, and `nb3` a PNG with `--transparent`. Those files carry Google's Content Credentials, a signed C2PA record saying that the image was made by Google's AI, which tools such as [Content Credentials Verify](https://contentcredentials.org/verify) can read.
+Without `--format`, each image is saved byte for byte as the model returned it, under the extension of the format its first bytes say it is in, whatever the API called it. Only those first bytes are checked: such a file has not been decoded, and one that is cut short further in is saved all the same. What is not in a known format is read as an image and saved as PNG, and what cannot be read as one is not saved: a warning says so, and the response reports it (`unsaved`). Every model returns a JPEG, and `nb3` a PNG with `--transparent`. Those files carry Google's Content Credentials, a signed C2PA record saying that the image was made by Google's AI, which tools such as [Content Credentials Verify](https://contentcredentials.org/verify) can read.
 
 `--format` names the format to save in, and an image that did not come in it is converted. A converted file has no Content Credentials: they do not survive re-encoding, and anything written into a file afterwards would invalidate them. Which files that leaves them in:
 
@@ -339,7 +339,9 @@ for outcome in result.responses:
         print(outcome.no_image_reason)  # e.g. "the prompt was blocked (PROHIBITED_CONTENT)"
         print(outcome.no_image_kind)  # NoImageKind.BLOCKED: the same, for a program to test
 
-# Be told of each file as it is saved, rather than when the run ends
+# Be told of each file as it is saved, rather than when the run ends, by its
+# absolute path. An exception on_saved raises is logged as a warning, and
+# the run goes on.
 result = generate_image(prompt="A tin robot", number=4, on_saved=print)
 
 # Transparent sticker and layered SVG logo (nb3)
@@ -412,6 +414,7 @@ Everything the package raises on purpose derives from `ImagegenError`:
 | `RequestError` | An option, an input file or the output directory cannot be used. Also a `ValueError`. Nothing was sent. `options` names the fields of `ImageRequest` at fault, if it was options |
 | `CredentialsError` | No usable credentials were found. Nothing was sent |
 | `GenerationError` | The run stopped: the API refused or failed a request, the network failed, or a file could not be written. `result` is what the run came to before the failure, as `generate()` would have returned it (its `files` are any images saved, and a response that was cut short is there with what it had), and `__cause__` is the underlying error |
+| `OutputError` | The `GenerationError` for a file that could not be written. A later run into the same directory is no likelier to go well |
 
 A run that is interrupted (Ctrl-C) raises `GenerationInterrupted`, which is a `KeyboardInterrupt` and not an `ImagegenError`, so that code which does not catch it stops as it would have; it has the same `result`.
 

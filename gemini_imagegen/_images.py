@@ -4,7 +4,10 @@ import struct
 
 from PIL import Image, ImageOps
 
-__all__ = ["UNREADABLE_IMAGE", "upright"]
+__all__ = ["UNREADABLE_IMAGE", "in_png_mode", "upright"]
+
+# The modes a PNG holds, which the other encoders here take too.
+_PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
 
 # The EXIF tag saying how a photo is to be turned for display; 1 is as stored.
 _EXIF_ORIENTATION = 0x0112
@@ -37,3 +40,18 @@ def upright(image: Image.Image) -> Image.Image:
     if image.getexif().get(_EXIF_ORIENTATION, 1) == 1:
         return image
     return ImageOps.exif_transpose(image) or image  # older Pillow declares it may give None
+
+
+def in_png_mode(image: Image.Image) -> Image.Image:
+    """image in a mode a PNG can hold, which it is returned in if it has one already.
+
+    One in another colour space (CMYK, YCbCr, Lab) becomes RGB by Pillow's
+    own arithmetic, and loses its colour profile: that described the space
+    it was in, and would misdescribe the copy. The colours are therefore
+    close, not matched.
+    """
+    if image.mode in _PNG_MODES:
+        return image
+    copy = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+    copy.info.pop("icc_profile", None)
+    return copy

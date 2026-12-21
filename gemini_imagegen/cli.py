@@ -1,7 +1,7 @@
 """Command-line interface for Gemini image generation.
 
 Exit status: 0 if every request was answered and at least one file was saved,
-1 if a request failed or nothing was saved, 2 for a command that could not be
+1 if a request failed, a run was not sent or nothing was saved, 2 for a command that could not be
 run as written (a mistake on the command line or in the config file, an
 unusable input file or an output directory that cannot be written to), 130 if
 interrupted.
@@ -17,7 +17,7 @@ settings.py.
 import argparse
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
@@ -25,19 +25,27 @@ from typing import Any
 from dotenv import dotenv_values, find_dotenv
 
 from .arguments import UsageError, build_parser, parser_and_options
-from .errors import GenerationError, GenerationInterrupted, ImagegenError, RequestError
+from .errors import (
+    GenerationError,
+    GenerationInterrupted,
+    ImagegenError,
+    OutputError,
+    RequestError,
+)
 from .reporting import (
     Console,
-    OutputClosedError,
     RunOutcome,
+    StandardOutputError,
     format_count,
     library_log_sent_to,
     print_document,
     report_failure,
+    require_stdout,
     summary,
     write_stdout,
 )
-from .settings import load_plan
+from .result import GenerationResult
+from .settings import Plan, Run, load_plan
 
 __all__ = ["build_parser", "main"]
 
@@ -46,6 +54,9 @@ EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 # Given as the prompt, it stands for standard input, as it does for a file elsewhere.
 _STDIN = "-"
+# Why a run was not sent: one before it could not write its files, or the user stopped the command.
+_CANNOT_WRITE = "an earlier run could not write to the output directory"
+_INTERRUPTED_BEFORE = "the command was interrupted before it"
 # Set to one of these, python-dotenv's own switch keeps the file from being read.
 _DOTENV_DISABLED = ("PYTHON_DOTENV_DISABLED", ("1", "true", "t", "yes", "y"))
 
@@ -108,19 +119,36 @@ def _load_api_key_file() -> None:
             os.environ[name] = value
 
 
+def _not_sent(runs: Sequence[Run], why: str) -> list[RunOutcome]:
+    """The outcomes of runs that were given up before anything was asked of the API."""
+    return [RunOutcome(run, GenerationResult(), why, given_up=True) for run in runs]
+
+
+def _print_path_in(output_dir: Path | str) -> Callable[[Path], None]:
+    """What --quiet does with each saved file: print it as the directory was given.
+
+    The library says where the file is in full; the command line shows it
+    under the directory as it was written, as its other lines do.
+    """
+    return lambda path: write_stdout(Path(output_dir) / path.name)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line (sys.argv if argv is None) and return the exit status."""
     arguments = sys.argv[1:] if argv is None else list(argv)
     try:
         return _run(arguments)
-    except OutputClosedError:
+    except StandardOutputError as e:
         _discard_standard_output()
+        if str(e):
+            print(f"Error: {e}", file=sys.stderr)
         return EXIT_FAILED
 
 
 def _discard_standard_output() -> None:
     """Point standard output at nothing, so that flushing it as the program exits cannot fail."""
-    with suppress(OSError, ValueError):  # ValueError: it is no real file
+    # ValueError: it is closed, or no real file. AttributeError: a stand-in with no descriptor.
+    with suppress(OSError, ValueError, AttributeError):
         nowhere = os.open(os.devnull, os.O_WRONLY)
         try:
             os.dup2(nowhere, sys.stdout.fileno())
@@ -155,7 +183,9 @@ def _run(arguments: Sequence[str]) -> int:
     # Imported here, so that a command that sends nothing does not load the SDK.
     from .execution import prepared  # noqa: PLC0415
 
+    require_stdout()
     outcomes: list[RunOutcome] = []
+    plan: Plan | None = None
     try:
         _load_api_key_file()
         plan = load_plan(given, options)
@@ -173,7 +203,9 @@ def _run(arguments: Sequence[str]) -> int:
                     [(run.request, run.name) for run in plan.runs],
                     plan.output_dir,
                     sidecar=plan.sidecar,
-                    on_saved=write_stdout if quiet else None,
+                    on_saved=_print_path_in(plan.output_dir) if quiet else None,
+                    # The paths are what --quiet is for: one that cannot be printed ends the run.
+                    on_saved_is_owed=quiet,
                 )
             )
             for number, (run, prepared_run) in enumerate(
@@ -183,11 +215,15 @@ def _run(arguments: Sequence[str]) -> int:
                     if run.swept:
                         write_stdout(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
                     write_stdout(summary(run.request))
-                # A run that fails is not the end of the command: the next may fare better.
+                # A run that fails is not the end of the command: the next may
+                # fare better. Unless what failed was writing a file: the rest
+                # write to the same place, and would be paid for all the same.
+                cannot_write = False
                 try:
                     outcome = RunOutcome(run, prepared_run.send())
                 except GenerationError as e:
                     outcome = RunOutcome(run, e.result, str(e))
+                    cannot_write = isinstance(e, OutputError)
                 except GenerationInterrupted as e:
                     outcomes.append(RunOutcome(run, e.result, "Interrupted"))
                     raise
@@ -195,6 +231,16 @@ def _run(arguments: Sequence[str]) -> int:
                 outcomes.append(outcome)
                 if outcome.error is not None:
                     report_failure(outcome, progress)
+                if cannot_write:
+                    not_sent = _not_sent(plan.runs[number:], _CANNOT_WRITE)
+                    outcomes.extend(not_sent)
+                    if not_sent:
+                        print(
+                            f"{format_count(len(not_sent), 'run')} after it not sent: "
+                            f"{_CANNOT_WRITE}.",
+                            file=sys.stderr,
+                        )
+                    break
     except ImagegenError as e:
         # Nothing a later run could do better: a mistake in the command, or no credentials.
         if as_json:
@@ -203,16 +249,24 @@ def _run(arguments: Sequence[str]) -> int:
         return EXIT_USAGE if isinstance(e, RequestError) else EXIT_FAILED
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
+        if plan is not None:
+            # Each run has an outcome, in order, so the ones without are the rest.
+            outcomes.extend(_not_sent(plan.runs[len(outcomes) :], _INTERRUPTED_BEFORE))
         if as_json:
             print_document(outcomes, "Interrupted")
         return EXIT_INTERRUPTED
 
     if as_json:
         print_document(outcomes, None)
-    failed = sum(outcome.error is not None for outcome in outcomes)
+    given_up = sum(outcome.given_up for outcome in outcomes)
+    failed = sum(outcome.error is not None for outcome in outcomes) - given_up
     if failed:
         if len(outcomes) > 1:
-            print(f"{failed} of {format_count(len(outcomes), 'run')} failed.", file=sys.stderr)
+            print(
+                f"{failed} of {format_count(len(outcomes), 'run')} failed"
+                f"{f', and {given_up} not sent' if given_up else ''}.",
+                file=sys.stderr,
+            )
         return EXIT_FAILED
     saved = sum(len(outcome.result.files) for outcome in outcomes)
     if not saved:

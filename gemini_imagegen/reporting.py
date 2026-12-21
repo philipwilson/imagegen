@@ -9,21 +9,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .inputs import YouTubeVideo
-from .request import (
-    ImageRequest,
-)
+from .request import ImageRequest
 from .result import GenerationResult
 from .settings import Run
 
 __all__ = [
     "Console",
-    "OutputClosedError",
     "RunOutcome",
+    "StandardOutputError",
     "document",
     "format_count",
     "library_log_sent_to",
     "print_document",
     "report_failure",
+    "require_stdout",
     "summary",
     "write_stdout",
 ]
@@ -35,11 +34,33 @@ class RunOutcome:
 
     run: Run
     result: GenerationResult
-    error: str | None = None  # why it stopped early, if it did
+    error: str | None = None  # why it stopped early or was not sent, if so
+    given_up: bool = False  # never started, because of what happened to a run before it
+
+    @property
+    def sent(self) -> bool:
+        """Whether the API was asked for anything: see GenerationResult.requests."""
+        return self.result.requests > 0
 
 
-class OutputClosedError(BaseException):
-    """Whatever was reading standard output has gone; there is no one left to run for."""
+class StandardOutputError(Exception):
+    """Standard output cannot be written to, so there is no one left to run for.
+
+    It ends the command from wherever a line was being printed, and is
+    caught in one place, main(). It has a message unless whatever was
+    reading simply went away, which calls for none.
+    """
+
+
+def require_stdout() -> None:
+    """Raise StandardOutputError if there is no standard output at all.
+
+    A program started with it closed has none, and print() then prints
+    nothing without a word; asked before anything is sent, since everything
+    this command says of what it saved goes there.
+    """
+    if sys.stdout is None:
+        raise StandardOutputError("Cannot write to standard output: there is none")
 
 
 def write_stdout(line: object) -> None:
@@ -51,7 +72,12 @@ def write_stdout(line: object) -> None:
     try:
         print(line, flush=True)
     except BrokenPipeError as e:
-        raise OutputClosedError from e
+        raise StandardOutputError from e
+    except (OSError, ValueError) as e:
+        # A full disk behind a redirection, a stream that is closed, or a
+        # name its encoding cannot spell (both a ValueError): what was asked
+        # for cannot be delivered.
+        raise StandardOutputError(f"Cannot write to standard output: {e}") from e
 
 
 class Console(logging.Handler):
@@ -143,12 +169,17 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
     def shown(path: Path | None) -> str | None:
         return None if path is None else str(path)
 
-    errors = [outcome.error for outcome in outcomes if outcome.error is not None]
+    # Not the reason a run was given up: that is what an earlier error led to.
+    errors = [
+        outcome.error for outcome in outcomes if outcome.error is not None and not outcome.given_up
+    ]
     return {
         "files": paths(path for outcome in outcomes for path in outcome.result.files),
         "runs": [
             {
                 "sweep": dict(outcome.run.swept),
+                "sent": outcome.sent,
+                "requests": outcome.result.requests,
                 "files": paths(outcome.result.files),
                 "sidecars": paths(outcome.result.sidecars),
                 "responses": [
@@ -158,8 +189,19 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
                                 "path": str(image.path),
                                 "preview": shown(image.preview),
                                 "sidecar": shown(image.sidecar),
+                                "position": image.position,
+                                "source": shown(image.source),
+                                "converted": image.converted,
                             }
                             for image in response.images
+                        ],
+                        "unsaved": [
+                            {
+                                "position": image.position,
+                                "reason": image.reason,
+                                "source": shown(image.source),
+                            }
+                            for image in response.unsaved
                         ],
                         "text": list(response.text),
                         "no_image_reason": response.no_image_reason,
@@ -178,7 +220,9 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
 
 
 def print_document(outcomes: Sequence[RunOutcome], stopped: str | None) -> None:
-    write_stdout(json.dumps(document(outcomes, stopped), indent=2, ensure_ascii=False))
+    # In ASCII, so that it can be printed whatever the stream's encoding; the
+    # names in it are the same once it is read.
+    write_stdout(json.dumps(document(outcomes, stopped), indent=2, ensure_ascii=True))
 
 
 def report_failure(outcome: RunOutcome, progress: bool) -> None:

@@ -907,7 +907,7 @@ def test_like_will_not_take_a_sidecar_for_an_image_that_is_gone(generate, tmp_pa
     assert run(["--like", str(tmp_path / "snow_1.jpg")]) == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert f"File not found: {tmp_path / 'snow_1.jpg'}" in err
-    assert f"name the record itself: {sidecar}" in err
+    assert f"If {sidecar} is its generation record, you can select it directly" in err
     generate.assert_not_called()
     # The record is still there to be chosen, as itself.
     assert run(["--like", str(sidecar)]) == 0
@@ -1555,3 +1555,47 @@ def test_json_lists_a_whole_response_once_when_the_run_stops_right_after(
     (image,) = answer["images"]
     assert (Path(image["path"]).name, Path(image["sidecar"]).name) == ("icon_1.png", "icon_1.json")
     assert answer["unsaved"] == []
+
+
+def _unreachable_images(tmp_path: Path) -> dict[str, Path]:
+    """Image paths the disk refuses to look at, by what is wrong with each."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    return {"permission": locked / "cat.jpg", "too long": tmp_path / f"{'a' * 300}.jpg"}
+
+
+@pytest.fixture
+def unreachable(tmp_path):
+    paths = _unreachable_images(tmp_path)
+    yield paths
+    (tmp_path / "locked").chmod(0o700)
+
+
+@pytest.mark.parametrize("problem", ["permission", "too long"])
+def test_like_reports_an_image_the_disk_will_not_look_at(generate, unreachable, capsys, problem):
+    if problem == "permission" and os.access(unreachable[problem].parent, os.X_OK):
+        pytest.skip("this user is not kept out of any directory")
+    assert run(["--like", str(unreachable[problem]), "--json"]) == cli.EXIT_USAGE
+    captured = capsys.readouterr()
+    document = json.loads(captured.out)
+    assert document["runs"] == []
+    assert document["error"].startswith(f"Cannot read {unreachable[problem]}: ")
+    generate.assert_not_called()
+
+
+@pytest.mark.parametrize("problem", ["permission", "too long"])
+def test_imageinfo_reports_an_image_the_disk_will_not_look_at(unreachable, capsys, problem):
+    if problem == "permission" and os.access(unreachable[problem].parent, os.X_OK):
+        pytest.skip("this user is not kept out of any directory")
+    assert info.main([str(unreachable[problem])]) == 2
+    assert f"Cannot read {unreachable[problem]}: " in capsys.readouterr().err
+
+
+def test_like_reports_a_missing_image_whose_sidecar_name_would_not_fit(generate, tmp_path, capsys):
+    image = tmp_path / f"{'a' * 251}.jpg"
+    assert run(["--like", str(image), "--json"]) == cli.EXIT_USAGE
+    document = json.loads(capsys.readouterr().out)
+    assert (document["runs"], document["error"]) == ([], f"File not found: {image}")
+    assert info.main([str(image)]) == 2
+    generate.assert_not_called()

@@ -309,7 +309,9 @@ def test_a_sidecar_is_not_read_for_an_image_that_is_not_there(tmp_path):
     sidecar = in_a_sidecar(ImageRequest("A cat"), tmp_path / "saved.json")
     with pytest.raises(RequestError, match=r"File not found: .*saved\.jpg") as refused:
         read_record(tmp_path / "saved.jpg")
-    assert f"name the record itself: {sidecar}" in str(refused.value)
+    assert f"If {sidecar} is its generation record, you can select it directly" in str(
+        refused.value
+    )
     assert read_record(sidecar).options["prompt"] == "A cat"
 
 
@@ -330,10 +332,24 @@ def test_a_sidecar_that_is_not_one_is_refused_though_its_image_is_missing(tmp_pa
     (tmp_path / "saved.json").write_text('{"name": "something else"}', encoding="utf-8")
     with pytest.raises(RequestError, match="gemini-imagegen did not write it"):
         read_record(tmp_path / "saved.json")
-    # And is not offered in place of the image.
+    # Whether it is a record is not looked into for the hint, which only says "if".
     with pytest.raises(RequestError) as refused:
         read_record(tmp_path / "saved.jpg")
-    assert "name the record itself" in str(refused.value)
+    assert f"If {tmp_path / 'saved.json'} is its generation record" in str(refused.value)
+
+
+def test_a_file_where_a_directory_should_be_means_the_image_is_missing(tmp_path):
+    (tmp_path / "in_the_way").write_text("a file", encoding="utf-8")
+    with pytest.raises(RequestError, match="File not found"):
+        read_record(tmp_path / "in_the_way" / "saved.jpg")
+
+
+def test_a_sidecar_that_cannot_be_looked_for_leaves_the_image_missing(tmp_path):
+    # saved.jpg fits in a file name; saved.json, a character longer, does not.
+    image = tmp_path / f"{'a' * 251}.jpg"
+    with pytest.raises(RequestError) as refused:
+        read_record(image)
+    assert str(refused.value) == f"File not found: {image}"
 
 
 def test_an_image_that_goes_as_it_is_read_is_a_missing_file(tmp_path, monkeypatch):
@@ -341,3 +357,10 @@ def test_an_image_that_goes_as_it_is_read_is_a_missing_file(tmp_path, monkeypatc
     monkeypatch.setattr(Image, "open", Mock(side_effect=FileNotFoundError(2, "gone")))
     with pytest.raises(RequestError, match="File not found"):
         read_record(image)
+
+
+def test_a_directory_with_the_sidecars_name_is_not_offered_as_a_record(tmp_path):
+    (tmp_path / "saved.json").mkdir()
+    with pytest.raises(RequestError) as refused:
+        read_record(tmp_path / "saved.jpg")
+    assert str(refused.value) == f"File not found: {tmp_path / 'saved.jpg'}"

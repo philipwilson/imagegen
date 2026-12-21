@@ -1187,3 +1187,30 @@ def test_no_image_is_taken_to_be_of_an_input_before_the_images_are_put_in_order(
     assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
         (place, "the run stopped before it was reached", None) for place in (1, 2, 3)
     ]
+
+
+def test_a_sidecar_that_fails_part_way_through_an_upscale_loses_nothing_known(
+    tmp_path, fake_api, monkeypatch
+):
+    request, inputs = _upscale_of(tmp_path, "blue", "green", "red")
+    fake_api([response(image_part("blue"), image_part("green"), image_part("red"))])
+    refuse_to_create(monkeypatch, "_2.json", OSError(28, "No space left on device"))
+    told: list[str] = []
+    with pytest.raises(OutputError) as exc:
+        generate(
+            request,
+            tmp_path / "out",
+            name="big",
+            sidecar=True,
+            on_saved=lambda p: told.append(p.name),
+        )
+    (outcome,) = exc.value.result.responses
+    assert [
+        (image.position, image.path.name, image.sidecar and image.sidecar.name, image.source)
+        for image in outcome.images
+    ] == [(1, "big_1.png", "big_1.json", inputs[0]), (2, "big_2.png", None, inputs[1])]
+    assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
+        (3, "the run stopped before it was reached", inputs[2])
+    ]
+    # Told of the one that is whole, and not of the one without its sidecar.
+    assert told == ["big_1.png"]

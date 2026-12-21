@@ -558,17 +558,29 @@ def test_json_prints_one_document(fake_api, tmp_path, capsys):
         "runs": [
             {
                 "sweep": {},
+                "sent": True,
                 "files": [str(saved)],
                 "sidecars": [],
                 "responses": [
                     {
-                        "images": [{"path": str(saved), "preview": None, "sidecar": None}],
+                        "images": [
+                            {
+                                "path": str(saved),
+                                "preview": None,
+                                "sidecar": None,
+                                "position": 1,
+                                "source": None,
+                                "converted": True,
+                            }
+                        ],
+                        "unsaved": [],
                         "text": ["Here you are."],
                         "no_image_reason": None,
                         "no_image_kind": None,
                     },
                     {
                         "images": [],
+                        "unsaved": [],
                         "text": [],
                         "no_image_reason": "the API's answer held nothing",
                         "no_image_kind": "empty",
@@ -1307,3 +1319,49 @@ def test_a_sweep_whose_last_images_name_would_not_fit_sends_nothing(fake_api, tm
     assert "Cannot write to the output directory" in capsys.readouterr().err
     assert calls == []
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_sweep_stops_when_a_file_cannot_be_written(fake_api, tmp_path, capsys, monkeypatch):
+    calls = fake_api()
+    refuse_to_create(monkeypatch, "_1.jpg", OSError(28, "No space left on device"))
+    argv = ["A cat", "--sweep", "temperature=0.1,0.5,1.0", "--name", "cat", "-o", str(tmp_path)]
+    assert run([*argv, "--json"]) == cli.EXIT_FAILED
+    out, err = capsys.readouterr()
+    # The other two would have been paid for, and had nowhere to go either.
+    assert len(calls) == 1
+    document = json.loads(out)
+    assert [run_["sent"] for run_ in document["runs"]] == [True, False, False]
+    not_sent = "an earlier run could not write to the output directory"
+    assert [run_["error"] for run_ in document["runs"]][1:] == [not_sent, not_sent]
+    assert "No space left on device" in document["error"]
+    assert f"2 runs after it not sent: {not_sent}.\n" in err
+    assert "1 of 3 runs failed, and 2 not sent.\n" in err
+    assert sorted(path.name for path in tmp_path.iterdir()) == []
+
+
+def test_the_last_run_of_a_sweep_that_cannot_write_leaves_none_unsent(
+    fake_api, tmp_path, capsys, monkeypatch
+):
+    fake_api()
+    refuse_to_create(monkeypatch, "cat_0.5_1.jpg", OSError(28, "No space left on device"))
+    argv = ["A cat", "--sweep", "temperature=0.1,0.5", "--name", "cat", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_FAILED
+    err = capsys.readouterr().err
+    assert "not sent" not in err
+    assert "1 of 2 runs failed.\n" in err
+
+
+def test_json_says_which_input_an_upscaled_image_is_of(fake_api, tmp_path, capsys):
+    inputs = [tmp_path / "blue.png", tmp_path / "green.png"]
+    for path in inputs:
+        path.write_bytes(png_bytes())
+    fake_api([response(image_part(), types.Part(inline_data=types.Blob(mime_type="image/png")))])
+    argv = ["--upscale", "--image-size", "4K", "--json", "-o", str(tmp_path / "out")]
+    assert run([*argv, "-i", str(inputs[0]), "-i", str(inputs[1])]) == 0
+    (answer,) = json.loads(capsys.readouterr().out)["runs"][0]["responses"]
+    assert [(image["position"], image["source"]) for image in answer["images"]] == [
+        (1, str(inputs[0]))
+    ]
+    assert answer["unsaved"] == [
+        {"position": 2, "reason": "it came empty", "source": str(inputs[1])}
+    ]

@@ -234,3 +234,23 @@ def test_an_svg_preview_that_came_without_its_data_keeps_its_place(api, tmp_path
         ("logo_2.png", None),
     ]
     assert [path.name for path in result.sidecars] == ["logo_1.json", "logo_2.json"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"candidates": 42},
+        {"candidates": [42]},
+        {"candidates": [{"content": 5}]},
+        {"candidates": [{"content": {"parts": 7}}]},
+        {"promptFeedback": 3},
+    ],
+)
+def test_an_answer_of_the_wrong_shape_is_a_generation_error_that_keeps_what_was_saved(
+    api, tmp_path, body
+):
+    connect, _ = api
+    client = connect((200, answer(IMAGE)), (200, body))
+    with pytest.raises(GenerationError, match="The API's answer could not be read") as exc:
+        generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
+    assert exc.value.result.files == (tmp_path / "cat_1.png",)

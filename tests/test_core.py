@@ -17,6 +17,7 @@ from gemini_imagegen import (
     GenerationResult,
     ImageRequest,
     NoImageKind,
+    OutputError,
     RequestError,
     ResponseOutcome,
     execution,
@@ -829,3 +830,170 @@ def test_a_stop_while_the_models_words_are_logged_keeps_why_there_was_no_image(
     # An image that was returned and not yet saved is not a response without one.
     assert (outcome.images, outcome.no_image_kind) == ((), kind)
     assert (outcome.no_image_reason is None) == (kind is None)
+
+
+def _upscale_of(tmp_path: Path, *colours: str) -> tuple[ImageRequest, list[Path]]:
+    inputs = [tmp_path / f"{colour}.png" for colour in colours]
+    for path, colour in zip(inputs, colours, strict=True):
+        Image.new("RGB", (4, 4), colour).save(path)
+    return ImageRequest(inputs=inputs, upscale=True, image_size="4K"), inputs
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+def test_an_upscale_says_which_input_each_image_is_of_and_which_has_none(
+    tmp_path, fake_api, missing
+):
+    request, inputs = _upscale_of(tmp_path, "blue", "green", "red")
+    parts = [image_part("blue"), image_part("green"), image_part("red")]
+    parts[missing] = blob_part(b"")
+    fake_api([response(*parts)])
+    (outcome,) = generate(request, tmp_path / "out", name="larger").responses
+    kept = [path for place, path in enumerate(inputs) if place != missing]
+    assert [image.source for image in outcome.images] == kept
+    assert [image.path.name for image in outcome.images] == ["larger_1.png", "larger_2.png"]
+    assert [image.position for image in outcome.images] == [
+        place + 1 for place in range(3) if place != missing
+    ]
+    (unsaved,) = outcome.unsaved
+    assert (unsaved.position, unsaved.reason, unsaved.source) == (
+        missing + 1,
+        "it came empty",
+        inputs[missing],
+    )
+
+
+@pytest.mark.parametrize("returned", [2, 4])
+def test_an_upscale_that_returns_another_number_of_images_names_no_inputs(
+    tmp_path, fake_api, caplog, returned
+):
+    request, _ = _upscale_of(tmp_path, "blue", "green", "red")
+    fake_api([response(*[image_part()] * returned)])
+    (outcome,) = generate(request, tmp_path / "out").responses
+    assert [image.source for image in outcome.images] == [None] * returned
+    assert [image.position for image in outcome.images] == list(range(1, returned + 1))
+    assert f"held {returned} images for 3 inputs; which is of which is not known" in caplog.text
+
+
+def test_only_an_upscale_has_sources(tmp_path, fake_api):
+    ref = tmp_path / "ref.png"
+    Image.new("RGB", (4, 4), "green").save(ref)
+    fake_api([response(image_part())])
+    (image,) = generate(ImageRequest("a cat", inputs=[ref]), tmp_path / "out").images
+    assert image.source is None
+
+
+def test_the_files_go_where_the_directory_was_when_the_run_was_made_ready(
+    tmp_path, fake_api, monkeypatch
+):
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    theirs = elsewhere / "output" / ".demo.claimed"
+    theirs.parent.mkdir(parents=True)
+    theirs.touch()
+    here.mkdir()
+    monkeypatch.chdir(here)
+    fake_api()
+    result = generate(
+        ImageRequest("a cat", number=2),
+        "output",
+        name="demo",
+        on_saved=lambda _: monkeypatch.chdir(elsewhere),
+    )
+    assert sorted(path.name for path in (here / "output").iterdir()) == ["demo_1.jpg", "demo_2.jpg"]
+    # Another run's claim, in a directory this one never wrote to.
+    assert [path.name for path in theirs.parent.iterdir()] == [".demo.claimed"]
+    # As the directory was given: relative to where the run started.
+    assert result.files == (Path("output/demo_1.jpg"), Path("output/demo_2.jpg"))
+
+
+@pytest.mark.parametrize(
+    ("argument", "value", "message"),
+    [
+        ("sidecar", "false", "sidecar must be True or False, not str"),
+        ("sidecar", 0, "sidecar must be True or False, not int"),
+        ("on_saved", "print", "on_saved must be a function, not str"),
+        ("output_dir", 3, "output_dir must be a path, not int"),
+    ],
+)
+def test_an_argument_of_the_wrong_type_is_refused_before_anything_is_sent(
+    tmp_path, fake_api, monkeypatch, argument, value, message
+):
+    calls = fake_api()
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(RequestError, match=message):
+        generate_image("A private prompt", **{argument: value})
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_on_saved_that_fails_is_warned_about_and_the_run_goes_on(tmp_path, fake_api, caplog):
+    calls = fake_api()
+    told = Mock(side_effect=ValueError("no such listener"))
+    result = generate(ImageRequest("a cat", number=2), tmp_path, name="cat", on_saved=told)
+    assert result.files == (tmp_path / "cat_1.jpg", tmp_path / "cat_2.jpg")
+    assert len(calls) == 2
+    assert f"on_saved failed for {tmp_path / 'cat_1.jpg'}: ValueError('no such listener')" in (
+        caplog.text
+    )
+
+
+def test_an_on_saved_that_fails_as_a_disk_does_is_not_taken_for_one(tmp_path, fake_api):
+    fake_api()
+    told = Mock(side_effect=OSError(28, "No space left on device"))
+    assert len(generate(ImageRequest("a cat"), tmp_path, on_saved=told).files) == 1
+
+
+def test_a_file_that_cannot_be_written_is_an_output_error(tmp_path, fake_api, monkeypatch):
+    fake_api([response(image_part("red"), image_part("blue"))])
+    refuse_to_create(monkeypatch, "_2.png", OSError(28, "No space left on device"))
+    with pytest.raises(OutputError, match="No space left on device") as exc:
+        generate(ImageRequest("two squares"), tmp_path, name="cat")
+    assert exc.value.result.files == (tmp_path / "cat_1.png",)
+    assert isinstance(exc.value, GenerationError)
+
+
+def test_a_request_that_fails_as_a_disk_does_is_not_an_output_error(tmp_path, fake_api):
+    fake_api([OSError(28, "No space left on device")])
+    with pytest.raises(GenerationError) as exc:
+        generate(ImageRequest("a cat"), tmp_path)
+    assert not isinstance(exc.value, OutputError)
+
+
+def test_a_bug_says_what_the_run_had_saved(tmp_path, fake_api):
+    fake_api([response(image_part()), TypeError("'int' object is not iterable")])
+    with pytest.raises(TypeError, match="not iterable") as exc:
+        generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
+    assert exc.value.__notes__ == [f"Saved before this error: {tmp_path / 'cat_1.png'}"]
+
+
+def test_a_bug_before_anything_was_saved_has_nothing_added(tmp_path, fake_api):
+    fake_api([TypeError("a bug")])
+    with pytest.raises(TypeError) as exc:
+        generate(ImageRequest("a cat"), tmp_path)
+    assert not hasattr(exc.value, "__notes__")
+
+
+def test_an_interrupt_while_cleaning_up_keeps_what_the_run_came_to(tmp_path, monkeypatch):
+    client, _ = fake_client()
+    client.close = Mock(side_effect=KeyboardInterrupt())
+    monkeypatch.setattr(execution, "create_client", lambda: client)
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("a cat"), tmp_path, name="cat")
+    assert stopped.value.result.files == (tmp_path / "cat_1.jpg",)
+
+
+def test_a_run_is_sent_once(tmp_path, fake_api):
+    calls = fake_api()
+    with execution.prepared([(ImageRequest("a cat"), "cat")], tmp_path) as (run,):
+        run.send()
+        with pytest.raises(RuntimeError, match="sent already"):
+            run.send()
+    assert len(calls) == 1
+
+
+def test_what_is_called_a_jpeg_and_is_not_an_image_is_not_saved(tmp_path, fake_api):
+    fake_api([response(blob_part(b"<html>Bad gateway</html>", "image/jpeg"))])
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert outcome.images == ()
+    assert outcome.no_image_kind is NoImageKind.UNREADABLE
+    assert [image.reason for image in outcome.unsaved] == ["it is not an image that can be read"]
+    assert list(tmp_path.iterdir()) == []

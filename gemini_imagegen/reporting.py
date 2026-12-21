@@ -9,9 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .inputs import YouTubeVideo
-from .request import (
-    ImageRequest,
-)
+from .request import ImageRequest
 from .result import GenerationResult
 from .settings import Run
 
@@ -35,7 +33,8 @@ class RunOutcome:
 
     run: Run
     result: GenerationResult
-    error: str | None = None  # why it stopped early, if it did
+    error: str | None = None  # why it stopped early or was not sent, if so
+    sent: bool = True  # False for a run that was given up before it started
 
 
 class OutputClosedError(BaseException):
@@ -149,6 +148,7 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
         "runs": [
             {
                 "sweep": dict(outcome.run.swept),
+                "sent": outcome.sent,
                 "files": paths(outcome.result.files),
                 "sidecars": paths(outcome.result.sidecars),
                 "responses": [
@@ -158,8 +158,19 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
                                 "path": str(image.path),
                                 "preview": shown(image.preview),
                                 "sidecar": shown(image.sidecar),
+                                "position": image.position,
+                                "source": shown(image.source),
+                                "converted": image.converted,
                             }
                             for image in response.images
+                        ],
+                        "unsaved": [
+                            {
+                                "position": image.position,
+                                "reason": image.reason,
+                                "source": shown(image.source),
+                            }
+                            for image in response.unsaved
                         ],
                         "text": list(response.text),
                         "no_image_reason": response.no_image_reason,

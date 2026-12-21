@@ -5,14 +5,15 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from google.genai import types
 from PIL import Image, ImageCms
 from PIL.JpegImagePlugin import JpegImageFile
 
-from gemini_imagegen import ImageRequest, formats
-from gemini_imagegen.output import OutputFiles
+from gemini_imagegen import ImageRequest, UnsavedImage, formats
+from gemini_imagegen.output import OutputFiles, WriteError
 from gemini_imagegen.records import read_record, record_of
 from gemini_imagegen.translation import returned_images
 from tests.helpers import blob_part, image_part, jpeg_part, numbered, png_bytes, svg_part
@@ -143,7 +144,9 @@ def test_an_empty_image_is_not_saved(tmp_path, caplog):
     files = OutputFiles(tmp_path, None, {})
     files.save_images(returned_images([blob_part(b"", "image/png"), jpeg_part()]))
     assert numbered(saved(files)) == ["1.jpg"]
-    assert "Skipped a returned image that was empty" in caplog.text
+    assert "Skipped returned image 1: it came empty" in caplog.text
+    assert files.unsaved == (UnsavedImage(1, "it came empty"),)
+    assert [image.position for image in files.images] == [2]
 
 
 def test_an_image_of_exactly_webps_limit_is_saved_as_webp(tmp_path):
@@ -263,7 +266,9 @@ def test_unreadable_part_is_skipped_with_a_warning(tmp_path, caplog):
         )
     )
     assert numbered(saved(files)) == ["1.png", "2.png"]
-    assert "Skipped a returned part of type 'audio/wav'" in caplog.text
+    assert "Skipped returned image 2: it is not an image that can be read" in caplog.text
+    assert [image.position for image in files.unsaved] == [2]
+    assert [image.position for image in files.images] == [1, 3]
 
 
 def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
@@ -271,7 +276,9 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
     files.save_images(returned_images([svg_part(), blob_part(b"junk", "application/octet-stream")]))
     files.save_images(returned_images([svg_part(), image_part()]))
     assert numbered(saved(files)) == ["1.svg", "2.svg", "2.png"]
-    assert "not a readable image" in caplog.text
+    assert "Skipped the preview of an SVG: it is not an image that can be read" in caplog.text
+    # A preview is part of its image, not an image that went missing.
+    assert files.unsaved == ()
 
 
 def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, caplog):
@@ -291,9 +298,7 @@ def test_images_are_every_image_saved_so_far(tmp_path):
     files.save_images(returned_images([image_part()]))
     # Asking does not use them up.
     assert numbered(image.path for image in files.images) == ["1.png", "2.png", "3.png"]
-    assert files.count == 3
-    assert numbered(image.path for image in files.saved_since(2)) == ["3.png"]
-    assert files.saved_since(3) == ()
+    assert [image.position for image in files.images] == [1, 2, 1]
 
 
 def test_each_image_file_is_announced_as_it_is_saved(tmp_path):
@@ -361,7 +366,7 @@ def test_each_image_names_its_preview_and_its_sidecar(tmp_path):
 def test_an_image_whose_sidecar_could_not_be_written_names_none(tmp_path):
     files = OutputFiles(tmp_path, None, {}, name="tabby", record={"prompt": "a cat"})
     (tmp_path / "tabby_1.json").mkdir()
-    with pytest.raises(FileExistsError):
+    with pytest.raises(WriteError, match="File exists"):
         files.save_images(returned_images([jpeg_part()]))
     (image,) = files.images
     assert (image.path, image.sidecar) == (tmp_path / "tabby_1.jpg", None)
@@ -434,7 +439,7 @@ def test_a_file_that_appears_under_the_runs_name_is_not_overwritten(tmp_path):
     intruder.write_bytes(b"someone else's")
     # The name is the run's own, so the file is not its doing: the run fails
     # sooner than write over it or go on under another name.
-    with pytest.raises(FileExistsError):
+    with pytest.raises(WriteError, match="File exists"):
         files.save_images(returned_images([image_part()]))
     assert intruder.read_bytes() == b"someone else's"
     assert [p.name for p in saved(files)] == ["gemini_20261219_213550_1.png"]
@@ -510,7 +515,7 @@ def test_a_file_that_fails_as_it_is_closed_is_not_left_behind(tmp_path, monkeypa
 def test_a_file_in_the_way_is_not_removed(tmp_path):
     files = OutputFiles(tmp_path, None, {}, name="tabby")
     (tmp_path / "tabby_1.jpg").write_bytes(b"someone else's")
-    with pytest.raises(FileExistsError):
+    with pytest.raises(WriteError, match="File exists"):
         files.save_images(returned_images([jpeg_part()]))
     assert (tmp_path / "tabby_1.jpg").read_bytes() == b"someone else's"
 
@@ -631,7 +636,7 @@ def test_an_image_whose_sidecar_could_not_be_written_is_not_announced(tmp_path):
     announced: list[Path] = []
     files = OutputFiles(tmp_path, None, {}, name="tabby", record={}, on_saved=announced.append)
     (tmp_path / "tabby_1.json").mkdir()
-    with pytest.raises(FileExistsError):
+    with pytest.raises(WriteError, match="File exists"):
         files.save_images(returned_images([jpeg_part()]))
     assert announced == []
     assert [image.path for image in files.images] == [tmp_path / "tabby_1.jpg"]
@@ -719,3 +724,101 @@ def test_a_file_that_appears_as_a_name_is_claimed_still_costs_the_name(tmp_path,
     with OutputFiles(tmp_path, None, {}, name="tabby") as files:
         files.save_images(returned_images([jpeg_part()]))
     assert saved(files) == (tmp_path / "tabby-2_1.jpg",)
+
+
+def test_a_file_is_named_for_what_it_holds_not_what_it_is_called(tmp_path):
+    files = OutputFiles(tmp_path, None, {})
+    png = png_bytes()
+    files.save_images(returned_images([blob_part(png, "image/jpeg"), blob_part(png, "audio/wav")]))
+    assert numbered(saved(files)) == ["1.png", "2.png"]
+    assert [path.read_bytes() for path in saved(files)] == [png, png]
+    assert [image.converted for image in files.images] == [False, False]
+
+
+def test_an_image_says_whether_it_was_converted(tmp_path):
+    files = OutputFiles(tmp_path, "webp", {})
+    files.save_images(returned_images([image_part()]))
+    assert [image.converted for image in files.images] == [True]
+
+
+@pytest.mark.parametrize("text", [b"Bad gateway", b""])
+def test_what_is_called_an_svg_and_is_not_one_is_not_saved(tmp_path, caplog, text):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part(text, "image/svg+xml"), jpeg_part()]))
+    # The raster is then an image of its own: there is no SVG for it to preview.
+    assert numbered(saved(files)) == ["1.jpg"]
+    assert [image.position for image in files.unsaved] == [1]
+    assert "(SVG preview)" not in caplog.text
+
+
+def test_an_svg_in_utf_16_is_an_svg(tmp_path):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part("<svg/>".encode("utf-16"), "image/svg+xml")]))
+    assert numbered(saved(files)) == ["1.svg"]
+
+
+def _cmyk_tiff() -> bytes:
+    buffer = io.BytesIO()
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    Image.new("CMYK", (4, 4), (0, 255, 255, 0)).save(buffer, format="TIFF", icc_profile=profile)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("output_format", "suffix"), [(None, "png"), ("png", "png"), ("jpeg", "jpg"), ("webp", "webp")]
+)
+def test_an_image_in_another_colour_space_is_converted_whatever_the_format(
+    tmp_path, output_format, suffix
+):
+    files = OutputFiles(tmp_path, output_format, {})
+    files.save_images(returned_images([blob_part(_cmyk_tiff(), "image/tiff")]))
+    assert numbered(saved(files)) == [f"1.{suffix}"]
+    with Image.open(saved(files)[0]) as image:
+        assert image.mode == "RGB"
+        # The profile was of the colours it had, not of the ones it has.
+        assert "icc_profile" not in image.info
+        red, green, blue = image.tobytes()[:3]
+    assert red > 200
+    assert green < 60
+    assert blue < 60
+
+
+def test_an_image_that_was_read_and_cannot_be_encoded_is_saved_as_it_came(
+    tmp_path, monkeypatch, caplog
+):
+    def encode(_image: Image.Image, _metadata: object) -> bytes:
+        raise OSError("encoder error -2")
+
+    monkeypatch.setattr(formats, "FALLBACK_FORMAT", formats.FALLBACK_FORMAT._replace(encode=encode))
+    monkeypatch.setattr("gemini_imagegen.output.FALLBACK_FORMAT", formats.FALLBACK_FORMAT)
+    tiff = _cmyk_tiff()
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part(tiff, "image/tiff")]))
+    assert numbered(saved(files)) == ["1.tiff"]
+    assert saved(files)[0].read_bytes() == tiff
+    assert "could not be converted (encoder error -2)" in caplog.text
+    assert files.unsaved == ()
+
+
+def test_nothing_is_written_once_the_files_are_closed(tmp_path):
+    files = OutputFiles(tmp_path, None, {}, name="tabby")
+    files.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        files.save_images(returned_images([jpeg_part()]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_write_that_fails_is_reported_though_its_file_cannot_be_removed(tmp_path, monkeypatch):
+    class Full(io.BytesIO):
+        def write(self, _data: object) -> int:
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "open", lambda _self, *_args, **_kwargs: Full())
+    files = OutputFiles.__new__(OutputFiles)
+    vars(files).update(
+        _directory=tmp_path, _shown=Path("out"), _name="tabby", _count=1, _claim=tmp_path / "c"
+    )
+    monkeypatch.setattr(Path, "unlink", Mock(side_effect=PermissionError("locked")))
+    with pytest.raises(WriteError, match="No space left on device") as exc:
+        files._create(".jpg", b"data")
+    assert exc.value.filename == "out/tabby_1.jpg"

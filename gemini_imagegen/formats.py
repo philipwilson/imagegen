@@ -16,8 +16,8 @@ __all__ = [
     "OUTPUT_FORMATS",
     "Format",
     "carries_metadata",
+    "format_holding",
     "format_named",
-    "format_of",
     "media_type",
     "stores_alpha",
 ]
@@ -73,13 +73,21 @@ def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
     return _saved(image, "JPEG", icc_profile=icc_profile, quality=_JPEG_QUALITY)
 
 
+def _starts(signature: bytes) -> Callable[[bytes], bool]:
+    return lambda data: data.startswith(signature)
+
+
+def _is_webp(data: bytes) -> bool:
+    return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
 class Format(NamedTuple):
     """Everything this package knows about one output format."""
 
     name: str  # what the format is asked for by
     extension: str
-    mime_type: str
     encode: Callable[[Image.Image, Mapping[str, str]], bytes]
+    holds: Callable[[bytes], bool]  # whether data starts as a file in it does
     has_alpha: bool = True  # can hold a transparent image
     max_side: int | None = None  # the longest side it can encode, if limited
     embeds_metadata: bool = False  # the encoder writes the request's metadata
@@ -99,13 +107,12 @@ class Format(NamedTuple):
 _FORMATS = {
     known.name: known
     for known in (
-        Format("png", "png", "image/png", _encode_png, embeds_metadata=True),
-        Format("webp", "webp", "image/webp", _encode_webp, max_side=_WEBP_MAX_SIDE),
-        Format("jpeg", "jpg", "image/jpeg", _encode_jpeg, has_alpha=False),
+        Format("png", "png", _encode_png, _starts(b"\x89PNG\r\n\x1a\n"), embeds_metadata=True),
+        Format("webp", "webp", _encode_webp, _is_webp, max_side=_WEBP_MAX_SIDE),
+        Format("jpeg", "jpg", _encode_jpeg, _starts(b"\xff\xd8\xff"), has_alpha=False),
     )
 }
 OUTPUT_FORMATS = tuple(_FORMATS)
-_BY_MIME_TYPE = {known.mime_type: known for known in _FORMATS.values()}
 # What an image is converted to when the format asked for cannot hold it, or
 # when none was asked for and it came in a format not in the table: this one
 # has no side limit and loses nothing.
@@ -132,6 +139,11 @@ def format_named(output_format: str) -> Format:
     return _FORMATS[output_format]
 
 
-def format_of(mime_type: str) -> Format | None:
-    """The format of data the API calls mime_type, or None if it is not in the table."""
-    return _BY_MIME_TYPE.get(media_type(mime_type))
+def format_holding(data: bytes) -> Format | None:
+    """The format data is in, going by how it starts, or None if it is not in the table.
+
+    By the data and not by what the API calls it: a file is given the
+    extension of what it holds. Only its first bytes are looked at, so data
+    in a format can still be cut short or damaged further in.
+    """
+    return next((known for known in _FORMATS.values() if known.holds(data)), None)

@@ -1,7 +1,7 @@
 """Command-line interface for Gemini image generation.
 
 Exit status: 0 if every request was answered and at least one file was saved,
-1 if a request failed or nothing was saved, 2 for a command that could not be
+1 if a request failed, a run was not sent or nothing was saved, 2 for a command that could not be
 run as written (a mistake on the command line or in the config file, an
 unusable input file or an output directory that cannot be written to), 130 if
 interrupted.
@@ -25,7 +25,13 @@ from typing import Any
 from dotenv import dotenv_values, find_dotenv
 
 from .arguments import UsageError, build_parser, parser_and_options
-from .errors import GenerationError, GenerationInterrupted, ImagegenError, RequestError
+from .errors import (
+    GenerationError,
+    GenerationInterrupted,
+    ImagegenError,
+    OutputError,
+    RequestError,
+)
 from .reporting import (
     Console,
     OutputClosedError,
@@ -37,6 +43,7 @@ from .reporting import (
     summary,
     write_stdout,
 )
+from .result import GenerationResult
 from .settings import load_plan
 
 __all__ = ["build_parser", "main"]
@@ -46,6 +53,8 @@ EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 # Given as the prompt, it stands for standard input, as it does for a file elsewhere.
 _STDIN = "-"
+# Why a run was not sent, after one before it could not write its files.
+_NOT_SENT = "an earlier run could not write to the output directory"
 # Set to one of these, python-dotenv's own switch keeps the file from being read.
 _DOTENV_DISABLED = ("PYTHON_DOTENV_DISABLED", ("1", "true", "t", "yes", "y"))
 
@@ -183,11 +192,15 @@ def _run(arguments: Sequence[str]) -> int:
                     if run.swept:
                         write_stdout(f"Sweep {number}/{len(plan.runs)}: {run.sweep}")
                     write_stdout(summary(run.request))
-                # A run that fails is not the end of the command: the next may fare better.
+                # A run that fails is not the end of the command: the next may
+                # fare better. Unless what failed was writing a file: the rest
+                # write to the same place, and would be paid for all the same.
+                cannot_write = False
                 try:
                     outcome = RunOutcome(run, prepared_run.send())
                 except GenerationError as e:
                     outcome = RunOutcome(run, e.result, str(e))
+                    cannot_write = isinstance(e, OutputError)
                 except GenerationInterrupted as e:
                     outcomes.append(RunOutcome(run, e.result, "Interrupted"))
                     raise
@@ -195,6 +208,18 @@ def _run(arguments: Sequence[str]) -> int:
                 outcomes.append(outcome)
                 if outcome.error is not None:
                     report_failure(outcome, progress)
+                if cannot_write:
+                    not_sent = plan.runs[number:]
+                    outcomes.extend(
+                        RunOutcome(later, GenerationResult(), _NOT_SENT, sent=False)
+                        for later in not_sent
+                    )
+                    if not_sent:
+                        print(
+                            f"{format_count(len(not_sent), 'run')} after it not sent: {_NOT_SENT}.",
+                            file=sys.stderr,
+                        )
+                    break
     except ImagegenError as e:
         # Nothing a later run could do better: a mistake in the command, or no credentials.
         if as_json:
@@ -209,10 +234,15 @@ def _run(arguments: Sequence[str]) -> int:
 
     if as_json:
         print_document(outcomes, None)
-    failed = sum(outcome.error is not None for outcome in outcomes)
+    failed = sum(outcome.error is not None and outcome.sent for outcome in outcomes)
     if failed:
         if len(outcomes) > 1:
-            print(f"{failed} of {format_count(len(outcomes), 'run')} failed.", file=sys.stderr)
+            unsent = sum(not outcome.sent for outcome in outcomes)
+            print(
+                f"{failed} of {format_count(len(outcomes), 'run')} failed"
+                f"{f', and {unsent} not sent' if unsent else ''}.",
+                file=sys.stderr,
+            )
         return EXIT_FAILED
     saved = sum(len(outcome.result.files) for outcome in outcomes)
     if not saved:

@@ -8,7 +8,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
 from time import sleep
@@ -22,15 +22,17 @@ from .client import CLIENT_ERRORS, closed_afterwards, create_client
 from .errors import (
     GenerationError,
     GenerationInterrupted,
+    OutputError,
     RequestError,
     UnreadableResponseError,
 )
+from .inputs import ImageFile
 from .naming import DEFAULT_OUTPUT_DIR, check_name
-from .output import SVG_SUFFIX, OutputFiles
+from .output import SVG_SUFFIX, OutputFiles, WriteError
 from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageRequest
-from .result import GenerationResult, ResponseOutcome
+from .result import GenerationResult, ResponseOutcome, SavedImage, UnsavedImage
 from .translation import ModelResponse, build_config, build_contents, read_response
 
 __all__ = ["PreparedRun", "prepared"]
@@ -55,14 +57,22 @@ _STOPS: tuple[type[BaseException], ...] = (*_EXPECTED_FAILURES, KeyboardInterrup
 _RETRIED_STATUSES = (429, 503)
 _RETRY_WAITS_SECONDS = (2, 8)
 
+# What the SDK raises, taking apart an answer that is JSON of the wrong shape:
+# a number where a list belongs, say.
+_WRONG_SHAPE: tuple[type[Exception], ...] = (TypeError, AttributeError, KeyError, IndexError)
+# The SDK's functions that take an answer apart all begin with this
+# (google-genai 3.9, December 2026).
+_SDK_RESPONSE_READER = "_GenerateContentResponse_from_"
+
 
 @dataclass(frozen=True)
 class PreparedRun:
     """A request that is ready to send: its inputs read and its files' name claimed.
 
     send() sends it and returns or raises what generate() does. It is good
-    for the block of the prepared() that made it, and raises RuntimeError
-    after it: by then the name may be another run's.
+    once, within the block of the prepared() that made it, and raises
+    RuntimeError after either: a run is sent once, and after the block its
+    name may be another run's.
     """
 
     request: ImageRequest
@@ -94,6 +104,14 @@ def prepared(
 
     Raises RequestError and CredentialsError as generate() does.
     """
+    if not isinstance(output_dir, (str, Path)):
+        raise RequestError(f"output_dir must be a path, not {type(output_dir).__name__}")
+    # Asked for as True or False and nothing like them: 'false' is not False,
+    # and a sidecar holds the prompt.
+    if not isinstance(sidecar, bool):
+        raise RequestError(f"sidecar must be True or False, not {type(sidecar).__name__}")
+    if on_saved is not None and not callable(on_saved):
+        raise RequestError(f"on_saved must be a function, not {type(on_saved).__name__}")
     directory = Path(output_dir)
     if "\0" in str(directory):
         raise RequestError("The output directory's name cannot hold a null character")
@@ -108,12 +126,16 @@ def prepared(
         if client is None:
             client = stack.enter_context(closed_afterwards(create_client()))
         ended = False
+        sent: set[OutputFiles] = set()
 
         def send(
             request: ImageRequest, content: list[types.PartUnionDict], files: OutputFiles
         ) -> GenerationResult:
             if ended:
                 raise RuntimeError("This run's prepared() block has ended; nothing was sent")
+            if files in sent:
+                raise RuntimeError("This run was sent already; nothing was sent again")
+            sent.add(files)
             return _send(request, content, client, files)
 
         runs = []
@@ -172,45 +194,81 @@ def _send(
     """
     config = build_config(request, vertexai=bool(client.vertexai))
     outcomes: list[ResponseOutcome] = []
-    # Response i: how many images were saved before it, and what it held,
-    # which is None until the response is in hand.
-    i = saved_before = 0
+    # The response in hand that is not among the outcomes yet, and how many
+    # images had been saved, and not saved, before it.
     answer: ModelResponse | None = None
+    before = (0, 0)
     try:
         for i in range(request.number):
-            saved_before, answer = files.count, None
+            before = (len(files.images), len(files.unsaved))
             label = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", label)
             answer = read_response(_response(client, request.model_id, contents, config, label))
             for text in answer.text:
                 log.info("Model response: %s", text)
             files.save_images(answer.images)
-            images = files.saved_since(saved_before)
-            kind, reason = (None, None) if images else answer.no_image
+            outcome = _outcome(request, answer, files, before, finished=True)
             # Reported before it is warned about: a stop during the warning keeps it whole.
-            outcomes.append(ResponseOutcome(images, answer.text, reason, kind))
+            outcomes.append(outcome)
+            returned, answer = len(answer.images), None
+            images = outcome.images
             if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
                 log.warning("Response%s held no SVG, only a raster image.", label)
-            if reason is not None:
-                log.warning("Response%s held no image: %s.", label, reason)
+            if request.upscale and returned != len(request.inputs):
+                log.warning(
+                    "Response%s held %d images for %d inputs; which is of which is not known.",
+                    label,
+                    returned,
+                    len(request.inputs),
+                )
+            if outcome.no_image_reason is not None:
+                log.warning("Response%s held no image: %s.", label, outcome.no_image_reason)
     except _STOPS as e:
-        # A response that was received and is not among the outcomes yet is
-        # reported with whatever of it was saved.
-        if answer is not None and len(outcomes) == i:
-            # Why it held no image is known if it returned none with anything
-            # in it. If it returned one that was not saved yet, that is the
-            # stop's doing, not the response's.
-            has_data = any(image.data for image in answer.images)
-            kind, reason = (None, None) if has_data else answer.no_image
-            outcomes.append(
-                ResponseOutcome(files.saved_since(saved_before), answer.text, reason, kind)
-            )
+        if answer is not None:
+            outcomes.append(_outcome(request, answer, files, before, finished=False))
         result = GenerationResult(tuple(outcomes))
         if isinstance(e, KeyboardInterrupt):
             raise GenerationInterrupted(result) from e
+        failure = OutputError if isinstance(e, WriteError) else GenerationError
         # Some failures, a network timeout among them, carry no message.
-        raise GenerationError(str(e) or type(e).__name__, result) from e
+        raise failure(str(e) or type(e).__name__, result) from e
+    except Exception as e:
+        # A bug, here or in the SDK, raised as it is. What the run had saved
+        # is on disk all the same, and the traceback would not say so.
+        saved = [str(path) for image in files.images for path in image.files]
+        if saved:
+            e.add_note(f"Saved before this error: {', '.join(saved)}")
+        raise
     return GenerationResult(tuple(outcomes))
+
+
+def _outcome(
+    request: ImageRequest,
+    answer: ModelResponse,
+    files: OutputFiles,
+    before: tuple[int, int],
+    *,
+    finished: bool,
+) -> ResponseOutcome:
+    """What answer came to: what files holds of it beyond the counts in before.
+
+    finished says that all of it was gone through, and not that the run was
+    stopped part of the way. Why it held no image is known if it was, or if
+    it returned none with anything in it; if it returned one that was not
+    saved yet, that is the stop's doing and not the response's.
+    """
+    images: tuple[SavedImage, ...] = files.images[before[0] :]
+    unsaved: tuple[UnsavedImage, ...] = files.unsaved[before[1] :]
+    # An upscale returns an image for each input, in their order (seen
+    # December 2026). With as many images as inputs, each is taken to be of
+    # the input in its place; with more or fewer, none is.
+    if request.upscale and len(answer.images) == len(request.inputs):
+        sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
+        images = tuple(replace(image, source=sources[image.position - 1]) for image in images)
+        unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)
+    explained = finished or not any(image.data for image in answer.images)
+    kind, reason = answer.no_image if explained and not images else (None, None)
+    return ResponseOutcome(images, answer.text, reason, kind, unsaved)
 
 
 def _response(
@@ -256,3 +314,21 @@ def _response(
                 wait,
             )
             sleep(wait)
+        except _WRONG_SHAPE as e:
+            # Raised anywhere else, by the SDK or by this package, it is a bug.
+            if not _raised_reading_the_answer(e):
+                raise
+            raise UnreadableResponseError(
+                f"The API's answer could not be read: it is not shaped as a response is "
+                f"({type(e).__name__}: {e})"
+            ) from e
+
+
+def _raised_reading_the_answer(error: Exception) -> bool:
+    """Whether error came out of the SDK's taking apart of an answer it had received."""
+    traceback = error.__traceback__
+    while traceback is not None:
+        if traceback.tb_frame.f_code.co_name.startswith(_SDK_RESPONSE_READER):
+            return True
+        traceback = traceback.tb_next
+    return False

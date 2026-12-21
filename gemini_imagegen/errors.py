@@ -10,6 +10,7 @@ __all__ = [
     "GenerationError",
     "GenerationInterrupted",
     "ImagegenError",
+    "OutputError",
     "RequestError",
     "UnreadableResponseError",
 ]
@@ -45,7 +46,7 @@ class GenerationError(ImagegenError):
     """A run failed once it was under way.
 
     The API refused or failed a request, the network failed, or a file could
-    not be written. result is what the run came to before that: every
+    not be written (an OutputError). result is what the run came to before that: every
     response received, the last of them possibly saved only in part.
     __cause__ is the underlying error.
     """
@@ -53,6 +54,16 @@ class GenerationError(ImagegenError):
     def __init__(self, message: str, result: GenerationResult | None = None) -> None:
         super().__init__(message)
         self.result = GenerationResult() if result is None else result
+
+
+class OutputError(GenerationError):
+    """A run failed because a file of its own could not be written.
+
+    The disk is full, say, or the directory has gone. Unlike a request the
+    API refused, it is no likelier to go well for the next run that writes
+    to the same place. result is as on GenerationError; what was written
+    before the failure is in it.
+    """
 
 
 class GenerationInterrupted(KeyboardInterrupt):

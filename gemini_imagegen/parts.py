@@ -8,7 +8,7 @@ from pathlib import Path
 from google.genai import types
 from PIL import Image, UnidentifiedImageError
 
-from ._images import UNREADABLE_IMAGE, upright
+from ._images import UNREADABLE_IMAGE, in_png_mode, upright
 from .errors import RequestError
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
 
@@ -42,8 +42,6 @@ _HEIF_MIME_TYPES = {
     b"mif1": "image/heif",
     b"msf1": "image/heif",
 }
-# The modes Pillow can write to a PNG file.
-_PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
 # The EXIF tag saying how a photo is to be turned for display, and its values
 # that turn it on its side, swapping width and height.
 _EXIF_ORIENTATION = 0x0112
@@ -218,9 +216,7 @@ def _displayed_size(image: Image.Image) -> tuple[int, int]:
 def _png_copy(image: Image.Image) -> bytes:
     """image re-encoded as a PNG, for a format that is not sent as it is."""
     # The copy has no EXIF data, so it is turned the way the original is displayed.
-    copy = upright(image)
-    if copy.mode not in _PNG_MODES:
-        copy = copy.convert("RGBA" if "A" in copy.getbands() else "RGB")
+    copy = in_png_mode(upright(image))
     buffer = io.BytesIO()
     copy.save(buffer, format="PNG")
     return buffer.getvalue()

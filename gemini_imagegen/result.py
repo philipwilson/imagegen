@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-__all__ = ["GenerationResult", "NoImageKind", "ResponseOutcome", "SavedImage"]
+__all__ = ["GenerationResult", "NoImageKind", "ResponseOutcome", "SavedImage", "UnsavedImage"]
 
 
 class NoImageKind(Enum):
@@ -27,16 +27,45 @@ class SavedImage:
         preview: The raster preview of an SVG, if the response held one.
         sidecar: The record written beside the image, if one was asked for
             and was written.
+        position: Its place among the images the response returned, from 1.
+            The places of images that were not saved are in the response's
+            unsaved, so a gap in the numbers is an image that is missing.
+        source: The input it is the enlarged copy of, when upscaling. None
+            for anything else, and when the response held more or fewer
+            images than there were inputs, so that which is of which is
+            not known.
+        converted: Whether the file is a copy re-encoded here, and so was
+            decoded in full. False for an image saved as it came, of which
+            only the first bytes were checked, to see what format it is in.
     """
 
     path: Path
     preview: Path | None = None
     sidecar: Path | None = None
+    position: int = 1
+    source: Path | None = None
+    converted: bool = False
 
     @property
     def files(self) -> tuple[Path, ...]:
         """The image and its preview, without the sidecar."""
         return (self.path,) if self.preview is None else (self.path, self.preview)
+
+
+@dataclass(frozen=True)
+class UnsavedImage:
+    """An image a response returned that could not be saved.
+
+    Attributes:
+        position: Its place among the images the response returned, from 1.
+        reason: Why it was not saved: it came empty, or is not an image.
+        source: The input it would have been the enlarged copy of, as on
+            SavedImage.
+    """
+
+    position: int
+    reason: str
+    source: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -51,12 +80,15 @@ class ResponseOutcome:
             answered in words alone. None if images is not empty.
         no_image_kind: The same as one of a few kinds, for a program to act
             on; the sentence is for a person. None if images is not empty.
+        unsaved: The images it returned that could not be saved, in order.
+            A response can have some of each: images says what was kept.
     """
 
     images: tuple[SavedImage, ...] = ()
     text: tuple[str, ...] = ()
     no_image_reason: str | None = None
     no_image_kind: NoImageKind | None = None
+    unsaved: tuple[UnsavedImage, ...] = ()
 
     @property
     def files(self) -> tuple[Path, ...]:

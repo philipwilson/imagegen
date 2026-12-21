@@ -14,6 +14,7 @@ from .errors import (
     GenerationError,
     GenerationInterrupted,
     ImagegenError,
+    OutputError,
     RequestError,
 )
 from .formats import OUTPUT_FORMATS
@@ -39,7 +40,7 @@ from .request import (
     ImageOptions,
     ImageRequest,
 )
-from .result import GenerationResult, NoImageKind, ResponseOutcome, SavedImage
+from .result import GenerationResult, NoImageKind, ResponseOutcome, SavedImage, UnsavedImage
 
 if TYPE_CHECKING:
     from .client import API_KEY_VARIABLES, REQUEST_TIMEOUT_SECONDS, create_client
@@ -104,10 +105,12 @@ __all__ = [
     "Input",
     "ModelSpec",
     "NoImageKind",
+    "OutputError",
     "PdfFile",
     "RequestError",
     "ResponseOutcome",
     "SavedImage",
+    "UnsavedImage",
     "VideoFile",
     "YouTubeVideo",
     "__version__",

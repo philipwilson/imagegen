@@ -39,6 +39,7 @@ from typing import Unpack
 
 from google import genai
 
+from .errors import GenerationInterrupted
 from .execution import prepared
 from .naming import DEFAULT_OUTPUT_DIR
 from .request import ImageOptions, ImageRequest
@@ -71,7 +72,10 @@ def generate(
     result names its sidecar.
 
     on_saved is called with the path of each image file, previews included,
-    once it and its sidecar are written: a way to follow a long run.
+    once it and its sidecar are written: a way to follow a long run. It is
+    told and no more. An Exception it raises is logged as a warning and the
+    run goes on, since the file is saved either way; an interrupt it raises
+    stops the run as any other does.
 
     client is the genai client to send it with, for a caller that has one or
     sends many requests. Left out, one is created from the environment (see
@@ -84,19 +88,28 @@ def generate(
 
     Raises:
         RequestError: an input file is missing or unusable, name is not a
-            plain file name, or output_dir cannot be written to; nothing
-            was sent.
+            plain file name, output_dir cannot be written to, or sidecar or
+            on_saved is not what it should be; nothing was sent.
         CredentialsError: no credentials were found; nothing was sent, and
             output_dir was not created.
         GenerationError: the run failed; its result is what the run came to
-            before that, any images saved among it, and __cause__ is the failure.
+            before that, any images saved among it, and __cause__ is the
+            failure. It is an OutputError if what failed was writing a file.
         GenerationInterrupted: the run was interrupted (it is a
             KeyboardInterrupt); its result is what the run came to before that.
     """
-    with prepared(
-        [(request, name)], output_dir, sidecar=sidecar, client=client, on_saved=on_saved
-    ) as (run,):
-        return run.send()
+    result = None
+    try:
+        with prepared(
+            [(request, name)], output_dir, sidecar=sidecar, client=client, on_saved=on_saved
+        ) as (run,):
+            result = run.send()
+    except KeyboardInterrupt as e:
+        if result is None:
+            raise
+        # Interrupted while cleaning up, after a run that finished: what it came to is kept.
+        raise GenerationInterrupted(result) from e
+    return result
 
 
 def generate_image(

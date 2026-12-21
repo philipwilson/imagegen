@@ -917,3 +917,33 @@ def test_an_on_saved_that_is_owed_ends_the_run_when_it_fails(tmp_path):
         files.save_images(returned_images([jpeg_part(), jpeg_part()]))
     assert [image.path.name for image in files.images] == ["tabby_1.jpg"]
     assert [image.position for image in files.unsaved] == [2]
+
+
+@pytest.mark.parametrize("encoding", ["x-bad-encoding", "shift_jis"])
+def test_an_svg_in_an_encoding_that_cannot_be_read_does_not_stop_the_others(tmp_path, encoding):
+    document = f'<?xml version="1.0" encoding="{encoding}"?><svg/>'.encode("ascii")
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(
+        returned_images([image_part(), blob_part(document, "image/svg+xml"), image_part()])
+    )
+    assert numbered(saved(files)) == ["1.png", "2.png"]
+    assert [image.position for image in files.images] == [1, 3]
+    assert [image.position for image in files.unsaved] == [2]
+
+
+@pytest.mark.parametrize("image_format", ["TIFF", "GIF", "BMP"])
+def test_any_raster_after_an_svg_is_its_preview_whatever_it_is_called(tmp_path, image_format):
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buffer, format=image_format)
+    files = OutputFiles(tmp_path, None, {}, record={"prompt": "a logo"})
+    files.save_images(returned_images([svg_part(), blob_part(buffer.getvalue(), "image/svg+xml")]))
+    assert numbered(saved(files)) == ["1.svg", "1.png"]
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_the_history_of_a_run_holds_none_of_its_images(tmp_path):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([jpeg_part()]))
+    (kept,) = files._responses
+    assert kept.returned == 1
+    assert not any(isinstance(value, (bytes, tuple)) for value in vars(kept).values())

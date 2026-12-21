@@ -27,7 +27,15 @@ from .naming import timed_name
 from .records import SIDECAR_SUFFIX, sidecar_bytes
 from .result import SavedImage, UnsavedImage
 
-__all__ = ["SVG_SUFFIX", "OutputFiles", "ResponseImages", "ReturnedImage", "WriteError"]
+__all__ = [
+    "SVG_SUFFIX",
+    "OutputFiles",
+    "ResponseImages",
+    "ReturnedGroup",
+    "ReturnedImage",
+    "WriteError",
+    "in_order",
+]
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +67,7 @@ class _Kind(Enum):
     """What a returned part is, going by its data as much as by what it is called."""
 
     SVG = "svg"  # called an SVG, and a document whose root element is svg
-    NOT_SVG = "not svg"  # called an SVG, and neither that nor a raster in a known format
+    NOT_SVG = "not svg"  # called an SVG, and neither that nor any image that can be read
     RASTER = "raster"  # anything else: a raster image, if it is an image at all
 
 
@@ -67,7 +75,15 @@ def _kind(returned: ReturnedImage) -> _Kind:
     """What returned is. A PNG called an SVG is a raster; an error page called one is not an SVG."""
     if media_type(returned.mime_type) != _SVG_MIME_TYPE or format_holding(returned.data):
         return _Kind.RASTER
-    return _Kind.SVG if _root_is_svg(returned.data) else _Kind.NOT_SVG
+    if _root_is_svg(returned.data):
+        return _Kind.SVG
+    # A raster in a format that is only saved converted (a TIFF, say) is one
+    # here too, as it will be when it is saved.
+    try:
+        Image.open(io.BytesIO(returned.data)).close()
+    except UNREADABLE_IMAGE:
+        return _Kind.NOT_SVG
+    return _Kind.RASTER
 
 
 def _root_is_svg(data: bytes) -> bool:
@@ -84,13 +100,16 @@ def _root_is_svg(data: bytes) -> bool:
             reader.feed(data[start : start + _XML_CHUNK_BYTES])
             for _, root in reader.read_events():
                 return bool(root.tag in ("svg", f"{{{_SVG_NAMESPACE}}}svg"))
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, LookupError, ValueError):
+        # Not XML, or XML in an encoding the reader does not know (a
+        # LookupError) or cannot read a byte at a time (a ValueError): each
+        # seen with Python 3.13, December 2026.
         pass
     return False
 
 
 @dataclass(frozen=True)
-class _Image:
+class ReturnedGroup:
     """One image a response returned, in its place: an SVG has the raster that came after it."""
 
     position: int
@@ -99,7 +118,7 @@ class _Image:
     preview: ReturnedImage | None = None
 
 
-def _in_order(returned: Iterable[ReturnedImage]) -> tuple[_Image, ...]:
+def in_order(returned: Iterable[ReturnedImage]) -> tuple[ReturnedGroup, ...]:
     """The images a response returned, each with its position, from 1.
 
     A raster that follows an SVG is its preview, readable or not, and
@@ -107,43 +126,39 @@ def _in_order(returned: Iterable[ReturnedImage]) -> tuple[_Image, ...]:
     to use (December 2026); a raster that came first is an image of its
     own. What each part is is decided once, here (see _kind).
     """
-    images: list[_Image] = []
+    images: list[ReturnedGroup] = []
     for part in returned:
         kind = _kind(part)
         last = images[-1] if images else None
         if kind is _Kind.RASTER and last is not None and last.is_svg and last.preview is None:
             images[-1] = replace(last, preview=part)
         else:
-            images.append(_Image(len(images) + 1, part, is_svg=kind is _Kind.SVG))
+            images.append(ReturnedGroup(len(images) + 1, part, is_svg=kind is _Kind.SVG))
     return tuple(images)
 
 
 @dataclass
 class ResponseImages:
-    """The images one response returned, and what has become of each so far.
+    """What has become of the images one response returned, so far.
 
-    They are put in order as this is built, an SVG and its preview as one,
-    so that every one of them has its position before any is saved. saved
-    and unsaved are filled as they are gone through; all_unsaved() adds
-    the ones that never were.
+    returned is how many there were, an SVG and its preview being one.
+    saved and unsaved are filled as they are gone through; all_unsaved()
+    adds the ones that never were. It holds no image itself, only what was
+    made of each, so that it can outlive them.
     """
 
-    returned: tuple[_Image, ...] = ()
+    returned: int = 0
     saved: list[SavedImage] = field(default_factory=list)
     unsaved: list[UnsavedImage] = field(default_factory=list)
-
-    @classmethod
-    def of(cls, returned: Iterable[ReturnedImage]) -> "ResponseImages":
-        return cls(_in_order(returned))
 
     def all_unsaved(self) -> tuple[UnsavedImage, ...]:
         """unsaved, and every image that is in neither list because the run stopped before it."""
         known = {image.position for image in self.saved}
         known.update(image.position for image in self.unsaved)
         never = [
-            UnsavedImage(image.position, _STOPPED_BEFORE_REACHED)
-            for image in self.returned
-            if image.position not in known
+            UnsavedImage(position, _STOPPED_BEFORE_REACHED)
+            for position in range(1, self.returned + 1)
+            if position not in known
         ]
         return (*self.unsaved, *never)
 
@@ -443,21 +458,25 @@ class OutputFiles:
         """Every returned image so far that could not be saved, in order."""
         return tuple(image for response in self._responses for image in response.all_unsaved())
 
-    def save_images(self, returned: Iterable[ReturnedImage] | ResponseImages) -> None:
-        """Save the images one response returned, noting what became of each.
+    def save_images(self, returned: Iterable[ReturnedImage]) -> None:
+        """Save the images one response returned: save_groups() of them in order."""
+        self.save_groups(in_order(returned), ResponseImages())
 
-        returned is the images, or a ResponseImages made of them, whose
-        saved and unsaved lists are then the ones filled. Every image has
-        its position, and one that is not saved is unsaved: one that is not
-        an image, and one that could not be written. If this raises, those
-        after it are in neither list (see ResponseImages.all_unsaved). An
-        SVG and its preview are one image, with one file number.
+    def save_groups(self, images: tuple[ReturnedGroup, ...], into: ResponseImages) -> None:
+        """Save what in_order() made of a response's images, noting in into what became of each.
+
+        Every image has its position, and one that is not saved is
+        unsaved: one that is not an image, and one that could not be
+        written. If this raises, those after it are in neither list (see
+        ResponseImages.all_unsaved). An SVG and its preview are one image,
+        with one file number.
 
         Raises WriteError if a file cannot be written.
         """
-        into = returned if isinstance(returned, ResponseImages) else ResponseImages.of(returned)
+        into.returned = len(images)
+        # Kept for the whole run, which is why it holds none of the images.
         self._responses.append(into)
-        for image in into.returned:
+        for image in images:
             try:
                 self._save(image, into)
             except BaseException as e:  # an interrupt too; it is raised again
@@ -473,7 +492,7 @@ class OutputFiles:
                     into.unsaved.append(UnsavedImage(image.position, why))
                 raise
 
-    def _save(self, image: _Image, into: ResponseImages) -> None:
+    def _save(self, image: ReturnedGroup, into: ResponseImages) -> None:
         """Write one returned image and its preview, or add it to into's unsaved with a warning."""
         try:
             file = self._file_of(image.main, is_svg=image.is_svg)

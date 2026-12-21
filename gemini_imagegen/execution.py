@@ -28,7 +28,7 @@ from .errors import (
 )
 from .inputs import ImageFile
 from .naming import DEFAULT_OUTPUT_DIR, check_name
-from .output import SVG_SUFFIX, OutputFiles, ResponseImages, WriteError
+from .output import SVG_SUFFIX, OutputFiles, ResponseImages, WriteError, in_order
 from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageRequest
@@ -210,39 +210,40 @@ def _send(
         )
 
     outcomes: list[ResponseOutcome] = []
-    # The response in hand that is not among the outcomes yet, and what has
-    # become of its images so far.
-    answer: ModelResponse | None = None
-    images = ResponseImages()
+    current: _Received | None = None
     try:
         for i in range(request.number):
             label = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", label)
             answer = read_response(_response(ask, label))
-            # Put in order before anything else: a stop from here on accounts for each.
-            images = ResponseImages.of(answer.images)
+            # In one assignment, so that a stop never finds this response with
+            # another's images. Until they are put in order, which reads
+            # them, each part is taken for an image.
+            current = _Received(answer, ResponseImages(returned=len(answer.images)))
+            groups = in_order(answer.images)
+            current.images.returned = len(groups)
             for text in answer.text:
                 log.info("Model response: %s", text)
-            files.save_images(images)
-            outcome = _outcome(request, answer, images, finished=True)
+            files.save_groups(groups, current.images)
+            outcome = _outcome(request, current, finished=True)
             # Reported before it is warned about: a stop during the warning keeps it whole.
             outcomes.append(outcome)
-            answer = None
+            current = None
             saved = outcome.images
             if request.svg and saved and all(image.path.suffix != SVG_SUFFIX for image in saved):
                 log.warning("Response%s held no SVG, only a raster image.", label)
-            if request.upscale and len(images.returned) != len(request.inputs):
+            if request.upscale and len(groups) != len(request.inputs):
                 log.warning(
                     "Response%s held %d images for %d inputs; which is of which is not known.",
                     label,
-                    len(images.returned),
+                    len(groups),
                     len(request.inputs),
                 )
             if outcome.no_image_reason is not None:
                 log.warning("Response%s held no image: %s.", label, outcome.no_image_reason)
     except _STOPS as e:
-        if answer is not None:
-            outcomes.append(_outcome(request, answer, images, finished=False))
+        if current is not None:
+            outcomes.append(_outcome(request, current, finished=False))
         result = GenerationResult(tuple(outcomes), asked)
         if isinstance(e, KeyboardInterrupt):
             raise GenerationInterrupted(result) from e
@@ -259,21 +260,28 @@ def _send(
     return GenerationResult(tuple(outcomes), asked)
 
 
-def _outcome(
-    request: ImageRequest, answer: ModelResponse, images: ResponseImages, *, finished: bool
-) -> ResponseOutcome:
-    """What answer came to, given what has become of its images.
+@dataclass(frozen=True)
+class _Received:
+    """A response in hand that is not among the outcomes yet, and what has become of its images."""
+
+    answer: ModelResponse
+    images: ResponseImages
+
+
+def _outcome(request: ImageRequest, received: _Received, *, finished: bool) -> ResponseOutcome:
+    """What a response came to, given what has become of its images.
 
     finished says that all of it was gone through, and not that the run was
     stopped part of the way. Why it held no image is known if it was, or if
     it returned none with anything in it; if it returned one that was not
     saved yet, that is the stop's doing and not the response's.
     """
+    answer, images = received.answer, received.images
     saved, unsaved = tuple(images.saved), images.all_unsaved()
     # An upscale returns an image for each input, in their order (seen
     # December 2026). With as many images as inputs, each is taken to be of
     # the input in its place; with more or fewer, none is.
-    if request.upscale and len(images.returned) == len(request.inputs):
+    if request.upscale and images.returned == len(request.inputs):
         sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
         unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)

@@ -22,6 +22,7 @@ __all__ = [
     "library_log_sent_to",
     "print_document",
     "report_failure",
+    "require_stdout",
     "summary",
     "write_stdout",
 ]
@@ -49,6 +50,17 @@ class StandardOutputError(Exception):
     caught in one place, main(). It has a message unless whatever was
     reading simply went away, which calls for none.
     """
+
+
+def require_stdout() -> None:
+    """Raise StandardOutputError if there is no standard output at all.
+
+    A program started with it closed has none, and print() then prints
+    nothing without a word; asked before anything is sent, since everything
+    this command says of what it saved goes there.
+    """
+    if sys.stdout is None:
+        raise StandardOutputError("Cannot write to standard output: there is none")
 
 
 def write_stdout(line: object) -> None:

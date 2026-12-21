@@ -40,6 +40,7 @@ from .reporting import (
     library_log_sent_to,
     print_document,
     report_failure,
+    require_stdout,
     summary,
     write_stdout,
 )
@@ -182,6 +183,7 @@ def _run(arguments: Sequence[str]) -> int:
     # Imported here, so that a command that sends nothing does not load the SDK.
     from .execution import prepared  # noqa: PLC0415
 
+    require_stdout()
     outcomes: list[RunOutcome] = []
     plan: Plan | None = None
     try:

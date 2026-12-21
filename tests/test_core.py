@@ -1,7 +1,10 @@
 """generate() against a fake client: what is sent, what comes back, and how a run fails."""
 
+import gc
 import json
 import logging
+import weakref
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -25,7 +28,9 @@ from gemini_imagegen import (
     generate_image,
     models,
 )
+from gemini_imagegen.output import in_order
 from gemini_imagegen.records import record_of
+from gemini_imagegen.translation import read_response
 from tests.conftest import _InterruptedAt
 from tests.helpers import (
     blob_part,
@@ -1098,3 +1103,43 @@ def test_an_interrupt_while_cleaning_up_after_a_failure_keeps_what_was_saved(tmp
         generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
     assert stopped.value.result.files == (tmp_path / "cat_1.png",)
     assert stopped.value.result.requests == 2
+
+
+def test_a_response_gives_up_its_images_once_they_are_saved(tmp_path, fake_api, monkeypatch):
+    fake_api([response(image_part(), image_part()), response(image_part())])
+    held: list[weakref.ref[object]] = []
+
+    def watched(answer: types.GenerateContentResponse) -> object:
+        read = read_response(answer)
+        held.extend(weakref.ref(image) for image in read.images)
+        return read
+
+    monkeypatch.setattr(execution, "read_response", watched)
+    requests = [(ImageRequest("a cat"), "one"), (ImageRequest("a cat"), "two")]
+    with execution.prepared(requests, tmp_path) as (first, second):
+        assert len(first.send().files) == 2
+        gc.collect()
+        # With both runs still ready: a sweep must not keep every image it has saved.
+        assert [image() for image in held] == [None, None]
+        second.send()
+
+
+def test_a_stop_while_images_are_put_in_order_leaves_each_response_its_own(
+    tmp_path, fake_api, monkeypatch
+):
+    fake_api(
+        [
+            response(image_part()),
+            response(types.Part(text="Two."), image_part(), image_part()),
+        ]
+    )
+    calls: Iterator[Callable[..., object]] = iter([in_order, Mock(side_effect=KeyboardInterrupt())])
+    monkeypatch.setattr(execution, "in_order", lambda images: next(calls)(images))
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
+    first, second = stopped.value.result.responses
+    assert first.files == (tmp_path / "cat_1.png",)
+    assert (second.files, second.text) == ((), ("Two.",))
+    # Not yet told apart, so each part is taken for an image that was not reached.
+    assert [image.position for image in second.unsaved] == [1, 2]
+    assert stopped.value.result.files == (tmp_path / "cat_1.png",)

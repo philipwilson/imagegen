@@ -1506,3 +1506,14 @@ def test_an_interrupt_before_there_is_a_plan_lists_no_runs(monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_plan", Mock(side_effect=KeyboardInterrupt()))
     assert run(["A cat", "--json"]) == cli.EXIT_INTERRUPTED
     assert json.loads(capsys.readouterr().out)["runs"] == []
+
+
+@pytest.mark.parametrize("mode", ["--quiet", "--json", "--name=cat"])
+def test_a_command_with_no_standard_output_sends_nothing(
+    fake_api, tmp_path, capsys, monkeypatch, mode
+):
+    calls = fake_api()
+    monkeypatch.setattr(sys, "stdout", None)
+    assert run(["A cat", mode, "-n", "3", "-o", str(tmp_path)]) == cli.EXIT_FAILED
+    assert calls == []
+    assert "Error: Cannot write to standard output: there is none" in capsys.readouterr().err

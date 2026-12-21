@@ -45,7 +45,7 @@
 
 ### Fixed
 
-- `--json` is printed in ASCII, with other characters escaped, so a name the terminal's encoding cannot spell no longer fails the command after the images are saved. A `--quiet` path that cannot be printed stops the command with status 1.
+- `--json` is printed in ASCII, with other characters escaped, so a name the terminal's encoding cannot spell no longer fails the command after the images are saved. A `--quiet` path that cannot be printed stops the command with status 1, and a command started with no standard output at all stops before it sends anything.
 - A relative output directory is the one it was when the run was made ready. If the working directory changed during a run (in `on_saved`, or in another thread), later files went to the new place and the run could remove another run's claim there.
 - An answer from the API that is JSON of the wrong shape ends the run as a `GenerationError` with what was saved before it; it used to escape as a `TypeError` from inside the SDK, without the result. Any other unexpected error now notes the files saved before it.
 - An image returned in another colour space (a CMYK TIFF) is converted to PNG instead of being dropped as unreadable, and a converted copy no longer carries the colour profile of the space it left. The same holds for such an image sent as an input.

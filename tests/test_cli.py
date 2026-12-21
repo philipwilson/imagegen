@@ -58,7 +58,7 @@ def generate(tmp_path):
     mock = Mock(name="generate", return_value=result)
 
     @contextmanager
-    def prepared(requests, output_dir, *, sidecar, on_saved):
+    def prepared(requests, output_dir, *, sidecar, on_saved, **_rest):
         yield tuple(
             execution.PreparedRun(
                 request,
@@ -1244,7 +1244,10 @@ def test_a_failed_run_is_kept_when_reporting_it_is_interrupted(
     argv = ["A cat", "--json", "--sidecar", "-n", "2", "--sweep", "temperature=0.5,1"]
     assert run([*argv, "--name", "cat", "-o", str(tmp_path)]) == cli.EXIT_INTERRUPTED
     document = json.loads(capsys.readouterr().out)
-    (failed,) = document["runs"]
+    failed, never = document["runs"]
+    # The run after it was planned, and is there to say that it asked for nothing.
+    assert (never["sent"], never["requests"], never["files"]) == (False, 0, [])
+    assert never["error"] == "the command was interrupted before it"
     image, sidecar = tmp_path / "cat_0.5_1.png", tmp_path / "cat_0.5_1.json"
     assert failed["error"] == "request failed"
     assert failed["files"] == [str(image)]
@@ -1444,3 +1447,62 @@ def test_json_says_which_runs_asked_the_api_for_anything(
         "Interrupted",
         "the command was interrupted before it",
     ]
+
+
+def test_an_interrupt_while_the_runs_are_made_ready_lists_them_all(monkeypatch, tmp_path, capsys):
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(execution, "create_client", interrupted)
+    argv = ["A cat", "--sweep", "temperature=0.1,0.5,1.0", "--json", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_INTERRUPTED
+    document = json.loads(capsys.readouterr().out)
+    assert [(run_["sent"], run_["requests"]) for run_ in document["runs"]] == [(False, 0)] * 3
+    assert document["error"] == "Interrupted"
+
+
+def test_json_accounts_for_images_in_hand_when_the_run_is_interrupted(
+    fake_api, tmp_path, capsys, interrupted_at
+):
+    inputs = [tmp_path / "blue.png", tmp_path / "green.png"]
+    for path in inputs:
+        path.write_bytes(png_bytes())
+    fake_api([response(types.Part(text="Here."), image_part(), image_part())])
+    interrupted_at("Model response")
+    argv = ["--upscale", "--image-size", "4K", "--json", "-o", str(tmp_path / "out")]
+    assert run([*argv, "-i", str(inputs[0]), "-i", str(inputs[1])]) == cli.EXIT_INTERRUPTED
+    (answer,) = json.loads(capsys.readouterr().out)["runs"][0]["responses"]
+    assert answer["images"] == []
+    assert answer["unsaved"] == [
+        {"position": place, "reason": "the run stopped before it was reached", "source": str(path)}
+        for place, path in enumerate(inputs, start=1)
+    ]
+
+
+def test_quiet_output_that_is_closed_stops_the_command(fake_api, tmp_path, capsys, monkeypatch):
+    calls = fake_api()
+    _stdout_that_fails(monkeypatch, ValueError("I/O operation on closed file."))
+    assert run(["A cat", "--quiet", "-n", "3", "-o", str(tmp_path)]) == cli.EXIT_FAILED
+    assert len(calls) == 1
+    assert "Cannot write to standard output: I/O operation on closed file." in (
+        capsys.readouterr().err
+    )
+
+
+def test_a_standard_output_without_a_descriptor_can_fail_too(fake_api, tmp_path, monkeypatch):
+    class Full:  # a stand-in for the stream, with no fileno()
+        def write(self, _text: str) -> int:
+            raise OSError(28, "No space left on device")
+
+        def flush(self) -> None:
+            pass
+
+    fake_api()
+    monkeypatch.setattr(sys, "stdout", Full())
+    assert run(["A cat", "--quiet", "-o", str(tmp_path)]) == cli.EXIT_FAILED
+
+
+def test_an_interrupt_before_there_is_a_plan_lists_no_runs(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_plan", Mock(side_effect=KeyboardInterrupt()))
+    assert run(["A cat", "--json"]) == cli.EXIT_INTERRUPTED
+    assert json.loads(capsys.readouterr().out)["runs"] == []

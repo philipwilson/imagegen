@@ -44,7 +44,7 @@ from .reporting import (
     write_stdout,
 )
 from .result import GenerationResult
-from .settings import Run, load_plan
+from .settings import Plan, Run, load_plan
 
 __all__ = ["build_parser", "main"]
 
@@ -120,7 +120,7 @@ def _load_api_key_file() -> None:
 
 def _not_sent(runs: Sequence[Run], why: str) -> list[RunOutcome]:
     """The outcomes of runs that were given up before anything was asked of the API."""
-    return [RunOutcome(run, GenerationResult(), why) for run in runs]
+    return [RunOutcome(run, GenerationResult(), why, given_up=True) for run in runs]
 
 
 def _print_path_in(output_dir: Path | str) -> Callable[[Path], None]:
@@ -146,7 +146,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _discard_standard_output() -> None:
     """Point standard output at nothing, so that flushing it as the program exits cannot fail."""
-    with suppress(OSError, ValueError):  # ValueError: it is no real file
+    # ValueError: it is closed, or no real file. AttributeError: a stand-in with no descriptor.
+    with suppress(OSError, ValueError, AttributeError):
         nowhere = os.open(os.devnull, os.O_WRONLY)
         try:
             os.dup2(nowhere, sys.stdout.fileno())
@@ -182,7 +183,7 @@ def _run(arguments: Sequence[str]) -> int:
     from .execution import prepared  # noqa: PLC0415
 
     outcomes: list[RunOutcome] = []
-    given_up = 0  # runs that were not sent because one before them could not write
+    plan: Plan | None = None
     try:
         _load_api_key_file()
         plan = load_plan(given, options)
@@ -201,6 +202,8 @@ def _run(arguments: Sequence[str]) -> int:
                     plan.output_dir,
                     sidecar=plan.sidecar,
                     on_saved=_print_path_in(plan.output_dir) if quiet else None,
+                    # The paths are what --quiet is for: one that cannot be printed ends the run.
+                    on_saved_is_owed=quiet,
                 )
             )
             for number, (run, prepared_run) in enumerate(
@@ -221,7 +224,6 @@ def _run(arguments: Sequence[str]) -> int:
                     cannot_write = isinstance(e, OutputError)
                 except GenerationInterrupted as e:
                     outcomes.append(RunOutcome(run, e.result, "Interrupted"))
-                    outcomes.extend(_not_sent(plan.runs[number:], _INTERRUPTED_BEFORE))
                     raise
                 # Kept before it is reported: a stop during the report does not lose it.
                 outcomes.append(outcome)
@@ -230,7 +232,6 @@ def _run(arguments: Sequence[str]) -> int:
                 if cannot_write:
                     not_sent = _not_sent(plan.runs[number:], _CANNOT_WRITE)
                     outcomes.extend(not_sent)
-                    given_up = len(not_sent)
                     if not_sent:
                         print(
                             f"{format_count(len(not_sent), 'run')} after it not sent: "
@@ -246,12 +247,16 @@ def _run(arguments: Sequence[str]) -> int:
         return EXIT_USAGE if isinstance(e, RequestError) else EXIT_FAILED
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
+        if plan is not None:
+            # Each run has an outcome, in order, so the ones without are the rest.
+            outcomes.extend(_not_sent(plan.runs[len(outcomes) :], _INTERRUPTED_BEFORE))
         if as_json:
             print_document(outcomes, "Interrupted")
         return EXIT_INTERRUPTED
 
     if as_json:
         print_document(outcomes, None)
+    given_up = sum(outcome.given_up for outcome in outcomes)
     failed = sum(outcome.error is not None for outcome in outcomes) - given_up
     if failed:
         if len(outcomes) > 1:

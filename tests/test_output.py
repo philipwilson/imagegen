@@ -872,3 +872,48 @@ def test_an_svg_after_an_svg_is_not_its_preview(tmp_path):
     assert numbered(saved(files)) == ["1.svg", "2.jpg"]
     assert [image.position for image in files.images] == [1, 3]
     assert [image.position for image in files.unsaved] == [2]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        b"<!-- header --><html><body><!-- icon --><svg/></body></html>",
+        b'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><svg/></html>',
+        b'<svg xmlns="http://www.w3.org/1999/xhtml"/>',
+    ],
+)
+def test_a_document_whose_root_is_something_else_is_not_an_svg(tmp_path, document):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part(document, "image/svg+xml")]))
+    assert saved(files) == ()
+
+
+def test_an_svg_may_name_its_namespace_as_it_likes(tmp_path):
+    document = b'<my-ns:svg xmlns:my-ns="http://www.w3.org/2000/svg"/>'
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part(document, "image/svg+xml")]))
+    assert numbered(saved(files)) == ["1.svg"]
+
+
+def test_an_svg_need_not_be_well_formed_past_its_root(tmp_path):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part(b"<svg><g></svg>", "image/svg+xml")]))
+    assert numbered(saved(files)) == ["1.svg"]
+
+
+def test_a_raster_after_an_svg_is_its_preview_whatever_it_is_called(tmp_path):
+    files = OutputFiles(tmp_path, None, {}, record={"prompt": "a logo"})
+    files.save_images(returned_images([svg_part(), blob_part(png_bytes(), "image/svg+xml")]))
+    assert numbered(saved(files)) == ["1.svg", "1.png"]
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_an_on_saved_that_is_owed_ends_the_run_when_it_fails(tmp_path):
+    def told(_path: Path) -> None:
+        raise LookupError("nowhere to say so")
+
+    files = OutputFiles(tmp_path, None, {}, name="tabby", on_saved=told, on_saved_is_owed=True)
+    with pytest.raises(LookupError):
+        files.save_images(returned_images([jpeg_part(), jpeg_part()]))
+    assert [image.path.name for image in files.images] == ["tabby_1.jpg"]
+    assert [image.position for image in files.unsaved] == [2]

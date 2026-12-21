@@ -87,12 +87,15 @@ def prepared(
     sidecar: bool = False,
     client: genai.Client | None = None,
     on_saved: Callable[[Path], None] | None = None,
+    on_saved_is_owed: bool = False,
 ) -> Iterator[tuple[PreparedRun, ...]]:
     """Several requests made ready to send, each with its files' name.
 
     The send() of each sends its request as generate() does, and returns or
     raises what generate() does once something is sent. The other arguments
-    are generate()'s.
+    are generate()'s, but for on_saved_is_owed: with it, what on_saved raises
+    ends the run as any bug would, where generate() only warns of it. It is
+    for a caller whose run is for the telling (see OutputFiles).
 
     What can be known to fail is known before the block starts, and so
     before anything is sent. In order: every input file is read, once
@@ -140,7 +143,9 @@ def prepared(
 
         runs = []
         for (request, name), content in zip(requests, contents, strict=True):
-            files = stack.enter_context(_output_files(request, directory, name, sidecar, on_saved))
+            files = stack.enter_context(
+                _output_files(request, directory, name, sidecar, on_saved, on_saved_is_owed)
+            )
             runs.append(PreparedRun(request, partial(send, request, content, files)))
         try:
             yield tuple(runs)
@@ -154,6 +159,7 @@ def _output_files(
     name: str | None,
     sidecar: bool,
     on_saved: Callable[[Path], None] | None,
+    on_saved_is_owed: bool,
 ) -> OutputFiles:
     """Where the run's images go, once the directory is known to take them.
 
@@ -170,6 +176,7 @@ def _output_files(
             expected=len(request.inputs) if request.upscale else request.number,
             record=record_of(request) if sidecar else None,
             on_saved=on_saved,
+            on_saved_is_owed=on_saved_is_owed,
         )
     except OSError as e:
         raise RequestError(
@@ -211,10 +218,12 @@ def _send(
         for i in range(request.number):
             label = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", label)
-            answer, images = read_response(_response(ask, label)), ResponseImages()
+            answer = read_response(_response(ask, label))
+            # Put in order before anything else: a stop from here on accounts for each.
+            images = ResponseImages.of(answer.images)
             for text in answer.text:
                 log.info("Model response: %s", text)
-            files.save_images(answer.images, images)
+            files.save_images(images)
             outcome = _outcome(request, answer, images, finished=True)
             # Reported before it is warned about: a stop during the warning keeps it whole.
             outcomes.append(outcome)
@@ -222,11 +231,11 @@ def _send(
             saved = outcome.images
             if request.svg and saved and all(image.path.suffix != SVG_SUFFIX for image in saved):
                 log.warning("Response%s held no SVG, only a raster image.", label)
-            if request.upscale and images.returned != len(request.inputs):
+            if request.upscale and len(images.returned) != len(request.inputs):
                 log.warning(
                     "Response%s held %d images for %d inputs; which is of which is not known.",
                     label,
-                    images.returned,
+                    len(images.returned),
                     len(request.inputs),
                 )
             if outcome.no_image_reason is not None:
@@ -260,11 +269,11 @@ def _outcome(
     it returned none with anything in it; if it returned one that was not
     saved yet, that is the stop's doing and not the response's.
     """
-    saved, unsaved = tuple(images.saved), tuple(images.unsaved)
+    saved, unsaved = tuple(images.saved), images.all_unsaved()
     # An upscale returns an image for each input, in their order (seen
     # December 2026). With as many images as inputs, each is taken to be of
     # the input in its place; with more or fewer, none is.
-    if request.upscale and images.returned == len(request.inputs):
+    if request.upscale and len(images.returned) == len(request.inputs):
         sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
         unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)

@@ -2,13 +2,15 @@
 
 import io
 import logging
-import re
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
+from typing import Any
+from xml.etree import ElementTree
 
 from PIL import Image
 
@@ -30,15 +32,9 @@ __all__ = ["SVG_SUFFIX", "OutputFiles", "ResponseImages", "ReturnedImage", "Writ
 log = logging.getLogger(__name__)
 
 _SVG_MIME_TYPE = "image/svg+xml"
-# How an SVG document starts: an svg element, after any XML declaration,
-# comments and document type. An error page called an SVG does not.
-_SVG_ROOT = re.compile(
-    rb"\s*(?:(?:<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^\[>]*(?:\[.*?\])?[^>]*>)\s*)*<(?:\w+:)?svg[\s/>]",
-    re.DOTALL,
-)
-# How far into a document its root element is looked for.
-_SVG_PROLOG_BYTES = 64 * 1024
-_BYTE_ORDER_MARKS = (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
+_SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+# How much of a document is given to the XML reader at a time, as its root element is looked for.
+_XML_CHUNK_BYTES = 64 * 1024
 # Why an image is unsaved that a failure or an interrupt, not the image, kept from its file.
 _STOPPED_BEFORE_SAVED = "the run stopped before it was saved"
 _STOPPED_BEFORE_REACHED = "the run stopped before it was reached"
@@ -59,18 +55,38 @@ class ReturnedImage:
     mime_type: str
 
 
-@dataclass
-class ResponseImages:
-    """What became of the images one response returned, as far as saving them has got.
+class _Kind(Enum):
+    """What a returned part is, going by its data as much as by what it is called."""
 
-    returned is how many there were, an SVG and its preview counting as
-    one; it is 0 until the saving starts. Each is then in saved or in
-    unsaved, by its position.
+    SVG = "svg"  # called an SVG, and a document whose root element is svg
+    NOT_SVG = "not svg"  # called an SVG, and neither that nor a raster in a known format
+    RASTER = "raster"  # anything else: a raster image, if it is an image at all
+
+
+def _kind(returned: ReturnedImage) -> _Kind:
+    """What returned is. A PNG called an SVG is a raster; an error page called one is not an SVG."""
+    if media_type(returned.mime_type) != _SVG_MIME_TYPE or format_holding(returned.data):
+        return _Kind.RASTER
+    return _Kind.SVG if _root_is_svg(returned.data) else _Kind.NOT_SVG
+
+
+def _root_is_svg(data: bytes) -> bool:
+    """Whether data is an XML document whose root element is svg.
+
+    Read as far as the start of its first element and no further, so what
+    comes after need not be well formed. The reader fetches nothing: it has
+    no handler for an external entity or document type, and without one
+    expat leaves them unread.
     """
-
-    returned: int = 0
-    saved: list[SavedImage] = field(default_factory=list)
-    unsaved: list[UnsavedImage] = field(default_factory=list)
+    reader: Any = ElementTree.XMLPullParser(events=("start",))
+    try:
+        for start in range(0, len(data), _XML_CHUNK_BYTES):
+            reader.feed(data[start : start + _XML_CHUNK_BYTES])
+            for _, root in reader.read_events():
+                return bool(root.tag in ("svg", f"{{{_SVG_NAMESPACE}}}svg"))
+    except ElementTree.ParseError:
+        pass
+    return False
 
 
 @dataclass(frozen=True)
@@ -83,43 +99,53 @@ class _Image:
     preview: ReturnedImage | None = None
 
 
-def _is_svg(returned: ReturnedImage) -> bool:
-    """Whether returned is an SVG: it is called one and begins as one.
-
-    Going by the data as much as the name: a PNG called an SVG is a PNG, and
-    a page of something else called an SVG is not an image at all.
-    """
-    if media_type(returned.mime_type) != _SVG_MIME_TYPE or format_holding(returned.data):
-        return False
-    # Without its null bytes and byte order mark, so that UTF-16 reads as UTF-8 does.
-    start = returned.data[:_SVG_PROLOG_BYTES].replace(b"\0", b"")
-    for mark in _BYTE_ORDER_MARKS:
-        start = start.removeprefix(mark)
-    return _SVG_ROOT.match(start) is not None
-
-
-def _in_order(returned: Iterable[ReturnedImage]) -> list[_Image]:
+def _in_order(returned: Iterable[ReturnedImage]) -> tuple[_Image, ...]:
     """The images a response returned, each with its position, from 1.
 
     A raster that follows an SVG is its preview, readable or not, and
     shares its position. That order is the only one the API has been seen
-    to use (December 2026); a raster that came first is an image of its own.
+    to use (December 2026); a raster that came first is an image of its
+    own. What each part is is decided once, here (see _kind).
     """
     images: list[_Image] = []
     for part in returned:
+        kind = _kind(part)
         last = images[-1] if images else None
-        if _is_svg(part):
-            images.append(_Image(len(images) + 1, part, is_svg=True))
-        elif (
-            last is not None
-            and last.is_svg
-            and last.preview is None
-            and media_type(part.mime_type) != _SVG_MIME_TYPE
-        ):
+        if kind is _Kind.RASTER and last is not None and last.is_svg and last.preview is None:
             images[-1] = replace(last, preview=part)
         else:
-            images.append(_Image(len(images) + 1, part))
-    return images
+            images.append(_Image(len(images) + 1, part, is_svg=kind is _Kind.SVG))
+    return tuple(images)
+
+
+@dataclass
+class ResponseImages:
+    """The images one response returned, and what has become of each so far.
+
+    They are put in order as this is built, an SVG and its preview as one,
+    so that every one of them has its position before any is saved. saved
+    and unsaved are filled as they are gone through; all_unsaved() adds
+    the ones that never were.
+    """
+
+    returned: tuple[_Image, ...] = ()
+    saved: list[SavedImage] = field(default_factory=list)
+    unsaved: list[UnsavedImage] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, returned: Iterable[ReturnedImage]) -> "ResponseImages":
+        return cls(_in_order(returned))
+
+    def all_unsaved(self) -> tuple[UnsavedImage, ...]:
+        """unsaved, and every image that is in neither list because the run stopped before it."""
+        known = {image.position for image in self.saved}
+        known.update(image.position for image in self.unsaved)
+        never = [
+            UnsavedImage(image.position, _STOPPED_BEFORE_REACHED)
+            for image in self.returned
+            if image.position not in known
+        ]
+        return (*self.unsaved, *never)
 
 
 class WriteError(OSError):
@@ -261,7 +287,9 @@ class OutputFiles:
     its preview share one. on_saved is called with the path of each image
     file, previews included, once it and its sidecar are written: a caller
     told of an image finds the whole of it there. It is told and no more:
-    an Exception it raises is warned about, and the run goes on.
+    an Exception it raises is warned about, and the run goes on. Unless
+    on_saved_is_owed, for a caller whose run is for the telling, as the
+    command line's is with --quiet: what it raises then ends the run.
 
     Where directory is, if it is a relative path, is settled as the object
     is built: every file is written and removed there, wherever the working
@@ -280,6 +308,7 @@ class OutputFiles:
         record: Mapping[str, object] | None = None,
         started: datetime | None = None,
         on_saved: Callable[[Path], None] | None = None,
+        on_saved_is_owed: bool = False,
     ) -> None:
         self._shown = directory
         self._directory = directory.absolute()
@@ -288,6 +317,7 @@ class OutputFiles:
         self._metadata = metadata
         self._sidecar = None if record is None else sidecar_bytes(record)
         self._on_saved = on_saved
+        self._on_saved_is_owed = on_saved_is_owed
         self._responses: list[ResponseImages] = []
         self._count = 0
         self._claim: Path | None
@@ -411,26 +441,23 @@ class OutputFiles:
     @property
     def unsaved(self) -> tuple[UnsavedImage, ...]:
         """Every returned image so far that could not be saved, in order."""
-        return tuple(image for response in self._responses for image in response.unsaved)
+        return tuple(image for response in self._responses for image in response.all_unsaved())
 
-    def save_images(
-        self, returned: Iterable[ReturnedImage], into: ResponseImages | None = None
-    ) -> None:
-        """Save the images one response returned, adding what became of each to into.
+    def save_images(self, returned: Iterable[ReturnedImage] | ResponseImages) -> None:
+        """Save the images one response returned, noting what became of each.
 
-        Every image has its position among them, and by the time this
-        returns or raises each is in into as saved or as unsaved: one that
-        is not an image, one that could not be written, and those after it
-        that were never reached. An SVG and the raster preview that follows
-        it are one image, with one position and one file number.
+        returned is the images, or a ResponseImages made of them, whose
+        saved and unsaved lists are then the ones filled. Every image has
+        its position, and one that is not saved is unsaved: one that is not
+        an image, and one that could not be written. If this raises, those
+        after it are in neither list (see ResponseImages.all_unsaved). An
+        SVG and its preview are one image, with one file number.
 
         Raises WriteError if a file cannot be written.
         """
-        into = ResponseImages() if into is None else into
+        into = returned if isinstance(returned, ResponseImages) else ResponseImages.of(returned)
         self._responses.append(into)
-        images = _in_order(returned)
-        into.returned = len(images)
-        for done, image in enumerate(images):
+        for image in into.returned:
             try:
                 self._save(image, into)
             except BaseException as e:  # an interrupt too; it is raised again
@@ -444,10 +471,6 @@ class OutputFiles:
                         else _STOPPED_BEFORE_SAVED
                     )
                     into.unsaved.append(UnsavedImage(image.position, why))
-                into.unsaved.extend(
-                    UnsavedImage(later.position, _STOPPED_BEFORE_REACHED)
-                    for later in images[done + 1 :]
-                )
                 raise
 
     def _save(self, image: _Image, into: ResponseImages) -> None:
@@ -493,6 +516,9 @@ class OutputFiles:
             return
         # Where the file is, whatever the working directory is by now.
         path = self._directory / file_name
+        if self._on_saved_is_owed:
+            self._on_saved(path)
+            return
         try:
             self._on_saved(path)
         except Exception as e:  # the caller's own code: whatever it raises

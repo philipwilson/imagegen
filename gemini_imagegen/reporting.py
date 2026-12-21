@@ -34,6 +34,7 @@ class RunOutcome:
     run: Run
     result: GenerationResult
     error: str | None = None  # why it stopped early or was not sent, if so
+    given_up: bool = False  # never started, because of what happened to a run before it
 
     @property
     def sent(self) -> bool:
@@ -41,12 +42,12 @@ class RunOutcome:
         return self.result.requests > 0
 
 
-class StandardOutputError(BaseException):
+class StandardOutputError(Exception):
     """Standard output cannot be written to, so there is no one left to run for.
 
-    Not an Exception: it ends the command from wherever a line was being
-    printed, a callback of the library's included. It has a message unless
-    whatever was reading simply went away, which calls for none.
+    It ends the command from wherever a line was being printed, and is
+    caught in one place, main(). It has a message unless whatever was
+    reading simply went away, which calls for none.
     """
 
 
@@ -60,9 +61,10 @@ def write_stdout(line: object) -> None:
         print(line, flush=True)
     except BrokenPipeError as e:
         raise StandardOutputError from e
-    except (OSError, UnicodeEncodeError) as e:
-        # A full disk behind a redirection, or a name the stream's encoding
-        # cannot spell: what was asked for cannot be delivered.
+    except (OSError, ValueError) as e:
+        # A full disk behind a redirection, a stream that is closed, or a
+        # name its encoding cannot spell (both a ValueError): what was asked
+        # for cannot be delivered.
         raise StandardOutputError(f"Cannot write to standard output: {e}") from e
 
 
@@ -155,7 +157,10 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
     def shown(path: Path | None) -> str | None:
         return None if path is None else str(path)
 
-    errors = [outcome.error for outcome in outcomes if outcome.error is not None]
+    # Not the reason a run was given up: that is what an earlier error led to.
+    errors = [
+        outcome.error for outcome in outcomes if outcome.error is not None and not outcome.given_up
+    ]
     return {
         "files": paths(path for outcome in outcomes for path in outcome.result.files),
         "runs": [

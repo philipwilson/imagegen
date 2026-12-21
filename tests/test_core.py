@@ -1072,3 +1072,29 @@ def test_a_run_stopped_before_its_first_request_asked_for_nothing(
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("a cat"), tmp_path)
     assert (stopped.value.result.requests, calls) == (0, [])
+
+
+def test_images_in_hand_are_accounted_for_when_the_run_stops_before_saving(
+    tmp_path, fake_api, interrupted_at
+):
+    request, inputs = _upscale_of(tmp_path, "blue", "green", "red")
+    fake_api([response(types.Part(text="Here."), image_part(), image_part(), image_part())])
+    interrupted_at("Model response")
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(request, tmp_path / "out")
+    (outcome,) = stopped.value.result.responses
+    assert (outcome.images, outcome.text, outcome.no_image_kind) == ((), ("Here.",), None)
+    assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
+        (place, "the run stopped before it was reached", path)
+        for place, path in enumerate(inputs, start=1)
+    ]
+
+
+def test_an_interrupt_while_cleaning_up_after_a_failure_keeps_what_was_saved(tmp_path, monkeypatch):
+    client, _ = fake_client([response(image_part()), OSError("request failed")])
+    client.close = Mock(side_effect=KeyboardInterrupt())
+    monkeypatch.setattr(execution, "create_client", lambda: client)
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
+    assert stopped.value.result.files == (tmp_path / "cat_1.png",)
+    assert stopped.value.result.requests == 2

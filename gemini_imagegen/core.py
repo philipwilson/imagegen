@@ -39,7 +39,7 @@ from typing import Unpack
 
 from google import genai
 
-from .errors import GenerationInterrupted
+from .errors import GenerationError, GenerationInterrupted
 from .execution import prepared
 from .naming import DEFAULT_OUTPUT_DIR
 from .request import ImageOptions, ImageRequest
@@ -106,11 +106,16 @@ def generate(
         with prepared(
             [(request, name)], output_dir, sidecar=sidecar, client=client, on_saved=on_saved
         ) as (run,):
-            result = run.send()
+            try:
+                result = run.send()
+            except (GenerationError, GenerationInterrupted) as e:
+                result = e.result
+                raise
     except KeyboardInterrupt as e:
-        if result is None:
+        if result is None or isinstance(e, GenerationInterrupted):
             raise
-        # Interrupted while cleaning up, after a run that finished: what it came to is kept.
+        # Interrupted while cleaning up, after a run that finished or failed:
+        # what it came to is kept.
         raise GenerationInterrupted(result) from e
     return result
 

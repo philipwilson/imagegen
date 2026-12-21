@@ -18,7 +18,7 @@ from gemini_imagegen.output import (
     ResponseImages,
     ReturnedImage,
     group_images,
-    last_ending,
+    longest_expected_suffix,
 )
 from gemini_imagegen.reservation import reserved
 
@@ -139,7 +139,9 @@ class RunFiles:
         self.responses: list[ResponseImages] = []
         self.reservation = self._stack.enter_context(
             reserved(
-                directory, timed_name(started) if name is None else name, last_ending(expected)
+                directory,
+                timed_name(started) if name is None else name,
+                longest_expected_suffix(expected),
             )
         )
         with self._stack.pop_all() as held:

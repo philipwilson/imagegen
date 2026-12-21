@@ -139,13 +139,13 @@ def _observer(on_saved: Callable[[Path], None] | None) -> Callable[[Path], None]
     if on_saved is None or not callable(on_saved):
         return on_saved
 
-    def told(path: Path) -> None:
+    def notify_safely(path: Path) -> None:
         try:
             on_saved(path)
         except Exception as e:  # the caller's own code: whatever it raises
             log.warning("on_saved failed for %s: %r.", path, e, exc_info=True)
 
-    return told
+    return notify_safely
 
 
 def generate_image(

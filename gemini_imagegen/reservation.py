@@ -18,27 +18,29 @@ class Reservation:
         directory: Where the run's files go, as an absolute path: settled
             when the name was claimed, so a change of working directory
             since does not move them.
-        shown: The same directory as it was given, for the paths reported.
+        display_directory: The same directory as it was given, for the paths reported.
         name: What every file of the run starts with, before '_'. The name
             asked for, or with -2, -3 and so on if that was taken.
-        held: Whether the name is still the run's. False after the block
+        active: Whether the name is still the run's. False after the block
             of the reserved() that made this.
     """
 
-    def __init__(self, directory: Path, shown: Path, name: str) -> None:
+    def __init__(self, directory: Path, display_directory: Path, name: str) -> None:
         self.directory = directory
-        self.shown = shown
+        self.display_directory = display_directory
         self.name = name
-        self.held = True
+        self.active = True
 
-    def check_held(self) -> None:
+    def check_active(self) -> None:
         """Raise RuntimeError once the name is given up: by then it may be another run's."""
-        if not self.held:
+        if not self.active:
             raise RuntimeError("This run's name has been given up; nothing was written")
 
 
 @contextmanager
-def reserved(directory: Path, name: str, last_ending: str = "_1") -> Iterator[Reservation]:
+def reserved(
+    directory: Path, name: str, longest_expected_suffix: str = "_1"
+) -> Iterator[Reservation]:
     """name claimed in directory for the block, or name-2, name-3 and so on if it is taken.
 
     A run's files are <name>_<number>.<extension>. A name is taken by files
@@ -50,7 +52,7 @@ def reserved(directory: Path, name: str, last_ending: str = "_1") -> Iterator[Re
     preview and its sidecar belong together, and no run writes over
     another's.
 
-    directory is created if it is not there. last_ending is how the longest
+    directory is created if it is not there. longest_expected_suffix is how the longest
     file name the run expects to write ends, after the name ('_12.json'):
     the directory is asked whether it takes a name that long.
 
@@ -59,12 +61,16 @@ def reserved(directory: Path, name: str, last_ending: str = "_1") -> Iterator[Re
     """
     anchored = directory.absolute()
     anchored.mkdir(parents=True, exist_ok=True)
-    claimed, claim = _claimed(anchored, name, last_ending)
-    reservation = Reservation(anchored, directory, claimed)
+    claimed, claim = _claim_name(anchored, name, longest_expected_suffix)
+    # From the moment there is a claim: whatever stops this, building the
+    # reservation included, the claim goes.
     try:
-        yield reservation
+        reservation = Reservation(anchored, directory, claimed)
+        try:
+            yield reservation
+        finally:
+            reservation.active = False
     finally:
-        reservation.held = False
         # A claim that cannot be removed is warned about and left: it costs a
         # later run a suffix, which is no reason to lose what this run came to.
         try:
@@ -85,7 +91,7 @@ def normalised_name(name: str) -> str:
     return unicodedata.normalize("NFD", decomposed)
 
 
-def _claimed(directory: Path, name: str, last_ending: str) -> tuple[str, Path]:
+def _claim_name(directory: Path, name: str, longest_expected_suffix: str) -> tuple[str, Path]:
     """The first of name, name-2, name-3... that is free, and the file that claims it.
 
     The claim is created exclusively, so of two runs that want a name at
@@ -118,7 +124,7 @@ def _claimed(directory: Path, name: str, last_ending: str) -> tuple[str, Path]:
                 normalised_name(file.name).startswith(prefix) for file in directory.iterdir()
             )
             if not in_use:
-                _check_room_for(directory, f"{run}{last_ending}")
+                _check_room_for(directory, f"{run}{longest_expected_suffix}")
         except BaseException:  # an interrupt too; it is raised again
             # Nothing holds the claim yet, so nothing else would give it up.
             with suppress(OSError):

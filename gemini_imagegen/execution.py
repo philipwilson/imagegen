@@ -28,7 +28,14 @@ from .errors import (
 )
 from .inputs import ImageFile
 from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
-from .output import SVG_SUFFIX, OutputFiles, ResponseImages, WriteError, group_images, last_ending
+from .output import (
+    SVG_SUFFIX,
+    OutputFiles,
+    ResponseImages,
+    WriteError,
+    group_images,
+    longest_expected_suffix,
+)
 from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageRequest
@@ -168,7 +175,9 @@ def _output_files(
     expected = len(request.inputs) if request.upscale else request.number
     try:
         reservation = stack.enter_context(
-            reserved(directory, timed_name() if name is None else name, last_ending(expected))
+            reserved(
+                directory, timed_name() if name is None else name, longest_expected_suffix(expected)
+            )
         )
         return OutputFiles(
             reservation,
@@ -213,7 +222,9 @@ def _send(
     history: list[ResponseOutcome | _InProgress] = []
 
     def result() -> GenerationResult:
-        return GenerationResult(tuple(_settled(request, entry) for entry in history), request_count)
+        return GenerationResult(
+            tuple(_finalise_outcome(request, entry) for entry in history), request_count
+        )
 
     try:
         for i in range(request.number):
@@ -254,7 +265,9 @@ def _send(
     except Exception as e:
         # A bug, here or in the SDK, raised as it is. What the run had saved
         # is on disk all the same, and the traceback would not say so.
-        on_disk = [str(path) for path in result().files]
+        # Read from the history as it stands: making an outcome of a response
+        # in progress may be the very thing that failed.
+        on_disk = [str(path) for entry in history for path in _files_saved_in(entry)]
         if on_disk:
             e.add_note(f"Saved before this error: {', '.join(on_disk)}")
         raise
@@ -263,13 +276,21 @@ def _send(
 
 @dataclass(frozen=True)
 class _InProgress:
-    """A response that is being gone through: its answer, and what has become of its images."""
+    """A received response and its current save progress."""
 
     answer: ModelResponse
     images: ResponseImages
 
 
-def _settled(request: ImageRequest, entry: "ResponseOutcome | _InProgress") -> ResponseOutcome:
+def _files_saved_in(entry: "ResponseOutcome | _InProgress") -> list[Path]:
+    """Every file written for the images of a response, finished or not."""
+    saved = entry.images if isinstance(entry, ResponseOutcome) else entry.images.saved
+    return [path for image in saved for path in image.files]
+
+
+def _finalise_outcome(
+    request: ImageRequest, entry: "ResponseOutcome | _InProgress"
+) -> ResponseOutcome:
     """entry as an outcome: itself, or what a response had come to when the run stopped in it."""
     if isinstance(entry, ResponseOutcome):
         return entry

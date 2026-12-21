@@ -33,7 +33,7 @@ __all__ = [
     "ReturnedImage",
     "WriteError",
     "group_images",
-    "last_ending",
+    "longest_expected_suffix",
 ]
 
 log = logging.getLogger(__name__)
@@ -270,7 +270,7 @@ def _encoded(image: Image.Image, target: Format, metadata: Mapping[str, str]) ->
     return f".{target.extension}", target.encode(image, metadata)
 
 
-def last_ending(expected: int) -> str:
+def longest_expected_suffix(expected: int) -> str:
     """How the longest file name of a run that saves expected images ends, after the run's name."""
     return f"_{expected}{_LONGEST_SUFFIX}"
 
@@ -378,7 +378,7 @@ class OutputFiles:
     def _announce(self, suffix: str, note: str = "") -> None:
         """Say that the current number's file with this suffix is saved."""
         file_name = f"{self._reservation.name}_{self._count}{suffix}"
-        log.info("Saved: %s%s", self._reservation.shown / file_name, note)
+        log.info("Saved: %s%s", self._reservation.display_directory / file_name, note)
         if self._on_saved is not None:
             # Where the file is, whatever the working directory is by now.
             self._on_saved(self._reservation.directory / file_name)
@@ -392,10 +392,10 @@ class OutputFiles:
         the write failed or was interrupted, so that every file a run leaves
         behind is whole. Raises WriteError if it cannot be written.
         """
-        self._reservation.check_held()
+        self._reservation.check_active()
         file_name = f"{self._reservation.name}_{self._count}{suffix}"
         path = self._reservation.directory / file_name
-        shown = self._reservation.shown / file_name
+        shown = self._reservation.display_directory / file_name
         try:
             new_file = path.open("xb")  # by itself: a file in the way is not ours to remove
         except OSError as e:

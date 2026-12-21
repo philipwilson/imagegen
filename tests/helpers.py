@@ -13,7 +13,13 @@ from PIL import Image
 
 from gemini_imagegen import SavedImage, UnsavedImage
 from gemini_imagegen.naming import timed_name
-from gemini_imagegen.output import OutputFiles, ReturnedImage, last_ending
+from gemini_imagegen.output import (
+    OutputFiles,
+    ResponseImages,
+    ReturnedImage,
+    group_images,
+    last_ending,
+)
 from gemini_imagegen.reservation import reserved
 
 
@@ -130,6 +136,7 @@ class RunFiles:
         on_saved: Callable[[Path], None] | None = None,
     ) -> None:
         self._stack = ExitStack()
+        self.responses: list[ResponseImages] = []
         self.reservation = self._stack.enter_context(
             reserved(
                 directory, timed_name(started) if name is None else name, last_ending(expected)
@@ -151,12 +158,15 @@ class RunFiles:
         self._stack.close()
 
     def save_images(self, returned: Iterable[ReturnedImage]) -> None:
-        self.writer.save_images(returned)
+        """Save the images one response returned, as a run does: put in order, then written."""
+        groups = group_images(returned)
+        self.responses.append(ResponseImages(len(groups), len(groups)))
+        self.writer.save_groups(groups, self.responses[-1])
 
     @property
     def images(self) -> tuple[SavedImage, ...]:
-        return self.writer.images
+        return tuple(image for response in self.responses for image in response.saved)
 
     @property
     def unsaved(self) -> tuple[UnsavedImage, ...]:
-        return self.writer.unsaved
+        return tuple(image for response in self.responses for image in response.all_unsaved())

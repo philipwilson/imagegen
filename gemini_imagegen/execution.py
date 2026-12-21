@@ -28,7 +28,7 @@ from .errors import (
 )
 from .inputs import ImageFile
 from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
-from .output import SVG_SUFFIX, OutputFiles, ResponseImages, WriteError, in_order, last_ending
+from .output import SVG_SUFFIX, OutputFiles, ResponseImages, WriteError, group_images, last_ending
 from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageRequest
@@ -199,75 +199,84 @@ def _send(
     A request refused because the API is busy is sent again (see _response).
     """
     config = build_config(request, vertexai=bool(client.vertexai))
-    asked = 0
+    request_count = 0
 
     def ask() -> types.GenerateContentResponse:
-        nonlocal asked
-        asked += 1
+        nonlocal request_count
+        request_count += 1
         return client.models.generate_content(
             model=request.model_id, contents=contents, config=config
         )
 
-    outcomes: list[ResponseOutcome] = []
-    current: _Received | None = None
+    # Every response received, in order: what it came to or, for the one
+    # being gone through, how far that has got. The one record of the run.
+    history: list[ResponseOutcome | _InProgress] = []
+
+    def result() -> GenerationResult:
+        return GenerationResult(tuple(_settled(request, entry) for entry in history), request_count)
+
     try:
         for i in range(request.number):
             label = f" {i + 1}/{request.number}" if request.number > 1 else ""
             log.info("Sending request%s...", label)
             answer = read_response(_response(ask, label))
-            # In one assignment, so that a stop never finds this response with
-            # another's images. Until they are put in order, which reads
-            # them, each part is taken for an image.
-            current = _Received(answer, ResponseImages(returned=len(answer.images)))
-            groups = in_order(answer.images)
-            current.images.returned = len(groups)
+            history.append(received := _InProgress(answer, ResponseImages(len(answer.images))))
+            groups = group_images(answer.images)
+            received.images.returned = len(groups)
             for text in answer.text:
                 log.info("Model response: %s", text)
-            files.save_groups(groups, current.images)
-            outcome = _outcome(request, current, finished=True)
-            # Reported before it is warned about: a stop during the warning keeps it whole.
-            outcomes.append(outcome)
-            current = None
+            files.save_groups(groups, received.images)
+            # In place of its progress, in one assignment: a stop finds the
+            # response in the history once, whichever side of this it lands.
+            # Reported before it is warned about, too, and the answer's
+            # images are let go.
+            history[-1] = outcome = _outcome(request, received, finished=True)
+            del answer, groups, received
             saved = outcome.images
             if request.svg and saved and all(image.path.suffix != SVG_SUFFIX for image in saved):
                 log.warning("Response%s held no SVG, only a raster image.", label)
-            if request.upscale and len(groups) != len(request.inputs):
+            returned = len(saved) + len(outcome.unsaved)
+            if request.upscale and returned != len(request.inputs):
                 log.warning(
                     "Response%s held %d images for %d inputs; which is of which is not known.",
                     label,
-                    len(groups),
+                    returned,
                     len(request.inputs),
                 )
             if outcome.no_image_reason is not None:
                 log.warning("Response%s held no image: %s.", label, outcome.no_image_reason)
     except _STOPS as e:
-        if current is not None:
-            outcomes.append(_outcome(request, current, finished=False))
-        result = GenerationResult(tuple(outcomes), asked)
         if isinstance(e, KeyboardInterrupt):
-            raise GenerationInterrupted(result) from e
+            raise GenerationInterrupted(result()) from e
         failure = OutputError if isinstance(e, WriteError) else GenerationError
         # Some failures, a network timeout among them, carry no message.
-        raise failure(str(e) or type(e).__name__, result) from e
+        raise failure(str(e) or type(e).__name__, result()) from e
     except Exception as e:
         # A bug, here or in the SDK, raised as it is. What the run had saved
         # is on disk all the same, and the traceback would not say so.
-        on_disk = [str(path) for image in files.images for path in image.files]
+        on_disk = [str(path) for path in result().files]
         if on_disk:
             e.add_note(f"Saved before this error: {', '.join(on_disk)}")
         raise
-    return GenerationResult(tuple(outcomes), asked)
+    return result()
 
 
 @dataclass(frozen=True)
-class _Received:
-    """A response in hand that is not among the outcomes yet, and what has become of its images."""
+class _InProgress:
+    """A response that is being gone through: its answer, and what has become of its images."""
 
     answer: ModelResponse
     images: ResponseImages
 
 
-def _outcome(request: ImageRequest, received: _Received, *, finished: bool) -> ResponseOutcome:
+def _settled(request: ImageRequest, entry: "ResponseOutcome | _InProgress") -> ResponseOutcome:
+    """entry as an outcome: itself, or what a response had come to when the run stopped in it."""
+    if isinstance(entry, ResponseOutcome):
+        return entry
+    return _outcome(request, entry, finished=False)
+
+
+def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:
     """What a response came to, given what has become of its images.
 
     finished says that all of it was gone through, and not that the run was
@@ -279,7 +288,9 @@ def _outcome(request: ImageRequest, received: _Received, *, finished: bool) -> R
     saved, unsaved = tuple(images.saved), images.all_unsaved()
     # An upscale returns an image for each input, in their order (seen
     # December 2026). With as many images as inputs, each is taken to be of
-    # the input in its place; with more or fewer, none is.
+    # the input in its place; with more or fewer, none is. Nor is any while
+    # the images are yet to be put in order: how many parts there are says
+    # nothing of which is of which, an SVG's preview being a part too.
     if request.upscale and images.returned == len(request.inputs):
         sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)

@@ -32,7 +32,7 @@ __all__ = [
     "ReturnedGroup",
     "ReturnedImage",
     "WriteError",
-    "in_order",
+    "group_images",
     "last_ending",
 ]
 
@@ -117,7 +117,7 @@ class ReturnedGroup:
     preview: ReturnedImage | None = None
 
 
-def in_order(returned: Iterable[ReturnedImage]) -> tuple[ReturnedGroup, ...]:
+def group_images(returned: Iterable[ReturnedImage]) -> tuple[ReturnedGroup, ...]:
     """The images a response returned, each with its position, from 1.
 
     A raster that follows an SVG is its preview, readable or not, and
@@ -140,26 +140,34 @@ def in_order(returned: Iterable[ReturnedImage]) -> tuple[ReturnedGroup, ...]:
 class ResponseImages:
     """What has become of the images one response returned, so far.
 
-    returned is how many there were, an SVG and its preview being one.
-    saved and unsaved are filled as they are gone through; all_unsaved()
-    adds the ones that never were. It holds no image itself, only what was
-    made of each, so that it can outlive them.
+    parts is how many parts of the response may each be an image. returned
+    is how many images those come to, an SVG and its preview being one; it
+    is None until they have been put in order, which reads them. saved and
+    unsaved are filled as they are gone through; all_unsaved() adds the
+    ones that never were. It holds no image itself, only what was made of
+    each, so that it can outlive them.
     """
 
-    returned: int = 0
+    parts: int = 0
+    returned: int | None = None
     saved: list[SavedImage] = field(default_factory=list)
     unsaved: list[UnsavedImage] = field(default_factory=list)
 
     def all_unsaved(self) -> tuple[UnsavedImage, ...]:
-        """unsaved, and every image that is in neither list because the run stopped before it."""
+        """unsaved, and every image that is in neither list because the run stopped before it.
+
+        Before the images are put in order, each part is taken for one:
+        that says what was lost, though not which image is which.
+        """
+        count = self.parts if self.returned is None else self.returned
         known = {image.position for image in self.saved}
         known.update(image.position for image in self.unsaved)
-        never = [
+        unprocessed = [
             UnsavedImage(position, _STOPPED_BEFORE_REACHED)
-            for position in range(1, self.returned + 1)
+            for position in range(1, count + 1)
             if position not in known
         ]
-        return (*self.unsaved, *never)
+        return (*self.unsaved, *unprocessed)
 
 
 class WriteError(OSError):
@@ -198,16 +206,18 @@ def _file_for(data: bytes, output_format: str | None, metadata: Mapping[str, str
     saved: _NotAnImageError.
     """
     returned = format_holding(data)
-    asked = None if output_format is None else format_named(output_format)
+    target_format = None if output_format is None else format_named(output_format)
     if returned is not None and (
-        asked is None or (asked is returned and not asked.embeds_metadata)
+        target_format is None or (target_format is returned and not target_format.embeds_metadata)
     ):
         return _File(f".{returned.extension}", data)
-    recorded = metadata if asked is not None and asked.embeds_metadata else {}
+    recorded = metadata if target_format is not None and target_format.embeds_metadata else {}
     try:
         with _decoded(data) as (image, read_as):
             try:
-                return _File(*_encoded(image, asked or FALLBACK_FORMAT, recorded), converted=True)
+                return _File(
+                    *_encoded(image, target_format or FALLBACK_FORMAT, recorded), converted=True
+                )
             except UNREADABLE_IMAGE as e:
                 # It was read, so it is an image, and is kept though no copy could be made.
                 log.warning(
@@ -299,30 +309,10 @@ class OutputFiles:
         self._metadata = metadata
         self._sidecar = None if record is None else sidecar_bytes(record)
         self._on_saved = on_saved
-        self._responses: list[ResponseImages] = []
         self._count = 0
 
-    @property
-    def images(self) -> tuple[SavedImage, ...]:
-        """Every image saved so far, in order, the last of them perhaps in part.
-
-        Each has the files that were written for it: after a failure or an
-        interrupt, an image can be without the preview or the sidecar it
-        would have had.
-        """
-        return tuple(image for response in self._responses for image in response.saved)
-
-    @property
-    def unsaved(self) -> tuple[UnsavedImage, ...]:
-        """Every returned image so far that could not be saved, in order."""
-        return tuple(image for response in self._responses for image in response.all_unsaved())
-
-    def save_images(self, returned: Iterable[ReturnedImage]) -> None:
-        """Save the images one response returned: save_groups() of them in order."""
-        self.save_groups(in_order(returned), ResponseImages())
-
-    def save_groups(self, images: tuple[ReturnedGroup, ...], into: ResponseImages) -> None:
-        """Save what in_order() made of a response's images, noting in into what became of each.
+    def save_groups(self, images: tuple[ReturnedGroup, ...], progress: ResponseImages) -> None:
+        """Save what group_images() made of a response, noting in progress what became of each.
 
         Every image has its position, and one that is not saved is
         unsaved: one that is not an image, and one that could not be
@@ -332,43 +322,40 @@ class OutputFiles:
 
         Raises WriteError if a file cannot be written.
         """
-        into.returned = len(images)
-        # Kept for the whole run, which is why it holds none of the images.
-        self._responses.append(into)
         for image in images:
             try:
-                self._save(image, into)
+                self._save(image, progress)
             except BaseException as e:  # an interrupt too; it is raised again
                 # Unless it was saved, or set down as unsaved, before the stop.
-                last = [known.position for known in into.saved[-1:]]
-                last += [known.position for known in into.unsaved[-1:]]
+                last = [known.position for known in progress.saved[-1:]]
+                last += [known.position for known in progress.unsaved[-1:]]
                 if image.position not in last:
                     why = (
                         f"it could not be written ({e.strerror})"
                         if isinstance(e, WriteError)
                         else _STOPPED_BEFORE_SAVED
                     )
-                    into.unsaved.append(UnsavedImage(image.position, why))
+                    progress.unsaved.append(UnsavedImage(image.position, why))
                 raise
 
-    def _save(self, image: ReturnedGroup, into: ResponseImages) -> None:
-        """Write one returned image and its preview, or add it to into's unsaved with a warning."""
+    def _save(self, image: ReturnedGroup, progress: ResponseImages) -> None:
+        """Write one returned image and its preview, or note it as unsaved with a warning."""
         try:
             file = self._file_of(image.main, is_svg=image.is_svg)
         except _NotAnImageError as e:
             # Kept before it is warned about: a stop during the warning does not lose it.
-            into.unsaved.append(UnsavedImage(image.position, str(e)))
+            progress.unsaved.append(UnsavedImage(image.position, str(e)))
             log.warning("Skipped returned image %d: %s.", image.position, e)
             return
         self._count += 1
         path = self._create(file.suffix, file.data)
-        into.saved.append(SavedImage(path, position=image.position, converted=file.converted))
+        progress.saved.append(SavedImage(path, position=image.position, converted=file.converted))
         if self._sidecar is not None:
             sidecar = self._create(SIDECAR_SUFFIX, self._sidecar)
-            into.saved[-1] = replace(into.saved[-1], sidecar=sidecar)
+            progress.saved[-1] = replace(progress.saved[-1], sidecar=sidecar)
         self._announce(file.suffix)
-        if into.saved[-1].sidecar is not None:
-            log.info("Recorded: %s", into.saved[-1].sidecar)
+        if progress.saved[-1].sidecar is not None:
+            log.info("Recorded: %s", progress.saved[-1].sidecar)
         if image.preview is None:
             return
         try:
@@ -376,7 +363,9 @@ class OutputFiles:
         except _NotAnImageError as e:
             log.warning("Skipped the preview of an SVG: %s.", e)
             return
-        into.saved[-1] = replace(into.saved[-1], preview=self._create(preview.suffix, preview.data))
+        progress.saved[-1] = replace(
+            progress.saved[-1], preview=self._create(preview.suffix, preview.data)
+        )
         self._announce(preview.suffix, " (SVG preview)")
 
     def _file_of(self, returned: ReturnedImage, *, is_svg: bool) -> _File:

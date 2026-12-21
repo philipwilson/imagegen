@@ -28,7 +28,7 @@ from gemini_imagegen import (
     generate_image,
     models,
 )
-from gemini_imagegen.output import in_order
+from gemini_imagegen.output import group_images
 from gemini_imagegen.records import record_of
 from gemini_imagegen.translation import read_response
 from tests.conftest import _InterruptedAt
@@ -1133,8 +1133,10 @@ def test_a_stop_while_images_are_put_in_order_leaves_each_response_its_own(
             response(types.Part(text="Two."), image_part(), image_part()),
         ]
     )
-    calls: Iterator[Callable[..., object]] = iter([in_order, Mock(side_effect=KeyboardInterrupt())])
-    monkeypatch.setattr(execution, "in_order", lambda images: next(calls)(images))
+    calls: Iterator[Callable[..., object]] = iter(
+        [group_images, Mock(side_effect=KeyboardInterrupt())]
+    )
+    monkeypatch.setattr(execution, "group_images", lambda images: next(calls)(images))
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
     first, second = stopped.value.result.responses
@@ -1155,3 +1157,33 @@ def test_a_last_name_that_does_not_fit_gives_up_the_names_before_it(tmp_path, fa
         pass
     assert calls == []
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_response_that_is_whole_is_reported_once_when_the_run_stops_right_after(
+    tmp_path, fake_api, interrupted_at
+):
+    fake_api([response(image_part())])
+    # The first thing a run does once a response is among its outcomes.
+    interrupted_at("Response held no SVG")
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("An icon", svg=True), tmp_path, name="icon", sidecar=True)
+    result = stopped.value.result
+    assert len(result.responses) == 1
+    assert [path.name for path in result.files] == ["icon_1.png"]
+    assert [path.name for path in result.sidecars] == ["icon_1.json"]
+
+
+def test_no_image_is_taken_to_be_of_an_input_before_the_images_are_put_in_order(
+    tmp_path, fake_api, monkeypatch
+):
+    request, _inputs = _upscale_of(tmp_path, "blue", "green", "red")
+    # Three parts for three inputs, but two images: an SVG, its preview and a PNG.
+    fake_api([response(svg_part(), image_part(), image_part())])
+    monkeypatch.setattr(execution, "group_images", Mock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(request, tmp_path / "out")
+    (outcome,) = stopped.value.result.responses
+    assert outcome.images == ()
+    assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
+        (place, "the run stopped before it was reached", None) for place in (1, 2, 3)
+    ]

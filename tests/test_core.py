@@ -26,6 +26,7 @@ from gemini_imagegen import (
     models,
 )
 from gemini_imagegen.records import record_of
+from tests.conftest import _InterruptedAt
 from tests.helpers import (
     blob_part,
     fake_client,
@@ -392,7 +393,7 @@ def test_failure_before_saving_reports_no_saved_files(tmp_path, fake_api):
     fake_api([_server_error()])
     with pytest.raises(GenerationError, match="overloaded") as exc:
         generate(ImageRequest("three suns", number=3), tmp_path)
-    assert exc.value.result == GenerationResult(())
+    assert exc.value.result == GenerationResult((), requests=1)
     assert isinstance(exc.value.__cause__, errors.ServerError)
 
 
@@ -495,35 +496,6 @@ def test_an_input_whose_path_no_file_can_have_is_a_request_error(tmp_path, fake_
     with pytest.raises(RequestError, match="Cannot read"):
         generate(ImageRequest("a cat", inputs=["a\0b.png"]), tmp_path)
     assert calls == []
-
-
-class _InterruptedAt(logging.Filter):
-    """Raise stop when a log message starts with the words given."""
-
-    def __init__(self, words: str, stop: BaseException) -> None:
-        super().__init__()
-        self._words = words
-        self._stop = stop
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.getMessage().startswith(self._words):
-            raise self._stop
-        return True
-
-
-@pytest.fixture
-def interrupted_at():
-    """Stop the run where core.py logs a message that starts with the words given."""
-    logger = logging.getLogger("gemini_imagegen.execution")
-    added = []
-
-    def interrupt_at(words, stop=None):
-        added.append(_InterruptedAt(words, stop or KeyboardInterrupt()))
-        logger.addFilter(added[-1])
-
-    yield interrupt_at
-    for log_filter in added:
-        logger.removeFilter(log_filter)
 
 
 @pytest.mark.parametrize("words", ["Sending request 2/2", "Response 2/2 held no image"])
@@ -997,3 +969,106 @@ def test_what_is_called_a_jpeg_and_is_not_an_image_is_not_saved(tmp_path, fake_a
     assert outcome.no_image_kind is NoImageKind.UNREADABLE
     assert [image.reason for image in outcome.unsaved] == ["it is not an image that can be read"]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_on_saved_is_given_the_file_wherever_the_working_directory_is(
+    tmp_path, fake_api, monkeypatch
+):
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    another = elsewhere / "output" / "demo_2.jpg"
+    another.parent.mkdir(parents=True)
+    another.write_bytes(b"another run's")
+    here.mkdir()
+    monkeypatch.chdir(here)
+    fake_api()
+    read: list[tuple[Path, bytes]] = []
+
+    def told(path: Path) -> None:
+        read.append((path, path.read_bytes()))
+        monkeypatch.chdir(elsewhere)
+
+    generate(ImageRequest("a cat", number=2), "output", name="demo", on_saved=told)
+    made = [here / "output" / "demo_1.jpg", here / "output" / "demo_2.jpg"]
+    assert read == [(path, path.read_bytes()) for path in made]
+    assert another.read_bytes() == b"another run's"
+
+
+def test_a_write_that_fails_part_way_accounts_for_every_image(tmp_path, fake_api, monkeypatch):
+    request, inputs = _upscale_of(tmp_path, "blue", "green", "red")
+    fake_api([response(image_part("blue"), image_part("green"), image_part("red"))])
+    refuse_to_create(monkeypatch, "_2.png", OSError(28, "No space left on device"))
+    with pytest.raises(OutputError) as exc:
+        generate(request, tmp_path / "out")
+    (outcome,) = exc.value.result.responses
+    assert [(image.position, image.source) for image in outcome.images] == [(1, inputs[0])]
+    assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
+        (2, "it could not be written (No space left on device)", inputs[1]),
+        (3, "the run stopped before it was reached", inputs[2]),
+    ]
+
+
+def test_an_image_whose_sidecar_fails_is_still_a_saved_image(tmp_path, fake_api, monkeypatch):
+    fake_api([response(image_part(), image_part())])
+    refuse_to_create(monkeypatch, "_1.json", OSError(28, "No space left on device"))
+    with pytest.raises(OutputError) as exc:
+        generate(ImageRequest("a cat"), tmp_path, name="cat", sidecar=True)
+    (outcome,) = exc.value.result.responses
+    assert [(image.path.name, image.sidecar) for image in outcome.images] == [("cat_1.png", None)]
+    assert [(image.position, image.reason) for image in outcome.unsaved] == [
+        (2, "the run stopped before it was reached")
+    ]
+
+
+def test_an_interrupt_while_an_image_is_written_accounts_for_it(tmp_path, fake_api, monkeypatch):
+    fake_api([response(image_part(), image_part())])
+    refuse_to_create(monkeypatch, "_1.png", KeyboardInterrupt())
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("a cat"), tmp_path)
+    (outcome,) = stopped.value.result.responses
+    assert [(image.position, image.reason) for image in outcome.unsaved] == [
+        (1, "the run stopped before it was saved"),
+        (2, "the run stopped before it was reached"),
+    ]
+    assert outcome.no_image_kind is None
+
+
+def test_an_interrupt_while_an_unsaved_image_is_warned_about_keeps_it(tmp_path, fake_api):
+    fake_api([response(blob_part(b""), image_part())])
+    stop = _InterruptedAt("Skipped returned image", KeyboardInterrupt())
+    logger = logging.getLogger("gemini_imagegen.output")
+    logger.addFilter(stop)
+    try:
+        with pytest.raises(GenerationInterrupted) as stopped:
+            generate(ImageRequest("a cat"), tmp_path)
+    finally:
+        logger.removeFilter(stop)
+    (outcome,) = stopped.value.result.responses
+    assert [(image.position, image.reason) for image in outcome.unsaved] == [
+        (1, "it came empty"),
+        (2, "the run stopped before it was reached"),
+    ]
+
+
+def test_an_svg_and_its_preview_are_one_image_when_inputs_are_matched(tmp_path, fake_api, caplog):
+    request, _ = _upscale_of(tmp_path, "blue", "green", "red")
+    fake_api([response(svg_part(), image_part(), image_part())])
+    (outcome,) = generate(request, tmp_path / "out").responses
+    # Three parts, and two images: not one for each of the three inputs.
+    assert [(image.position, image.source) for image in outcome.images] == [(1, None), (2, None)]
+    assert "held 2 images for 3 inputs" in caplog.text
+
+
+def test_a_result_says_how_many_times_the_api_was_asked(tmp_path, fake_api):
+    busy = errors.ServerError(503, {"error": {"message": "overloaded"}})
+    fake_api([busy, response(image_part()), response(image_part())])
+    assert generate(ImageRequest("a cat", number=2), tmp_path).requests == 3
+
+
+def test_a_run_stopped_before_its_first_request_asked_for_nothing(
+    tmp_path, fake_api, interrupted_at
+):
+    calls = fake_api()
+    interrupted_at("Sending request")
+    with pytest.raises(GenerationInterrupted) as stopped:
+        generate(ImageRequest("a cat"), tmp_path)
+    assert (stopped.value.result.requests, calls) == (0, [])

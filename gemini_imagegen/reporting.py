@@ -15,8 +15,8 @@ from .settings import Run
 
 __all__ = [
     "Console",
-    "OutputClosedError",
     "RunOutcome",
+    "StandardOutputError",
     "document",
     "format_count",
     "library_log_sent_to",
@@ -34,11 +34,20 @@ class RunOutcome:
     run: Run
     result: GenerationResult
     error: str | None = None  # why it stopped early or was not sent, if so
-    sent: bool = True  # False for a run that was given up before it started
+
+    @property
+    def sent(self) -> bool:
+        """Whether the API was asked for anything: see GenerationResult.requests."""
+        return self.result.requests > 0
 
 
-class OutputClosedError(BaseException):
-    """Whatever was reading standard output has gone; there is no one left to run for."""
+class StandardOutputError(BaseException):
+    """Standard output cannot be written to, so there is no one left to run for.
+
+    Not an Exception: it ends the command from wherever a line was being
+    printed, a callback of the library's included. It has a message unless
+    whatever was reading simply went away, which calls for none.
+    """
 
 
 def write_stdout(line: object) -> None:
@@ -50,7 +59,11 @@ def write_stdout(line: object) -> None:
     try:
         print(line, flush=True)
     except BrokenPipeError as e:
-        raise OutputClosedError from e
+        raise StandardOutputError from e
+    except (OSError, UnicodeEncodeError) as e:
+        # A full disk behind a redirection, or a name the stream's encoding
+        # cannot spell: what was asked for cannot be delivered.
+        raise StandardOutputError(f"Cannot write to standard output: {e}") from e
 
 
 class Console(logging.Handler):
@@ -149,6 +162,7 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
             {
                 "sweep": dict(outcome.run.swept),
                 "sent": outcome.sent,
+                "requests": outcome.result.requests,
                 "files": paths(outcome.result.files),
                 "sidecars": paths(outcome.result.sidecars),
                 "responses": [
@@ -189,7 +203,9 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
 
 
 def print_document(outcomes: Sequence[RunOutcome], stopped: str | None) -> None:
-    write_stdout(json.dumps(document(outcomes, stopped), indent=2, ensure_ascii=False))
+    # In ASCII, so that it can be printed whatever the stream's encoding; the
+    # names in it are the same once it is read.
+    write_stdout(json.dumps(document(outcomes, stopped), indent=2, ensure_ascii=True))
 
 
 def report_failure(outcome: RunOutcome, progress: bool) -> None:

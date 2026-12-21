@@ -822,3 +822,53 @@ def test_a_write_that_fails_is_reported_though_its_file_cannot_be_removed(tmp_pa
     with pytest.raises(WriteError, match="No space left on device") as exc:
         files._create(".jpg", b"data")
     assert exc.value.filename == "out/tabby_1.jpg"
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        b"<svg/>",
+        b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+        b"\xef\xbb\xbf<!-- made here -->\n<svg\n width='4'/>",
+        b'<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd" '
+        b'[<!ENTITY a "b">]>'
+        b"<svg:svg xmlns:svg='http://www.w3.org/2000/svg'/>",
+    ],
+)
+def test_a_document_whose_root_is_svg_is_an_svg(tmp_path, document):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part(document, "image/svg+xml"), jpeg_part()]))
+    assert numbered(saved(files)) == ["1.svg", "1.jpg"]
+    assert saved(files)[0].read_bytes() == document
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        b"<html><body><svg/></body></html>",
+        b"<svgish>oops",
+        b"<!-- <svg -->",
+        b"Bad gateway <svg",
+    ],
+)
+def test_a_document_that_only_mentions_svg_is_not_one(tmp_path, document):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([blob_part(document, "image/svg+xml")]))
+    assert saved(files) == ()
+    assert [image.position for image in files.unsaved] == [1]
+
+
+def test_a_raster_called_an_svg_is_saved_as_the_raster_it_is(tmp_path):
+    files = OutputFiles(tmp_path, None, {})
+    png = png_bytes()
+    files.save_images(returned_images([blob_part(png, "image/svg+xml"), jpeg_part()]))
+    assert numbered(saved(files)) == ["1.png", "2.jpg"]
+    assert saved(files)[0].read_bytes() == png
+
+
+def test_an_svg_after_an_svg_is_not_its_preview(tmp_path):
+    files = OutputFiles(tmp_path, None, {})
+    files.save_images(returned_images([svg_part(), blob_part(b"", "image/svg+xml"), jpeg_part()]))
+    assert numbered(saved(files)) == ["1.svg", "2.jpg"]
+    assert [image.position for image in files.images] == [1, 3]
+    assert [image.position for image in files.unsaved] == [2]

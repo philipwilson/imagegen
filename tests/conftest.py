@@ -67,3 +67,32 @@ def fake_api(monkeypatch):
         return calls
 
     return install
+
+
+class _InterruptedAt(logging.Filter):
+    """Raise stop when a log message starts with the words given."""
+
+    def __init__(self, words: str, stop: BaseException) -> None:
+        super().__init__()
+        self._words = words
+        self._stop = stop
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.getMessage().startswith(self._words):
+            raise self._stop
+        return True
+
+
+@pytest.fixture
+def interrupted_at():
+    """Stop the run where core.py logs a message that starts with the words given."""
+    logger = logging.getLogger("gemini_imagegen.execution")
+    added = []
+
+    def interrupt_at(words, stop=None):
+        added.append(_InterruptedAt(words, stop or KeyboardInterrupt()))
+        logger.addFilter(added[-1])
+
+    yield interrupt_at
+    for log_filter in added:
+        logger.removeFilter(log_filter)

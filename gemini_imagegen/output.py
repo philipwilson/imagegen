@@ -2,10 +2,11 @@
 
 import io
 import logging
+import re
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -24,13 +25,23 @@ from .naming import timed_name
 from .records import SIDECAR_SUFFIX, sidecar_bytes
 from .result import SavedImage, UnsavedImage
 
-__all__ = ["SVG_SUFFIX", "OutputFiles", "ReturnedImage", "WriteError"]
+__all__ = ["SVG_SUFFIX", "OutputFiles", "ResponseImages", "ReturnedImage", "WriteError"]
 
 log = logging.getLogger(__name__)
 
 _SVG_MIME_TYPE = "image/svg+xml"
-# What any SVG has in it, and an error page called one does not.
-_SVG_ELEMENT = b"<svg"
+# How an SVG document starts: an svg element, after any XML declaration,
+# comments and document type. An error page called an SVG does not.
+_SVG_ROOT = re.compile(
+    rb"\s*(?:(?:<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^\[>]*(?:\[.*?\])?[^>]*>)\s*)*<(?:\w+:)?svg[\s/>]",
+    re.DOTALL,
+)
+# How far into a document its root element is looked for.
+_SVG_PROLOG_BYTES = 64 * 1024
+_BYTE_ORDER_MARKS = (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
+# Why an image is unsaved that a failure or an interrupt, not the image, kept from its file.
+_STOPPED_BEFORE_SAVED = "the run stopped before it was saved"
+_STOPPED_BEFORE_REACHED = "the run stopped before it was reached"
 # What an SVG is saved under, by which a saved file is known to be one.
 SVG_SUFFIX = ".svg"
 # The longest ending a run's file can have: the room a name must leave.
@@ -46,6 +57,69 @@ class ReturnedImage:
 
     data: bytes
     mime_type: str
+
+
+@dataclass
+class ResponseImages:
+    """What became of the images one response returned, as far as saving them has got.
+
+    returned is how many there were, an SVG and its preview counting as
+    one; it is 0 until the saving starts. Each is then in saved or in
+    unsaved, by its position.
+    """
+
+    returned: int = 0
+    saved: list[SavedImage] = field(default_factory=list)
+    unsaved: list[UnsavedImage] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Image:
+    """One image a response returned, in its place: an SVG has the raster that came after it."""
+
+    position: int
+    main: ReturnedImage
+    is_svg: bool = False
+    preview: ReturnedImage | None = None
+
+
+def _is_svg(returned: ReturnedImage) -> bool:
+    """Whether returned is an SVG: it is called one and begins as one.
+
+    Going by the data as much as the name: a PNG called an SVG is a PNG, and
+    a page of something else called an SVG is not an image at all.
+    """
+    if media_type(returned.mime_type) != _SVG_MIME_TYPE or format_holding(returned.data):
+        return False
+    # Without its null bytes and byte order mark, so that UTF-16 reads as UTF-8 does.
+    start = returned.data[:_SVG_PROLOG_BYTES].replace(b"\0", b"")
+    for mark in _BYTE_ORDER_MARKS:
+        start = start.removeprefix(mark)
+    return _SVG_ROOT.match(start) is not None
+
+
+def _in_order(returned: Iterable[ReturnedImage]) -> list[_Image]:
+    """The images a response returned, each with its position, from 1.
+
+    A raster that follows an SVG is its preview, readable or not, and
+    shares its position. That order is the only one the API has been seen
+    to use (December 2026); a raster that came first is an image of its own.
+    """
+    images: list[_Image] = []
+    for part in returned:
+        last = images[-1] if images else None
+        if _is_svg(part):
+            images.append(_Image(len(images) + 1, part, is_svg=True))
+        elif (
+            last is not None
+            and last.is_svg
+            and last.preview is None
+            and media_type(part.mime_type) != _SVG_MIME_TYPE
+        ):
+            images[-1] = replace(last, preview=part)
+        else:
+            images.append(_Image(len(images) + 1, part))
+    return images
 
 
 class WriteError(OSError):
@@ -214,8 +288,7 @@ class OutputFiles:
         self._metadata = metadata
         self._sidecar = None if record is None else sidecar_bytes(record)
         self._on_saved = on_saved
-        self._images: list[SavedImage] = []
-        self._unsaved: list[UnsavedImage] = []
+        self._responses: list[ResponseImages] = []
         self._count = 0
         self._claim: Path | None
         self._name, self._claim = self._claimed(
@@ -333,81 +406,93 @@ class OutputFiles:
         interrupt, an image can be without the preview or the sidecar it
         would have had.
         """
-        return tuple(self._images)
+        return tuple(image for response in self._responses for image in response.saved)
 
     @property
     def unsaved(self) -> tuple[UnsavedImage, ...]:
         """Every returned image so far that could not be saved, in order."""
-        return tuple(self._unsaved)
+        return tuple(image for response in self._responses for image in response.unsaved)
 
-    def save_images(self, returned: Iterable[ReturnedImage]) -> None:
-        """Save the images one response returned, adding them to images.
+    def save_images(
+        self, returned: Iterable[ReturnedImage], into: ResponseImages | None = None
+    ) -> None:
+        """Save the images one response returned, adding what became of each to into.
 
-        Each has its position among them, and one that cannot be saved is
-        warned about and added to unsaved with the same. A response asked
-        for as SVG holds the SVG followed by a flattened raster preview,
-        and the pair shares one position and one file number.
+        Every image has its position among them, and by the time this
+        returns or raises each is in into as saved or as unsaved: one that
+        is not an image, one that could not be written, and those after it
+        that were never reached. An SVG and the raster preview that follows
+        it are one image, with one position and one file number.
 
         Raises WriteError if a file cannot be written.
         """
-        # A raster that follows an SVG is its preview. That order is the only
-        # one the API has been seen to use (December 2026); a raster that came
-        # first would be saved as an image of its own.
-        awaiting_preview = False
-        position = 0
-        for returned_image in returned:
-            data = returned_image.data
-            is_svg = media_type(returned_image.mime_type) == _SVG_MIME_TYPE
-            # What follows an SVG that was saved was its preview, readable or not.
-            is_preview, awaiting_preview = awaiting_preview and not is_svg, False
-            if not is_preview:
-                position += 1
+        into = ResponseImages() if into is None else into
+        self._responses.append(into)
+        images = _in_order(returned)
+        into.returned = len(images)
+        for done, image in enumerate(images):
             try:
-                if not data:
-                    raise _NotAnImageError("it came empty")
-                if is_svg:
-                    # Without its null bytes, so that one in UTF-16 is found too.
-                    if _SVG_ELEMENT not in data.replace(b"\0", b""):
-                        raise _NotAnImageError("it was called an SVG and has no svg element")
-                    file = _File(SVG_SUFFIX, data)
-                else:
-                    file = _file_for(data, self._format, self._metadata)
-            except _NotAnImageError as e:
-                if is_preview:
-                    log.warning("Skipped the preview of an SVG: %s.", e)
-                else:
-                    log.warning("Skipped returned image %d: %s.", position, e)
-                    self._unsaved.append(UnsavedImage(position, str(e)))
-                continue
-            if is_preview:
-                self._images[-1] = replace(
-                    self._images[-1], preview=self._create(file.suffix, file.data)
+                self._save(image, into)
+            except BaseException as e:  # an interrupt too; it is raised again
+                # Unless it was saved, or set down as unsaved, before the stop.
+                last = [known.position for known in into.saved[-1:]]
+                last += [known.position for known in into.unsaved[-1:]]
+                if image.position not in last:
+                    why = (
+                        f"it could not be written ({e.strerror})"
+                        if isinstance(e, WriteError)
+                        else _STOPPED_BEFORE_SAVED
+                    )
+                    into.unsaved.append(UnsavedImage(image.position, why))
+                into.unsaved.extend(
+                    UnsavedImage(later.position, _STOPPED_BEFORE_REACHED)
+                    for later in images[done + 1 :]
                 )
-                self._announce(self._images[-1].files[-1], " (SVG preview)")
-            else:
-                self._save_image(file, position)
-                awaiting_preview = is_svg
+                raise
 
-    def _save_image(self, file: _File, position: int) -> None:
-        """Write the next image, and its sidecar if the run keeps them.
-
-        The image is among images as soon as it is written, and announced
-        only when its sidecar is too.
-        """
+    def _save(self, image: _Image, into: ResponseImages) -> None:
+        """Write one returned image and its preview, or add it to into's unsaved with a warning."""
+        try:
+            file = self._file_of(image.main, is_svg=image.is_svg)
+        except _NotAnImageError as e:
+            # Kept before it is warned about: a stop during the warning does not lose it.
+            into.unsaved.append(UnsavedImage(image.position, str(e)))
+            log.warning("Skipped returned image %d: %s.", image.position, e)
+            return
         self._count += 1
         path = self._create(file.suffix, file.data)
-        self._images.append(SavedImage(path, position=position, converted=file.converted))
+        into.saved.append(SavedImage(path, position=image.position, converted=file.converted))
         if self._sidecar is not None:
             sidecar = self._create(SIDECAR_SUFFIX, self._sidecar)
-            self._images[-1] = replace(self._images[-1], sidecar=sidecar)
-        self._announce(path)
-        if self._images[-1].sidecar is not None:
-            log.info("Recorded: %s", self._images[-1].sidecar)
+            into.saved[-1] = replace(into.saved[-1], sidecar=sidecar)
+        self._announce(file.suffix)
+        if into.saved[-1].sidecar is not None:
+            log.info("Recorded: %s", into.saved[-1].sidecar)
+        if image.preview is None:
+            return
+        try:
+            preview = self._file_of(image.preview, is_svg=False)
+        except _NotAnImageError as e:
+            log.warning("Skipped the preview of an SVG: %s.", e)
+            return
+        into.saved[-1] = replace(into.saved[-1], preview=self._create(preview.suffix, preview.data))
+        self._announce(preview.suffix, " (SVG preview)")
 
-    def _announce(self, path: Path, note: str = "") -> None:
-        log.info("Saved: %s%s", path, note)
+    def _file_of(self, returned: ReturnedImage, *, is_svg: bool) -> _File:
+        if not returned.data:
+            raise _NotAnImageError("it came empty")
+        if is_svg:
+            return _File(SVG_SUFFIX, returned.data)
+        return _file_for(returned.data, self._format, self._metadata)
+
+    def _announce(self, suffix: str, note: str = "") -> None:
+        """Say that the current number's file with this suffix is saved."""
+        file_name = f"{self._name}_{self._count}{suffix}"
+        log.info("Saved: %s%s", self._shown / file_name, note)
         if self._on_saved is None:
             return
+        # Where the file is, whatever the working directory is by now.
+        path = self._directory / file_name
         try:
             self._on_saved(path)
         except Exception as e:  # the caller's own code: whatever it raises

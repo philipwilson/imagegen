@@ -11,6 +11,7 @@ import sys
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -559,6 +560,7 @@ def test_json_prints_one_document(fake_api, tmp_path, capsys):
             {
                 "sweep": {},
                 "sent": True,
+                "requests": 2,
                 "files": [str(saved)],
                 "sidecars": [],
                 "responses": [
@@ -1364,4 +1366,81 @@ def test_json_says_which_input_an_upscaled_image_is_of(fake_api, tmp_path, capsy
     ]
     assert answer["unsaved"] == [
         {"position": 2, "reason": "it came empty", "source": str(inputs[1])}
+    ]
+
+
+def _stdout_that_fails(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    real_print = print
+
+    def print_(*args: Any, **kwargs: Any) -> None:
+        if kwargs.get("file") is None:
+            raise error
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr("builtins.print", print_)
+    monkeypatch.setattr(os, "dup2", lambda *_args: None)
+
+
+def test_quiet_output_that_cannot_be_written_stops_the_command(
+    fake_api, tmp_path, capsys, monkeypatch
+):
+    calls = fake_api()
+    _stdout_that_fails(monkeypatch, OSError(28, "No space left on device"))
+    assert run(["A cat", "--quiet", "-n", "3", "-o", str(tmp_path)]) == cli.EXIT_FAILED
+    # The paths are what was asked for: with nowhere to print them, no more is paid for.
+    assert len(calls) == 1
+    assert "Error: Cannot write to standard output: [Errno 28] No space left on device" in (
+        capsys.readouterr().err
+    )
+
+
+def _ascii_stdout(monkeypatch: pytest.MonkeyPatch) -> io.BytesIO:
+    written = io.BytesIO()
+    stream = io.TextIOWrapper(written, encoding="ascii", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(os, "dup2", lambda *_args: None)
+    return written
+
+
+def test_a_quiet_path_the_stream_cannot_spell_stops_the_command(fake_api, tmp_path, monkeypatch):
+    calls = fake_api()
+    _ascii_stdout(monkeypatch)
+    argv = ["A cat", "--quiet", "-n", "3", "--name", "café", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_FAILED
+    assert len(calls) == 1
+
+
+def test_json_is_printed_whatever_the_stream_can_spell(fake_api, tmp_path, monkeypatch):
+    photo = tmp_path / "café.png"
+    photo.write_bytes(png_bytes())
+    fake_api([response(image_part())])
+    written = _ascii_stdout(monkeypatch)
+    argv = ["--upscale", "--image-size", "4K", "--json", "--name", "big", "-i", str(photo)]
+    assert run([*argv, "-o", str(tmp_path / "out")]) == 0
+    (image,) = json.loads(written.getvalue().decode("ascii"))["runs"][0]["responses"][0]["images"]
+    assert image["source"] == str(photo)
+
+
+def test_quiet_prints_each_path_under_the_directory_as_it_was_given(
+    fake_api, tmp_path, capsys, monkeypatch
+):
+    fake_api()
+    monkeypatch.chdir(tmp_path)
+    assert run(["A cat", "--quiet", "--name", "cat", "-o", "out"]) == 0
+    assert capsys.readouterr().out == "out/cat_1.jpg\n"
+
+
+def test_json_says_which_runs_asked_the_api_for_anything(
+    fake_api, tmp_path, capsys, interrupted_at
+):
+    calls = fake_api()
+    interrupted_at("Sending request")
+    argv = ["A cat", "--sweep", "temperature=0.1,0.5", "--json", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_INTERRUPTED
+    runs = json.loads(capsys.readouterr().out)["runs"]
+    assert calls == []
+    assert [(run_["sent"], run_["requests"]) for run_ in runs] == [(False, 0), (False, 0)]
+    assert [run_["error"] for run_ in runs] == [
+        "Interrupted",
+        "the command was interrupted before it",
     ]

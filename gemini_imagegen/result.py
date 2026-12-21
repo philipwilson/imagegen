@@ -58,7 +58,8 @@ class UnsavedImage:
 
     Attributes:
         position: Its place among the images the response returned, from 1.
-        reason: Why it was not saved: it came empty, or is not an image.
+        reason: Why it was not saved: it came empty, it is not an image, it
+            could not be written, or the run stopped before it was reached.
         source: The input it would have been the enlarged copy of, as on
             SavedImage.
     """
@@ -105,9 +106,14 @@ class GenerationResult:
             ImageRequest.number of them from a run that finished. A run that
             failed or was interrupted has fewer; its last outcome can be of a
             response that was only partly saved.
+        requests: How many times the API was asked, counting each time a
+            refused request was sent again. A request that was asked may
+            have failed on the way, so this is not what the API received or
+            charged for; 0 says that nothing was sent.
     """
 
     responses: tuple[ResponseOutcome, ...] = ()
+    requests: int = 0
 
     @property
     def images(self) -> tuple[SavedImage, ...]:

@@ -72,7 +72,10 @@ def generate(
     result names its sidecar.
 
     on_saved is called with the path of each image file, previews included,
-    once it and its sidecar are written: a way to follow a long run. It is
+    once it and its sidecar are written: a way to follow a long run. The
+    path is absolute, so it is the file's wherever the working directory is
+    by then; the paths in the result are under output_dir as it was given,
+    which if relative is where it was when the run started. It is
     told and no more. An Exception it raises is logged as a warning and the
     run goes on, since the file is saved either way; an interrupt it raises
     stops the run as any other does.

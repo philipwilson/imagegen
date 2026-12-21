@@ -17,7 +17,7 @@ settings.py.
 import argparse
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
@@ -34,8 +34,8 @@ from .errors import (
 )
 from .reporting import (
     Console,
-    OutputClosedError,
     RunOutcome,
+    StandardOutputError,
     format_count,
     library_log_sent_to,
     print_document,
@@ -44,7 +44,7 @@ from .reporting import (
     write_stdout,
 )
 from .result import GenerationResult
-from .settings import load_plan
+from .settings import Run, load_plan
 
 __all__ = ["build_parser", "main"]
 
@@ -53,8 +53,9 @@ EXIT_USAGE = 2  # what argparse itself exits with
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 # Given as the prompt, it stands for standard input, as it does for a file elsewhere.
 _STDIN = "-"
-# Why a run was not sent, after one before it could not write its files.
-_NOT_SENT = "an earlier run could not write to the output directory"
+# Why a run was not sent: one before it could not write its files, or the user stopped the command.
+_CANNOT_WRITE = "an earlier run could not write to the output directory"
+_INTERRUPTED_BEFORE = "the command was interrupted before it"
 # Set to one of these, python-dotenv's own switch keeps the file from being read.
 _DOTENV_DISABLED = ("PYTHON_DOTENV_DISABLED", ("1", "true", "t", "yes", "y"))
 
@@ -117,13 +118,29 @@ def _load_api_key_file() -> None:
             os.environ[name] = value
 
 
+def _not_sent(runs: Sequence[Run], why: str) -> list[RunOutcome]:
+    """The outcomes of runs that were given up before anything was asked of the API."""
+    return [RunOutcome(run, GenerationResult(), why) for run in runs]
+
+
+def _print_path_in(output_dir: Path | str) -> Callable[[Path], None]:
+    """What --quiet does with each saved file: print it as the directory was given.
+
+    The library says where the file is in full; the command line shows it
+    under the directory as it was written, as its other lines do.
+    """
+    return lambda path: write_stdout(Path(output_dir) / path.name)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line (sys.argv if argv is None) and return the exit status."""
     arguments = sys.argv[1:] if argv is None else list(argv)
     try:
         return _run(arguments)
-    except OutputClosedError:
+    except StandardOutputError as e:
         _discard_standard_output()
+        if str(e):
+            print(f"Error: {e}", file=sys.stderr)
         return EXIT_FAILED
 
 
@@ -165,6 +182,7 @@ def _run(arguments: Sequence[str]) -> int:
     from .execution import prepared  # noqa: PLC0415
 
     outcomes: list[RunOutcome] = []
+    given_up = 0  # runs that were not sent because one before them could not write
     try:
         _load_api_key_file()
         plan = load_plan(given, options)
@@ -182,7 +200,7 @@ def _run(arguments: Sequence[str]) -> int:
                     [(run.request, run.name) for run in plan.runs],
                     plan.output_dir,
                     sidecar=plan.sidecar,
-                    on_saved=write_stdout if quiet else None,
+                    on_saved=_print_path_in(plan.output_dir) if quiet else None,
                 )
             )
             for number, (run, prepared_run) in enumerate(
@@ -203,20 +221,20 @@ def _run(arguments: Sequence[str]) -> int:
                     cannot_write = isinstance(e, OutputError)
                 except GenerationInterrupted as e:
                     outcomes.append(RunOutcome(run, e.result, "Interrupted"))
+                    outcomes.extend(_not_sent(plan.runs[number:], _INTERRUPTED_BEFORE))
                     raise
                 # Kept before it is reported: a stop during the report does not lose it.
                 outcomes.append(outcome)
                 if outcome.error is not None:
                     report_failure(outcome, progress)
                 if cannot_write:
-                    not_sent = plan.runs[number:]
-                    outcomes.extend(
-                        RunOutcome(later, GenerationResult(), _NOT_SENT, sent=False)
-                        for later in not_sent
-                    )
+                    not_sent = _not_sent(plan.runs[number:], _CANNOT_WRITE)
+                    outcomes.extend(not_sent)
+                    given_up = len(not_sent)
                     if not_sent:
                         print(
-                            f"{format_count(len(not_sent), 'run')} after it not sent: {_NOT_SENT}.",
+                            f"{format_count(len(not_sent), 'run')} after it not sent: "
+                            f"{_CANNOT_WRITE}.",
                             file=sys.stderr,
                         )
                     break
@@ -234,13 +252,12 @@ def _run(arguments: Sequence[str]) -> int:
 
     if as_json:
         print_document(outcomes, None)
-    failed = sum(outcome.error is not None and outcome.sent for outcome in outcomes)
+    failed = sum(outcome.error is not None for outcome in outcomes) - given_up
     if failed:
         if len(outcomes) > 1:
-            unsent = sum(not outcome.sent for outcome in outcomes)
             print(
                 f"{failed} of {format_count(len(outcomes), 'run')} failed"
-                f"{f', and {unsent} not sent' if unsent else ''}.",
+                f"{f', and {given_up} not sent' if given_up else ''}.",
                 file=sys.stderr,
             )
         return EXIT_FAILED

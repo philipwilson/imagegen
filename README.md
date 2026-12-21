@@ -270,7 +270,7 @@ A returned image that cannot be converted is saved as it came, with a warning.
 
 An image saved as the model returned it holds no trace of the prompt that made it. `--sidecar` writes one beside it: `gemini_<date>_<time>_1.json` next to `gemini_<date>_<time>_1.jpg`, holding the prompt and every option, in use or not, under its Python name (`aspect_ratio`, `google_search`), each of the `inputs` with its kind and its full path or URL, the `mask` by its full path, the model's alias and its `model_id`, and the `format` and `version` that say what the file is. An SVG and its preview share one. The image itself is untouched, so it keeps its Content Credentials.
 
-`--like IMAGE` asks again for what made an image. It reads the image's sidecar or, if it has none, what a PNG saved with `--format png` holds, and uses that prompt and those options unless the command line gives others:
+`--like IMAGE` asks again for what made an image. It reads the image's sidecar or, if it has none, what a PNG saved with `--format png` holds, and uses that prompt and those options unless the command line gives others. The image has to be there: a sidecar whose image has gone is not used in its place, though `--like` takes the sidecar itself (`--like output/sunset_1.json`). A sidecar is taken to be the record of the image beside it by its name alone, so one left beside a different image of the same name is read as that image's:
 
 ```bash
 # The same request again

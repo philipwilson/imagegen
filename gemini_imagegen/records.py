@@ -9,6 +9,7 @@ how many inputs there were and not which.
 """
 
 import json
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -149,9 +150,15 @@ def read_record(path: Path) -> Record:
     """What was recorded about the image at path.
 
     Its sidecar is read if it has one, since that holds the most; otherwise
-    the image's own text is, if it is a PNG. path can also be the sidecar
-    itself. A file beside the image that has the sidecar's name but is not
-    one (it does not say it is a RECORD_FORMAT) is passed over.
+    the image's own text is, if it is a PNG. A file beside the image that
+    has the sidecar's name but is not one (it does not say it is a
+    RECORD_FORMAT) is passed over.
+
+    The image has to be there: it is what was chosen, and a sidecar that
+    has lost its image is not taken for it. path can also be the sidecar
+    itself, which is read whether its image is there or not. That a
+    sidecar beside an image is that image's is taken from the name alone:
+    a version 1 sidecar says nothing of the file it was written for.
 
     Raises RequestError if the file is missing or cannot be read, or is a
     sidecar that does not have the layout this version writes.
@@ -166,11 +173,34 @@ def read_record(path: Path) -> Record:
         if entries is None:
             raise RequestError(f"Cannot read the record {path}: gemini-imagegen did not write it")
         return _sidecar_record(entries, path)
+    sidecar = sidecar_of(path)
     try:
-        entries = _sidecar_entries(sidecar_of(path))
+        mode = path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError) as e:
+        raise RequestError(f"File not found: {path}{_hint_of_a_record_at(sidecar)}") from e
+    except (OSError, ValueError) as e:  # ValueError: a name no disk can hold
+        raise RequestError(f"Cannot read {path}: {getattr(e, 'strerror', None) or e}") from e
+    if not stat.S_ISREG(mode):
+        raise RequestError(f"Cannot read {path}: it is not a file")
+    try:
+        entries = _sidecar_entries(sidecar)
     except FileNotFoundError:
         entries = None
-    return _text_record(path) if entries is None else _sidecar_record(entries, sidecar_of(path))
+    return _text_record(path) if entries is None else _sidecar_record(entries, sidecar)
+
+
+def _hint_of_a_record_at(sidecar: Path) -> str:
+    """What to add about the file at sidecar when its image is missing; nothing if none is there.
+
+    Whether the file is a record is not looked into, and is not claimed.
+    """
+    try:
+        there = stat.S_ISREG(sidecar.stat().st_mode)
+    except (OSError, ValueError):
+        return ""  # the image is what is missing, whatever is wrong here
+    if not there:
+        return ""
+    return f". If {sidecar} is its generation record, you can select it directly"
 
 
 def _sidecar_entries(path: Path) -> dict[str, object] | None:

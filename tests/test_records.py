@@ -1,5 +1,6 @@
 """The record kept with an image: what a request records, and reading it back."""
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -216,7 +217,11 @@ def test_a_recorded_temperature_that_is_no_number_is_a_request_error(tmp_path):
 def test_the_sidecar_is_read_before_the_image(tmp_path):
     image = in_a_png(ImageRequest("from the image"), tmp_path / "saved.png")
     assert read_record(image).options["prompt"] == "from the image"
-    sidecar = in_a_sidecar(ImageRequest("from the sidecar"), sidecar_of(image))
+    entry = image_entry(name=image.name, data=image.read_bytes(), position=1, returned=1)
+    sidecar = sidecar_of(image)
+    sidecar.write_bytes(
+        sidecar_bytes(with_image(record_of(ImageRequest("from the sidecar")), entry))
+    )
     assert sidecar == tmp_path / "saved.json"
     assert read_record(image).options["prompt"] == "from the sidecar"
     assert read_record(sidecar) == read_record(image)
@@ -258,7 +263,15 @@ def test_a_file_that_only_has_the_sidecars_name_is_passed_over(tmp_path, written
             "its image",
         ),
         (marked(image={**AN_IMAGE, "source": "photo.jpg"}), "'photo.jpg' is not a path in full"),
-        (marked(image={**AN_IMAGE, "source": "/a/photo.jpg"}), "which is not one of its inputs"),
+        (
+            marked(image={**AN_IMAGE, "source": "/a/photo.jpg"}),
+            "which the rest of it does not bear out",
+        ),
+        (marked(image={**AN_IMAGE, "position": 0}), "its image is not described"),
+        (marked(image={**AN_IMAGE, "position": 2}), "its image is not described"),
+        (marked(image={**AN_IMAGE, "returned": -1}), "its image is not described"),
+        (marked(image={**AN_IMAGE, "bytes": -1}), "its image is not described"),
+        (marked(image={**AN_IMAGE, "sha256": "abc"}), "its image is not described"),
         (marked(version=1), "it holds 'image', which is not the layout of version 1"),
         (marked(version=True), "its layout is version True"),
         (marked(version=1.0), r"its layout is version 1\.0"),
@@ -459,8 +472,82 @@ def test_the_preview_of_an_svg_shares_its_record(tmp_path):
 
 def test_an_image_that_cannot_be_read_is_not_checked_against_its_record(tmp_path, monkeypatch):
     image, _sidecar = saved_with_a_sidecar(tmp_path)
-    monkeypatch.setattr(
-        Path, "read_bytes", Mock(side_effect=PermissionError(13, "Permission denied"))
-    )
+    real_open = Path.open
+
+    def open_(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if self == image and mode == "rb":
+            raise PermissionError(13, "Permission denied")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_)
     with pytest.raises(RequestError, match=r"Cannot read .*saved\.jpg: Permission denied"):
+        read_record(image)
+
+
+def test_an_image_of_another_size_is_refused_without_being_read(tmp_path, monkeypatch):
+    image, _sidecar = saved_with_a_sidecar(tmp_path)
+    image.write_bytes(b"longer than the image that was saved")
+    monkeypatch.setattr(hashlib, "file_digest", Mock(side_effect=AssertionError("read")))
+    with pytest.raises(RequestError, match="is not the record of"):
+        read_record(image)
+
+
+def test_a_record_of_no_file_is_not_taken_for_the_image_beside_it(tmp_path):
+    sidecar = in_a_sidecar(ImageRequest("A cat"), tmp_path / "saved.json")
+    (tmp_path / "saved.jpg").write_bytes(b"an image")
+    with pytest.raises(RequestError, match="does not say which file it is the record of"):
+        read_record(tmp_path / "saved.jpg")
+    assert read_record(sidecar).image is None
+
+
+def upscale_record(inputs: list[Path], **image: object) -> bytes:
+    """The sidecar of the second image of an upscale of inputs, with image in place of its own."""
+    request_ = ImageRequest(inputs=inputs, upscale=True, image_size="4K")
+    entry = image_entry(
+        name="big_2.png", data=b"big", position=2, returned=len(inputs), source=str(inputs[1])
+    )
+    return sidecar_bytes(with_image(record_of(request_), {**entry, **image}))
+
+
+def test_a_sidecar_names_the_input_its_upscaled_image_is_of(tmp_path):
+    inputs = [HERE / "blue.png", HERE / "green.png"]
+    sidecar = tmp_path / "big_2.json"
+    sidecar.write_bytes(upscale_record(inputs))
+    of = read_record(sidecar).image
+    assert of is not None
+    assert of.source == inputs[1]
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        # Of the first input, though it is the second image.
+        {"source": str(HERE / "blue.png")},
+        # More images than inputs: which is of which was not known.
+        {"returned": 3},
+        {"position": 1},
+    ],
+    ids=str,
+)
+def test_a_source_the_record_does_not_bear_out_is_not_believed(tmp_path, image):
+    sidecar = tmp_path / "big_2.json"
+    sidecar.write_bytes(upscale_record([HERE / "blue.png", HERE / "green.png"], **image))
+    with pytest.raises(RequestError, match="which the rest of it does not bear out"):
+        read_record(sidecar)
+
+
+def test_an_image_that_is_no_upscale_has_no_source(tmp_path):
+    inputs = [HERE / "blue.png", HERE / "green.png"]
+    entry = image_entry(name="a.png", data=b"a", position=1, returned=2, source=str(inputs[0]))
+    record = with_image(record_of(ImageRequest("Blend these", inputs=inputs)), entry)
+    sidecar = tmp_path / "a.json"
+    sidecar.write_bytes(sidecar_bytes(record))
+    with pytest.raises(RequestError, match="which the rest of it does not bear out"):
+        read_record(sidecar)
+
+
+def test_an_image_of_the_same_size_and_other_contents_is_refused(tmp_path):
+    image, _sidecar = saved_with_a_sidecar(tmp_path, b"the image")
+    image.write_bytes(b"THE IMAGE")
+    with pytest.raises(RequestError, match="is not the record of"):
         read_record(image)

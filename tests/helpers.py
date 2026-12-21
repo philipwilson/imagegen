@@ -11,7 +11,7 @@ from typing import Any
 from google.genai import types
 from PIL import Image
 
-from gemini_imagegen import SavedImage, UnsavedImage
+from gemini_imagegen import ImageRequest, SavedImage, UnsavedImage
 from gemini_imagegen.naming import timed_name
 from gemini_imagegen.output import (
     OutputFiles,
@@ -20,6 +20,7 @@ from gemini_imagegen.output import (
     group_images,
     longest_expected_suffix,
 )
+from gemini_imagegen.records import image_entry, record_of, sidecar_bytes, sidecar_of, with_image
 from gemini_imagegen.reservation import reserved
 
 
@@ -172,3 +173,13 @@ class RunFiles:
     @property
     def unsaved(self) -> tuple[UnsavedImage, ...]:
         return tuple(image for response in self.responses for image in response.all_unsaved())
+
+
+def save_with_sidecar(image: Path, request: ImageRequest, data: bytes | None = None) -> Path:
+    """Write an image at this path and the sidecar a run would have written for it."""
+    data = png_bytes() if data is None else data
+    image.write_bytes(data)
+    entry = image_entry(name=image.name, data=data, position=1, returned=1)
+    sidecar = sidecar_of(image)
+    sidecar.write_bytes(sidecar_bytes(with_image(record_of(request), entry)))
+    return sidecar

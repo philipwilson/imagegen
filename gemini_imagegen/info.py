@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import __version__
 from .errors import RequestError
-from .records import read_record
+from .records import RecordedImage, read_record
 
 __all__ = ["main"]
 
@@ -42,25 +42,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     for key, value in record.entries.items():
         # A sidecar names every option; the ones not in use say nothing here.
         # By identity: a temperature of 0.0 equals False, and is worth showing.
-        if key == "image" and isinstance(value, dict):
-            _print_image(value)
-        elif key != "format" and value is not None and value is not False and value != []:
+        if (
+            key not in ("format", "image")
+            and value is not None
+            and value is not False
+            and value != []
+        ):
             print(f"{key}: {_format_value(value)}")
+    if record.image is not None:
+        _print_image(record.image)
     return 0
 
 
-def _print_image(image: dict[str, object]) -> None:
+def _print_image(image: RecordedImage) -> None:
     """What a sidecar says of the file it was written for."""
-    preview = image.get("preview")
-    shown = {
-        "file": image.get("file"),
-        "preview": preview.get("file") if isinstance(preview, dict) else None,
-        "position": f"{image.get('position')} of {image.get('returned')}",
-        "source": image.get("source"),
-        "converted": image.get("converted"),
+    shown: dict[str, object] = {
+        "file": image.file.name,
+        "preview": None if image.preview is None else image.preview.name,
+        "position": f"{image.position} of {image.returned}",
+        "source": image.source,
+        "converted": image.converted,
     }
     for key, value in shown.items():
-        if value is not None and value is not False:
+        if value is not None:
             print(f"image {key}: {_format_value(value)}")
 
 

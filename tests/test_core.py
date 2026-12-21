@@ -5,6 +5,7 @@ import json
 import logging
 import weakref
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -1245,3 +1246,21 @@ def test_a_bug_in_making_an_outcome_is_raised_as_it_is_with_what_was_saved(
         generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
     (note,) = exc.value.__notes__
     assert note == f"Saved before this error: {tmp_path / 'cat_1.png'}, {tmp_path / 'cat_2.png'}"
+
+
+def test_a_name_a_sidecar_cannot_hold_is_refused_before_anything_is_sent(
+    tmp_path, fake_api, monkeypatch
+):
+    calls = fake_api()
+
+    @contextmanager
+    def reserved_with_a_name_that_is_not_text(
+        directory: Path, _name: str, _suffix: str
+    ) -> Iterator[reservation.Reservation]:
+        # As a disk that takes any bytes for a name hands one back.
+        yield reservation.Reservation(directory, directory, "caf\udce9")
+
+    monkeypatch.setattr(execution, "reserved", reserved_with_a_name_that_is_not_text)
+    with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
+        generate(ImageRequest("a cat"), tmp_path, sidecar=True)
+    assert calls == []

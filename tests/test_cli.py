@@ -34,9 +34,17 @@ from gemini_imagegen import (
     info,
     settings,
 )
+from gemini_imagegen import generate as generate_images
 from gemini_imagegen.inputs import ImageFile, YouTubeVideo
 from gemini_imagegen.records import record_of
-from tests.helpers import image_part, mask_files, png_bytes, refuse_to_create, response
+from tests.helpers import (
+    image_part,
+    mask_files,
+    png_bytes,
+    refuse_to_create,
+    response,
+    save_with_sidecar,
+)
 
 
 def run(argv):
@@ -301,9 +309,8 @@ def recorded_image(tmp_path, monkeypatch):
     """The image the examples of --like name, with a sidecar, in the working directory."""
     monkeypatch.chdir(tmp_path)
     Path("output").mkdir()
-    record = record_of(ImageRequest("A fox in fresh snow", model="pro", temperature=0.7))
-    Path("output/gemini_20261219_123456_1.json").write_text(json.dumps(record), encoding="utf-8")
-    Image.new("RGB", (4, 4)).save("output/gemini_20261219_123456_1.jpg")
+    request = ImageRequest("A fox in fresh snow", model="pro", temperature=0.7)
+    save_with_sidecar(Path("output/gemini_20261219_123456_1.jpg"), request)
 
 
 @pytest.mark.parametrize(
@@ -893,10 +900,21 @@ def test_like_asks_again_for_what_a_sidecar_records(generate, tmp_path):
         google_search=True,
         aspect_ratio="4:3",
     )
+    save_with_sidecar(tmp_path / "snow_1.jpg", original)
+    assert run(["--like", str(tmp_path / "snow_1.jpg")]) == 0
+    assert sent(generate) == original
+
+
+def test_like_will_not_take_a_record_of_no_file_for_the_image_beside_it(generate, tmp_path, capsys):
+    original = ImageRequest("Add snow", inputs=[tmp_path / "photo.jpg"])
     sidecar = tmp_path / "snow_1.json"
     sidecar.write_text(json.dumps(record_of(original)), encoding="utf-8")
     Image.new("RGB", (4, 4)).save(tmp_path / "snow_1.jpg")
-    assert run(["--like", str(tmp_path / "snow_1.jpg")]) == 0
+    assert run(["--like", str(tmp_path / "snow_1.jpg")]) == cli.EXIT_USAGE
+    assert "does not say which file it is the record of" in capsys.readouterr().err
+    generate.assert_not_called()
+    # Chosen as itself, it is a request to make again.
+    assert run(["--like", str(sidecar)]) == 0
     assert sent(generate) == original
 
 
@@ -1652,3 +1670,29 @@ def test_imageinfo_shows_what_a_sidecar_says_of_its_image(fake_api, tmp_path, ca
     assert "image file: big_2.png" in out
     assert "image position: 2 of 2" in out
     assert f"image source: {inputs[1]}" in out
+
+
+def test_like_sends_the_input_an_image_was_made_from_wherever_the_run_went_since(
+    fake_api, tmp_path, monkeypatch
+):
+    # Two inputs of one name. The run moves into the directory of the first
+    # as it saves the first image, where "x.png" is the wrong file.
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "x.png").write_bytes(png_bytes("green"))
+    (tmp_path / "x.png").write_bytes(png_bytes("blue"))
+    monkeypatch.chdir(tmp_path)
+    fake_api([response(image_part("green"), image_part("blue"))])
+    request = ImageRequest(inputs=["other/x.png", "x.png"], upscale=True, image_size="4K")
+    saved = generate_images(
+        request,
+        "out",
+        name="big",
+        sidecar=True,
+        on_saved=lambda _path: os.chdir(tmp_path / "other"),
+    ).files
+    calls = fake_api([response(image_part("blue"))])
+    assert (
+        run(["--like", str(tmp_path / "out" / saved[1].name), "-o", str(tmp_path / "again")]) == 0
+    )
+    (part,) = calls[0]["contents"]
+    assert part.inline_data.data == png_bytes("blue")

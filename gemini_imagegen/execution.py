@@ -236,7 +236,11 @@ def _send(
             received.images.returned = len(groups)
             for text in answer.text:
                 log.info("Model response: %s", text)
-            files.save_groups(groups, received.images, _sources(request, len(groups)))
+            files.save_groups(
+                groups,
+                received.images,
+                each_is_of_its_input=_sources(request, len(groups)) is not None,
+            )
             # In place of its progress, in one assignment: a stop finds the
             # response in the history once, whichever side of this it lands.
             # Reported before it is warned about, too, and the answer's

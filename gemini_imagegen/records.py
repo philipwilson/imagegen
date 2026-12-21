@@ -14,10 +14,12 @@ how many inputs there were and not which.
 
 import hashlib
 import json
+import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from PIL import Image
 
@@ -39,6 +41,7 @@ __all__ = [
     "record_of",
     "sidecar_bytes",
     "sidecar_of",
+    "source_at",
     "with_image",
 ]
 
@@ -49,7 +52,6 @@ RECORD_FORMAT = "gemini-imagegen-record"
 # Version 1 holds the request alone. Version 2 adds "image": the file the
 # sidecar was written for, or null in a record of no file in particular.
 RECORD_VERSION = 2
-_READABLE_VERSIONS = (1, 2)
 SIDECAR_SUFFIX = ".json"
 # The options a sidecar holds as they are given to ImageRequest. It also
 # holds the model, the inputs and the mask, each in a form of its own, and
@@ -70,6 +72,8 @@ _KEYS_OF_VERSION_1 = frozenset(
     {"format", "version", "model", "model_id", "inputs", "mask", *_PLAIN_OPTIONS}
 )
 _KEYS = {1: _KEYS_OF_VERSION_1, 2: _KEYS_OF_VERSION_1 | {"image"}}
+_READABLE_VERSIONS = tuple(sorted(_KEYS))
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 # The options a PNG's text states as a word under a key of its own.
 _FLAGS_IN_TEXT = {
     "google_search": ("google_search", "true"),
@@ -86,10 +90,6 @@ class RecordedFile:
     name: str
     size: int
     sha256: str
-
-    def holds(self, data: bytes) -> bool:
-        """Whether data is this file as it was saved, whatever it is called now."""
-        return len(data) == self.size and hashlib.sha256(data).hexdigest() == self.sha256
 
 
 @dataclass(frozen=True)
@@ -112,10 +112,6 @@ class RecordedImage:
     returned: int
     source: Path | None
     converted: bool
-
-    def is_of(self, data: bytes) -> bool:
-        """Whether data is the image, or its preview, as it was saved."""
-        return self.file.holds(data) or (self.preview is not None and self.preview.holds(data))
 
 
 @dataclass(frozen=True)
@@ -180,25 +176,33 @@ def image_entry(
     data: bytes,
     position: int,
     returned: int,
-    source: Path | None = None,
+    source: str | None = None,
     converted: bool = False,
     preview: tuple[str, bytes] | None = None,
 ) -> dict[str, object]:
     """What a sidecar says of the image it is written for: the "image" of a record.
 
     name and data are the file's; preview is the name and data of an SVG's
-    raster preview. A file is known again by its size and SHA-256, so the
-    record still fits an image that has been renamed, and no longer fits
-    one that has been edited.
+    raster preview. source is the path of the input an upscaled image is
+    of, as the record names it (see source_at): a path worked out now
+    could be another file's, the working directory having moved. A file is
+    known again by its size and SHA-256, so the record still fits an image
+    that has been renamed, and no longer fits one that has been edited.
     """
     return {
         **_file_entry(name, data),
         "position": position,
         "returned": returned,
-        "source": None if source is None else str(source.absolute()),
+        "source": source,
         "converted": converted,
         "preview": None if preview is None else _file_entry(*preview),
     }
+
+
+def source_at(record: Mapping[str, object], position: int) -> str:
+    """The path record gives the input in this place, from 1: what an upscale's image is of."""
+    inputs = cast("list[dict[str, str]]", record["inputs"])
+    return inputs[position - 1]["path"]
 
 
 def _file_entry(name: str, data: bytes) -> dict[str, object]:
@@ -207,13 +211,28 @@ def _file_entry(name: str, data: bytes) -> dict[str, object]:
 
 def _recorded_file(entry: Mapping[str, object]) -> RecordedFile | None:
     name, size, digest = entry.get("file"), entry.get("bytes"), entry.get("sha256")
-    if isinstance(name, str) and type(size) is int and isinstance(digest, str):
+    if (
+        isinstance(name, str)
+        and type(size) is int
+        and size >= 0
+        and isinstance(digest, str)
+        and _SHA256.fullmatch(digest)
+    ):
         return RecordedFile(name, size, digest)
     return None
 
 
-def _image_from(entry: object, inputs: tuple[Input, ...], record: Path) -> RecordedImage | None:
-    """The image a sidecar's "image" describes. Raises RequestError if it describes none."""
+def _image_from(
+    entry: object, inputs: tuple[Input, ...], *, upscale: object, record: Path
+) -> RecordedImage | None:
+    """The image a sidecar's "image" describes; None if it says it is of no file.
+
+    Raises RequestError unless it is what image_entry() writes: a place
+    among the images returned, and a source only where one is known, which
+    is the input in that place of an upscale that returned an image for
+    each. The source decides which file is sent again, so one that the
+    rest of the record does not bear out is not believed.
+    """
     if entry is None:
         return None
     wrong = RequestError(f"Cannot read the record {record}: its image is not described")
@@ -233,15 +252,18 @@ def _image_from(entry: object, inputs: tuple[Input, ...], record: Path) -> Recor
         file is None
         or type(position) is not int
         or type(returned) is not int
+        or not 1 <= position <= returned
         or not isinstance(converted, bool)
         or not isinstance(entry["source"], str | None)
     ):
         raise wrong
-    source = None if entry["source"] is None else _absolute_path(entry["source"], record)
-    if source is not None and ImageFile(source) not in inputs:
+    if entry["source"] is None:
+        return RecordedImage(file, preview, position, returned, None, converted)
+    source = _absolute_path(entry["source"], record)
+    if upscale is not True or returned != len(inputs) or inputs[position - 1] != ImageFile(source):
         raise RequestError(
-            f"Cannot read the record {record}: its image is of '{source}', "
-            "which is not one of its inputs"
+            f"Cannot read the record {record}: it says its image is of '{source}', which "
+            "the rest of it does not bear out"
         )
     return RecordedImage(file, preview, position, returned, source, converted)
 
@@ -311,12 +333,12 @@ def read_record(path: Path) -> Record:
         return _sidecar_record(entries, path)
     sidecar = sidecar_of(path)
     try:
-        mode = path.stat().st_mode
+        status = path.stat()
     except (FileNotFoundError, NotADirectoryError) as e:
         raise RequestError(f"File not found: {path}{_hint_of_a_record_at(sidecar)}") from e
     except (OSError, ValueError) as e:  # ValueError: a name no disk can hold
         raise RequestError(f"Cannot read {path}: {getattr(e, 'strerror', None) or e}") from e
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(status.st_mode):
         raise RequestError(f"Cannot read {path}: it is not a file")
     try:
         entries = _sidecar_entries(sidecar)
@@ -326,22 +348,38 @@ def read_record(path: Path) -> Record:
         return _text_record(path)
     record = _sidecar_record(entries, sidecar)
     if record.image is not None:
-        _check_is_of(record.image, path, sidecar)
+        _check_is_of(record.image, path, status.st_size, sidecar)
+    elif record.entries["version"] != 1:
+        # Version 1 never said which file it was written for, and is read as
+        # the record of the image beside it. Later ones can say, and one that
+        # does not is the record of no file in particular.
+        raise RequestError(
+            f"{sidecar} does not say which file it is the record of, so it is not taken for "
+            f"the record of {path}. If it is the record you mean, select it directly"
+        )
     return record
 
 
-def _check_is_of(image: RecordedImage, path: Path, sidecar: Path) -> None:
-    """Raise RequestError unless the file at path is the one the sidecar was written for."""
-    try:
-        data = path.read_bytes()
-    except OSError as e:
-        raise RequestError(f"Cannot read {path}: {e.strerror or e}") from e
-    if not image.is_of(data):
-        raise RequestError(
-            f"{sidecar} is not the record of {path}: it was written for "
-            f"{image.file.name} ({image.file.size} bytes), and this is not that file as it "
-            "was saved. If it is the record you mean, select it directly"
-        )
+def _check_is_of(image: RecordedImage, path: Path, size: int, sidecar: Path) -> None:
+    """Raise RequestError unless the file at path is the one the sidecar was written for.
+
+    The image or, for an SVG, its preview, whatever the file is called now.
+    size is the file's: it is read, to be compared, only if that fits.
+    """
+    candidates = [file for file in (image.file, image.preview) if file and file.size == size]
+    if candidates:
+        try:
+            with path.open("rb") as opened:
+                digest = hashlib.file_digest(opened, "sha256").hexdigest()
+        except OSError as e:
+            raise RequestError(f"Cannot read {path}: {e.strerror or e}") from e
+        if any(file.sha256 == digest for file in candidates):
+            return
+    raise RequestError(
+        f"{sidecar} is not the record of {path}: it was written for "
+        f"{image.file.name} ({image.file.size} bytes), and this is not that file as it "
+        "was saved. If it is the record you mean, select it directly"
+    )
 
 
 def _hint_of_a_record_at(sidecar: Path) -> str:
@@ -408,7 +446,9 @@ def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
     options["inputs"] = recorded_inputs
     options["mask"] = None if mask is None else _absolute_path(mask, path)
     # Version 1 says nothing of the file it was written for.
-    image = _image_from(entries.get("image"), recorded_inputs, path)
+    image = _image_from(
+        entries.get("image"), recorded_inputs, upscale=entries["upscale"], record=path
+    )
     return Record(entries, options, image=image)
 
 

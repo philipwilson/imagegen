@@ -2,7 +2,7 @@
 
 import io
 import logging
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -21,7 +21,7 @@ from .formats import (
     format_named,
     media_type,
 )
-from .records import SIDECAR_SUFFIX, image_entry, sidecar_bytes, with_image
+from .records import SIDECAR_SUFFIX, image_entry, sidecar_bytes, source_at, with_image
 from .reservation import Reservation
 from .result import SavedImage, UnsavedImage
 
@@ -310,8 +310,10 @@ class OutputFiles:
         self._record = record
         if record is not None:
             # Now, while nothing is paid for: a record that cannot be written
-            # (see sidecar_bytes) is the request's fault and not any image's.
-            sidecar_bytes(record)
+            # (see sidecar_bytes) is the request's fault, or the name's, and
+            # not any image's. A sidecar names its file, so the name is in it.
+            a_file = image_entry(name=reservation.name, data=b"", position=1, returned=1)
+            sidecar_bytes(with_image(record, a_file))
         self._on_saved = on_saved
         self._count = 0
 
@@ -319,7 +321,8 @@ class OutputFiles:
         self,
         images: tuple[ReturnedGroup, ...],
         progress: ResponseImages,
-        sources: Sequence[Path] | None = None,
+        *,
+        each_is_of_its_input: bool = False,
     ) -> None:
         """Save what group_images() made of a response, noting in progress what became of each.
 
@@ -329,15 +332,15 @@ class OutputFiles:
         ResponseImages.all_unsaved). An SVG and its preview are one image,
         with one file number.
 
-        sources, if it is known which input each image is of, has the
-        input for each position, in order; a sidecar says it of its image.
+        each_is_of_its_input says that the images are an upscale's, one
+        for each input and in their order: a sidecar then says which input
+        its image is of, by the path the record gives it.
 
         Raises WriteError if a file cannot be written.
         """
         for image in images:
-            source = None if sources is None else sources[image.position - 1]
             try:
-                self._save(image, progress, len(images), source)
+                self._save(image, progress, len(images), has_source=each_is_of_its_input)
             except BaseException as e:  # an interrupt too; it is raised again
                 # Unless it was saved, or set down as unsaved, before the stop.
                 last = [known.position for known in progress.saved[-1:]]
@@ -352,7 +355,7 @@ class OutputFiles:
                 raise
 
     def _save(
-        self, image: ReturnedGroup, progress: ResponseImages, returned: int, source: Path | None
+        self, image: ReturnedGroup, progress: ResponseImages, returned: int, *, has_source: bool
     ) -> None:
         """Write one returned image and its preview, or note it as unsaved with a warning."""
         try:
@@ -378,7 +381,7 @@ class OutputFiles:
                 data=file.data,
                 position=image.position,
                 returned=returned,
-                source=source,
+                source=source_at(self._record, image.position) if has_source else None,
                 converted=file.converted,
                 preview=None
                 if preview is None

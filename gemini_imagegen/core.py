@@ -17,6 +17,7 @@ Doing the work:
     translation.py  what the SDK is given for a request, and what its response says
     parts.py        reading the input files
     client.py       authentication
+    reservation.py  a run's name, claimed in its output directory
     output.py       saving the images
     records.py      the record of a request kept with its images
 

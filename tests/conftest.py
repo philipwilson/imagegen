@@ -85,7 +85,7 @@ class _InterruptedAt(logging.Filter):
 
 @pytest.fixture
 def interrupted_at():
-    """Stop the run where core.py logs a message that starts with the words given."""
+    """Stop the run where execution.py logs a message that starts with the words given."""
     logger = logging.getLogger("gemini_imagegen.execution")
     added = []
 

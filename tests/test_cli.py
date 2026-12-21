@@ -303,6 +303,7 @@ def recorded_image(tmp_path, monkeypatch):
     Path("output").mkdir()
     record = record_of(ImageRequest("A fox in fresh snow", model="pro", temperature=0.7))
     Path("output/gemini_20261219_123456_1.json").write_text(json.dumps(record), encoding="utf-8")
+    Image.new("RGB", (4, 4)).save("output/gemini_20261219_123456_1.jpg")
 
 
 @pytest.mark.parametrize(
@@ -894,8 +895,32 @@ def test_like_asks_again_for_what_a_sidecar_records(generate, tmp_path):
     )
     sidecar = tmp_path / "snow_1.json"
     sidecar.write_text(json.dumps(record_of(original)), encoding="utf-8")
+    Image.new("RGB", (4, 4)).save(tmp_path / "snow_1.jpg")
     assert run(["--like", str(tmp_path / "snow_1.jpg")]) == 0
     assert sent(generate) == original
+
+
+def test_like_will_not_take_a_sidecar_for_an_image_that_is_gone(generate, tmp_path, capsys):
+    original = ImageRequest("Add snow", inputs=[tmp_path / "photo.jpg"])
+    sidecar = tmp_path / "snow_1.json"
+    sidecar.write_text(json.dumps(record_of(original)), encoding="utf-8")
+    assert run(["--like", str(tmp_path / "snow_1.jpg")]) == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert f"File not found: {tmp_path / 'snow_1.jpg'}" in err
+    assert f"name the record itself: {sidecar}" in err
+    generate.assert_not_called()
+    # The record is still there to be chosen, as itself.
+    assert run(["--like", str(sidecar)]) == 0
+    assert sent(generate) == original
+
+
+def test_like_will_not_take_a_directory_for_an_image(generate, tmp_path, capsys):
+    (tmp_path / "snow_1.jpg").mkdir()
+    record = record_of(ImageRequest("Add snow"))
+    (tmp_path / "snow_1.json").write_text(json.dumps(record), encoding="utf-8")
+    assert run(["--like", str(tmp_path / "snow_1.jpg")]) == cli.EXIT_USAGE
+    assert "it is not a file" in capsys.readouterr().err
+    generate.assert_not_called()
 
 
 def test_what_the_command_line_gives_replaces_what_is_recorded(generate, tmp_path):

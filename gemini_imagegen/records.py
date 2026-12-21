@@ -149,9 +149,15 @@ def read_record(path: Path) -> Record:
     """What was recorded about the image at path.
 
     Its sidecar is read if it has one, since that holds the most; otherwise
-    the image's own text is, if it is a PNG. path can also be the sidecar
-    itself. A file beside the image that has the sidecar's name but is not
-    one (it does not say it is a RECORD_FORMAT) is passed over.
+    the image's own text is, if it is a PNG. A file beside the image that
+    has the sidecar's name but is not one (it does not say it is a
+    RECORD_FORMAT) is passed over.
+
+    The image has to be there: it is what was chosen, and a sidecar that
+    has lost its image is not taken for it. path can also be the sidecar
+    itself, which is read whether its image is there or not. That a
+    sidecar beside an image is that image's is taken from the name alone:
+    a version 1 sidecar says nothing of the file it was written for.
 
     Raises RequestError if the file is missing or cannot be read, or is a
     sidecar that does not have the layout this version writes.
@@ -166,11 +172,17 @@ def read_record(path: Path) -> Record:
         if entries is None:
             raise RequestError(f"Cannot read the record {path}: gemini-imagegen did not write it")
         return _sidecar_record(entries, path)
+    sidecar = sidecar_of(path)
+    if not path.is_file():
+        if path.exists():
+            raise RequestError(f"Cannot read {path}: it is not a file")
+        beside = f". To read the record beside it, name the record itself: {sidecar}"
+        raise RequestError(f"File not found: {path}{beside if sidecar.is_file() else ''}")
     try:
-        entries = _sidecar_entries(sidecar_of(path))
+        entries = _sidecar_entries(sidecar)
     except FileNotFoundError:
         entries = None
-    return _text_record(path) if entries is None else _sidecar_record(entries, sidecar_of(path))
+    return _text_record(path) if entries is None else _sidecar_record(entries, sidecar)
 
 
 def _sidecar_entries(path: Path) -> dict[str, object] | None:

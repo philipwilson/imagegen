@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from PIL import Image
@@ -302,3 +303,41 @@ def test_a_missing_file_is_a_request_error(tmp_path):
     for name in ("missing.json", "missing.png"):
         with pytest.raises(RequestError, match="File not found"):
             read_record(tmp_path / name)
+
+
+def test_a_sidecar_is_not_read_for_an_image_that_is_not_there(tmp_path):
+    sidecar = in_a_sidecar(ImageRequest("A cat"), tmp_path / "saved.json")
+    with pytest.raises(RequestError, match=r"File not found: .*saved\.jpg") as refused:
+        read_record(tmp_path / "saved.jpg")
+    assert f"name the record itself: {sidecar}" in str(refused.value)
+    assert read_record(sidecar).options["prompt"] == "A cat"
+
+
+def test_a_missing_image_with_no_sidecar_is_only_missing(tmp_path):
+    with pytest.raises(RequestError) as refused:
+        read_record(tmp_path / "saved.jpg")
+    assert str(refused.value) == f"File not found: {tmp_path / 'saved.jpg'}"
+
+
+def test_a_directory_with_an_images_name_is_not_an_image(tmp_path):
+    (tmp_path / "saved.png").mkdir()
+    in_a_sidecar(ImageRequest("A cat"), tmp_path / "saved.json")
+    with pytest.raises(RequestError, match="it is not a file"):
+        read_record(tmp_path / "saved.png")
+
+
+def test_a_sidecar_that_is_not_one_is_refused_though_its_image_is_missing(tmp_path):
+    (tmp_path / "saved.json").write_text('{"name": "something else"}', encoding="utf-8")
+    with pytest.raises(RequestError, match="gemini-imagegen did not write it"):
+        read_record(tmp_path / "saved.json")
+    # And is not offered in place of the image.
+    with pytest.raises(RequestError) as refused:
+        read_record(tmp_path / "saved.jpg")
+    assert "name the record itself" in str(refused.value)
+
+
+def test_an_image_that_goes_as_it_is_read_is_a_missing_file(tmp_path, monkeypatch):
+    image = in_a_png(ImageRequest("A cat"), tmp_path / "saved.png")
+    monkeypatch.setattr(Image, "open", Mock(side_effect=FileNotFoundError(2, "gone")))
+    with pytest.raises(RequestError, match="File not found"):
+        read_record(image)

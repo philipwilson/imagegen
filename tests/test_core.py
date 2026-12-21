@@ -1143,3 +1143,15 @@ def test_a_stop_while_images_are_put_in_order_leaves_each_response_its_own(
     # Not yet told apart, so each part is taken for an image that was not reached.
     assert [image.position for image in second.unsaved] == [1, 2]
     assert stopped.value.result.files == (tmp_path / "cat_1.png",)
+
+
+def test_a_last_name_that_does_not_fit_gives_up_the_names_before_it(tmp_path, fake_api):
+    calls = fake_api()
+    requests = [(ImageRequest("a cat"), "tabby"), (ImageRequest("a cat"), "a" * 300)]
+    with (
+        pytest.raises(RequestError, match="Cannot write to the output directory"),
+        execution.prepared(requests, tmp_path),
+    ):
+        pass
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []

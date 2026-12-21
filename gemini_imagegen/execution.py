@@ -27,11 +27,12 @@ from .errors import (
     UnreadableResponseError,
 )
 from .inputs import ImageFile
-from .naming import DEFAULT_OUTPUT_DIR, check_name
-from .output import SVG_SUFFIX, OutputFiles, ResponseImages, WriteError, in_order
+from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
+from .output import SVG_SUFFIX, OutputFiles, ResponseImages, WriteError, in_order, last_ending
 from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageRequest
+from .reservation import reserved
 from .result import GenerationResult, ResponseOutcome
 from .translation import ModelResponse, build_config, build_contents, read_response
 
@@ -141,7 +142,7 @@ def prepared(
 
         runs = []
         for (request, name), content in zip(requests, contents, strict=True):
-            files = stack.enter_context(_output_files(request, directory, name, sidecar, on_saved))
+            files = _output_files(stack, request, directory, name, sidecar, on_saved)
             runs.append(PreparedRun(request, partial(send, request, content, files)))
         try:
             yield tuple(runs)
@@ -150,25 +151,29 @@ def prepared(
 
 
 def _output_files(
+    stack: ExitStack,
     request: ImageRequest,
     directory: Path,
     name: str | None,
     sidecar: bool,
     on_saved: Callable[[Path], None] | None,
 ) -> OutputFiles:
-    """Where the run's images go, once the directory is known to take them.
+    """Where the run's images go, under a name that is reserved until stack is unwound.
 
-    Raises RequestError if it does not, so that an image is not generated
-    only to have nowhere to go.
+    The name is the one given, or one for the time. Raises RequestError if
+    the directory does not take it, so that an image is not generated only
+    to have nowhere to go.
     """
+    # An upscale is one request that returns an image for each input.
+    expected = len(request.inputs) if request.upscale else request.number
     try:
+        reservation = stack.enter_context(
+            reserved(directory, timed_name() if name is None else name, last_ending(expected))
+        )
         return OutputFiles(
-            directory,
+            reservation,
             request.output_format,
             request.metadata(),
-            name=name,
-            # An upscale is one request that returns an image for each input.
-            expected=len(request.inputs) if request.upscale else request.number,
             record=record_of(request) if sidecar else None,
             on_saved=on_saved,
         )

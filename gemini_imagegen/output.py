@@ -2,11 +2,9 @@
 
 import io
 import logging
-import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -23,8 +21,8 @@ from .formats import (
     format_named,
     media_type,
 )
-from .naming import timed_name
 from .records import SIDECAR_SUFFIX, sidecar_bytes
+from .reservation import Reservation
 from .result import SavedImage, UnsavedImage
 
 __all__ = [
@@ -35,6 +33,7 @@ __all__ = [
     "ReturnedImage",
     "WriteError",
     "in_order",
+    "last_ending",
 ]
 
 log = logging.getLogger(__name__)
@@ -261,39 +260,16 @@ def _encoded(image: Image.Image, target: Format, metadata: Mapping[str, str]) ->
     return f".{target.extension}", target.encode(image, metadata)
 
 
-def _normalised_name(name: str) -> str:
-    """name as a disk that ignores case and Unicode composition compares it.
-
-    'Sun' and 'sun' come out the same, and so do the two ways of writing
-    'Café', with one code point for the é or with two. The files themselves
-    keep the spelling they were given.
-    """
-    decomposed = unicodedata.normalize("NFD", name).casefold()
-    # Again: folding the case of some letters gives ones that decompose.
-    return unicodedata.normalize("NFD", decomposed)
+def last_ending(expected: int) -> str:
+    """How the longest file name of a run that saves expected images ends, after the run's name."""
+    return f"_{expected}{_LONGEST_SUFFIX}"
 
 
 class OutputFiles:
-    """The files one run writes, under a name that is the run's alone.
+    """The files one run writes, under the name reserved for it.
 
-    Files are named <name>_<number>.<extension>; left out, name is
-    timed_name(started). Building one creates directory and claims the name
-    there, so that an image is not generated only to have nowhere to go; it
-    raises OSError if that fails. If the name is taken, by files already
-    there or by a run in progress, the run takes <name>-2, <name>-3 and so
-    on. From then on every file it writes has that name, so an image, its
-    preview and its sidecar always belong together, and no run writes over
-    another's files.
-
-    The claim is an empty file, .<name>.claimed, that close() removes; use
-    the object in a with statement. A run that is killed leaves it behind,
-    which costs later runs of that name a suffix and nothing else.
-
-    expected is how many images the run is likely to save. The directory is
-    asked, as the name is claimed, whether it takes a file name as long as
-    the last of that many would have; OSError if it does not. A run can
-    still save more than expected, since one response can hold several
-    images, and a name that only just fits can fail then.
+    Files are named <name>_<number>.<extension> in the reservation's
+    directory, and nothing is written once the reservation is given up.
 
     output_format is one of OUTPUT_FORMATS to convert every image to, or None
     to save each one as the model returned it; metadata is what a format that
@@ -305,140 +281,26 @@ class OutputFiles:
     here: what a failure to tell someone should cost is for the caller to
     say, by what it passes.
 
-    Where directory is, if it is a relative path, is settled as the object
-    is built: every file is written and removed there, wherever the working
-    directory is by then. The paths reported are still directory's own, as
-    it was given.
+    The paths reported are under the directory as it was given; on_saved is
+    given absolute ones, since by then the working directory may have moved.
     """
 
     def __init__(
         self,
-        directory: Path,
+        reservation: Reservation,
         output_format: str | None,
         metadata: Mapping[str, str],
         *,
-        name: str | None = None,
-        expected: int = 1,
         record: Mapping[str, object] | None = None,
-        started: datetime | None = None,
         on_saved: Callable[[Path], None] | None = None,
     ) -> None:
-        self._shown = directory
-        self._directory = directory.absolute()
-        self._directory.mkdir(parents=True, exist_ok=True)
+        self._reservation = reservation
         self._format = output_format
         self._metadata = metadata
         self._sidecar = None if record is None else sidecar_bytes(record)
         self._on_saved = on_saved
         self._responses: list[ResponseImages] = []
         self._count = 0
-        self._claim: Path | None
-        self._name, self._claim = self._claimed(
-            timed_name(started) if name is None else name, expected
-        )
-
-    def __enter__(self) -> "OutputFiles":
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
-
-    def close(self) -> None:
-        """Give up the claim on the run's name; its files keep the name taken.
-
-        A claim that cannot be removed is warned about and left: it costs a
-        later run a suffix, which is no reason to lose what this run came to.
-        Closing again does nothing, and nothing more can be written: by
-        then the name may be another run's.
-        """
-        claim, self._claim = self._claim, None
-        if claim is None:
-            return
-        try:
-            claim.unlink(missing_ok=True)
-        except OSError as e:
-            log.warning("Could not remove %s: %s.", claim, e.strerror or e)
-
-    def _claimed(self, name: str, expected: int) -> tuple[str, Path]:
-        """The first of name, name-2, name-3... that is free, and the file that claims it.
-
-        Raises OSError if the directory has no room for the names of
-        expected images under the one claimed.
-
-        The claim is created exclusively, so of two runs that want a name at
-        the same moment only one gets it. A name with files under it is
-        taken too, by a run that has finished.
-        """
-        # Once one name has turned out to have files, the others that do are
-        # passed over without being claimed and looked for one at a time,
-        # which took a listing of the directory for each. A name that is free
-        # the first time costs no such listing, and the one made under a
-        # claim still decides.
-        had_files: set[str] | None = None
-        attempt = 1
-        while True:
-            run = name if attempt == 1 else f"{name}-{attempt}"
-            if had_files is not None and _normalised_name(f"{run}_") in had_files:
-                attempt += 1
-                continue
-            # Under the name as a disk may compare it, so that Sun and sun
-            # cannot both be claimed where the disk tells them apart.
-            claim = self._directory / f".{_normalised_name(run)}.claimed"
-            attempt += 1
-            try:
-                claim.open("x").close()
-            except FileExistsError:
-                continue
-            # On a volume that takes two spellings for one name, Sun_1.json is
-            # the sidecar of sun_1.png too. Where it does not, this costs a
-            # suffix that was not needed, and nothing else.
-            prefix = _normalised_name(f"{run}_")
-            try:
-                taken = any(
-                    _normalised_name(file.name).startswith(prefix)
-                    for file in self._directory.iterdir()
-                )
-                if not taken:
-                    self._check_room_for(f"{run}_{expected}{_LONGEST_SUFFIX}")
-            except BaseException:  # an interrupt too; it is raised again
-                # Nothing holds the claim yet, so nothing else would give it up.
-                with suppress(OSError):
-                    claim.unlink(missing_ok=True)
-                raise
-            if taken:
-                claim.unlink()
-                had_files = had_files or self._names_with_files()
-                continue
-            return run, claim
-
-    def _names_with_files(self) -> set[str]:
-        """Every beginning of a file name in the directory that ends in '_', as compared.
-
-        A run's files are <name>_<number>.<extension>, so the name of each
-        run with files here is among them, with its underscore.
-        """
-        beginnings = set()
-        for file in self._directory.iterdir():
-            compared = _normalised_name(file.name)
-            end = compared.find("_")
-            while end != -1:
-                beginnings.add(compared[: end + 1])
-                end = compared.find("_", end + 1)
-        return beginnings
-
-    def _check_room_for(self, file_name: str) -> None:
-        """Raise OSError unless the directory takes a file name as long as file_name.
-
-        How long a name may be, and whether in bytes or in characters, is
-        the disk's to say, so it is asked: with a hidden file whose name is
-        file_name's, a dot in place of its last character.
-        """
-        probe = self._directory / f".{file_name[:-1]}"
-        try:
-            probe.open("x").close()
-        except FileExistsError:
-            return  # left by a run that was killed; it fits
-        probe.unlink()
 
     @property
     def images(self) -> tuple[SavedImage, ...]:
@@ -526,11 +388,11 @@ class OutputFiles:
 
     def _announce(self, suffix: str, note: str = "") -> None:
         """Say that the current number's file with this suffix is saved."""
-        file_name = f"{self._name}_{self._count}{suffix}"
-        log.info("Saved: %s%s", self._shown / file_name, note)
+        file_name = f"{self._reservation.name}_{self._count}{suffix}"
+        log.info("Saved: %s%s", self._reservation.shown / file_name, note)
         if self._on_saved is not None:
             # Where the file is, whatever the working directory is by now.
-            self._on_saved(self._directory / file_name)
+            self._on_saved(self._reservation.directory / file_name)
 
     def _create(self, suffix: str, data: bytes) -> Path:
         """Write the current number's file with this suffix; returns its path.
@@ -541,10 +403,10 @@ class OutputFiles:
         the write failed or was interrupted, so that every file a run leaves
         behind is whole. Raises WriteError if it cannot be written.
         """
-        if self._claim is None:
-            raise RuntimeError("These output files are closed; nothing was written")
-        file_name = f"{self._name}_{self._count}{suffix}"
-        path, shown = self._directory / file_name, self._shown / file_name
+        self._reservation.check_held()
+        file_name = f"{self._reservation.name}_{self._count}{suffix}"
+        path = self._reservation.directory / file_name
+        shown = self._reservation.shown / file_name
         try:
             new_file = path.open("xb")  # by itself: a file in the way is not ours to remove
         except OSError as e:

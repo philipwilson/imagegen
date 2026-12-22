@@ -290,8 +290,9 @@ def _images_match_inputs(
     Images cannot be matched if there are more or fewer of them than inputs, or if
     they come from more than one candidate.
     """
-    in_one_answer = len({image.candidate for image in answer.images}) == 1
-    return request.upscale and returned == len(request.inputs) and in_one_answer
+    if not request.upscale or returned != len(request.inputs):
+        return False
+    return len({image.candidate for image in answer.images}) == 1
 
 
 def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:

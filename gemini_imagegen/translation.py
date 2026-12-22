@@ -97,31 +97,42 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
 
     Only one candidate is ever requested, but any others are read too.
 
-    Raises UnreadableResponseError if there is neither a candidate nor a blocked
-    prompt. The SDK returns that for an empty body, and for an error sent with a
-    success status, without saying which (seen against a local transport,
-    December 2026).
+    Raises UnreadableResponseError if the prompt was not blocked and every
+    candidate is empty. The SDK returns that for an empty body, and for an error
+    sent with a success status, without saying which (seen against a local
+    transport, December 2026).
     """
     candidates = response.candidates or []
-    if not candidates and _blocked(response) is None:
+    if _blocked(response) is None and all(_is_empty(candidate) for candidate in candidates):
         raise UnreadableResponseError(
             "The API's answer held nothing: no response from the model, and no reason for there "
             "being none"
         )
-    parts = [
-        (place, part)
-        for place, candidate in enumerate(candidates)
-        for part in (candidate.content and candidate.content.parts) or ()
-        if not part.thought
-    ]
-    text = tuple(part.text for _, part in parts if part.text)
-    images = tuple(
-        # Keep a part without data, so that positions stay correct.
-        ReturnedImage(part.inline_data.data or b"", part.inline_data.mime_type or "", place)
-        for place, part in parts
-        if part.inline_data is not None
-    )
-    return ModelResponse(text, images, _no_image(response, bool(text), bool(images)))
+    text: list[str] = []
+    images: list[ReturnedImage] = []
+    for place, candidate in enumerate(candidates):
+        for part in _parts_of(candidate):
+            if part.thought:
+                continue
+            if part.text:
+                text.append(part.text)
+            if part.inline_data is not None:
+                # Keep a part without data, so that positions stay correct.
+                data, mime_type = part.inline_data.data or b"", part.inline_data.mime_type or ""
+                images.append(ReturnedImage(data, mime_type, place))
+    return ModelResponse(tuple(text), tuple(images), _no_image(response, bool(text), bool(images)))
+
+
+def _parts_of(candidate: types.Candidate) -> list[types.Part]:
+    """Return candidate's parts, without any that have no field filled in."""
+    parts = (candidate.content and candidate.content.parts) or []
+    return [part for part in parts if any(value for _, value in part)]
+
+
+def _is_empty(candidate: types.Candidate) -> bool:
+    """Return whether candidate holds nothing and does not say how the model finished."""
+    finished = candidate.finish_reason is types.FinishReason.STOP
+    return not finished and not _parts_of(candidate) and _stopped(candidate) is None
 
 
 def _blocked(response: types.GenerateContentResponse) -> str | None:
@@ -129,10 +140,35 @@ def _blocked(response: types.GenerateContentResponse) -> str | None:
     feedback = response.prompt_feedback
     if feedback is None:
         return None
-    message = (feedback.block_reason_message or "").strip()
-    if feedback.block_reason is not None:
-        return _with_message(f"the prompt was blocked ({feedback.block_reason.name})", message)
-    return _with_message("the prompt was blocked", message) if message else None
+    return _explained(
+        "the prompt was blocked", feedback.block_reason, feedback.block_reason_message
+    )
+
+
+def _stopped(candidate: types.Candidate) -> str | None:
+    """Return why the model stopped early, or None if candidate does not say it did."""
+    if candidate.finish_reason is types.FinishReason.STOP:
+        return None
+    return _explained("the model stopped", candidate.finish_reason, candidate.finish_message)
+
+
+def _explained(
+    event: str, code: types.BlockedReason | types.FinishReason | None, message: str | None
+) -> str | None:
+    """Return event with its code and message, or None if both are blank.
+
+    The SDK accepts any code, including a blank one. BLOCKED_REASON_UNSPECIFIED is
+    not blank: it still says that the prompt was blocked.
+    """
+    name = "" if code is None else code.name.strip()
+    details = (message or "").strip().rstrip(".")
+    if not name and not details:
+        return None
+    if name:
+        event += f" ({name})"
+    if details:
+        event += f": {details}"
+    return event
 
 
 def _no_image(
@@ -140,23 +176,17 @@ def _no_image(
 ) -> tuple[NoImageKind, str]:
     """Return why a response has no usable image, as a kind and a sentence.
 
-    prompt_feedback explains why a prompt was blocked, and a candidate's
-    finish_reason why the model stopped early. An answer with only text has a
-    normal finish_reason (seen December 2026).
+    An answer with only text has a normal finish_reason (seen December 2026).
     """
     blocked = _blocked(response)
     if blocked is not None:
         return NoImageKind.BLOCKED, blocked
     for candidate in response.candidates or ():
-        if candidate.finish_reason not in (None, types.FinishReason.STOP):
-            reason = f"the model stopped ({candidate.finish_reason.name})"
-            return NoImageKind.STOPPED, _with_message(reason, candidate.finish_message)
+        stopped = _stopped(candidate)
+        if stopped is not None:
+            return NoImageKind.STOPPED, stopped
     if has_inline_data:
         return NoImageKind.UNREADABLE, "what the model returned could not be read as an image"
     if has_text:
         return NoImageKind.TEXT_ONLY, "the model answered in words alone"
     return NoImageKind.UNEXPLAINED, "the model gave no reason"
-
-
-def _with_message(reason: str, message: str | None) -> str:
-    return f"{reason}: {message.strip().rstrip('.')}" if message and message.strip() else reason

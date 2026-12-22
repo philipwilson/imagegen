@@ -57,7 +57,7 @@
 - `--json` prints its document for a command line that cannot be parsed and for a prompt that cannot be read; it used to print nothing. The document names only the sidecars that were written, keeps the responses of a run that was interrupted, and its `error` is the first error, as documented.
 - A response that was received is in the result even when its first image could not be saved, with what the model said, and so is every finished response wherever in the run an interrupt lands.
 - An answer from the API that is not JSON, such as a proxy's error page, or that holds an image which is not valid base64, ends the run with an error like any other failure; it gave a traceback.
-- An answer from the API with nothing in it, neither a response nor the reason a prompt was blocked, is a failed request: the run ends with an error that has what was saved before it, and the command exits with status 1. An error sent with HTTP status 200 looks like that, and a run that had saved an image before it was reported as a success.
+- An answer from the API with nothing in it, neither a response nor the reason a prompt was blocked, is a failed request: the run ends with an error that has what was saved before it, and the command exits with status 1. That includes an error sent with HTTP status 200, a response whose candidates are all empty, and a blank reason. A run that had saved an image before one was reported as a success.
 - What every candidate in a response holds is kept. An image in any but the first was dropped, though only one is asked for and more have not been seen.
 - A file that fails as it is closed, when the last of it is written to a full disk, is removed like one that fails sooner.
 - `gemini-imageinfo` shows a recorded temperature of 0.

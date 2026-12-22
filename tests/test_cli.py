@@ -491,6 +491,12 @@ def test_info_prints_the_embedded_options(tmp_path, capsys):
     assert capsys.readouterr().out == "prompt: a teapot\nimage_size: 4K\n"
 
 
+def test_info_shows_a_recorded_value_that_could_not_be_used(tmp_path, capsys):
+    image = png_with_text(tmp_path / "saved.png", prompt="a teapot", temperature="warm")
+    assert info.main([str(image)]) == 0
+    assert capsys.readouterr().out == "prompt: a teapot\ntemperature: warm\n"
+
+
 def test_info_on_an_image_without_metadata(tmp_path, capsys):
     img_path = tmp_path / "plain.jpg"
     Image.new("RGB", (4, 4), "white").save(img_path)
@@ -1334,17 +1340,20 @@ def test_a_sweep_without_credentials_sends_nothing(tmp_path, capsys, monkeypatch
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("written", ["here{null}dir", "~us{null}er/abc"])
 def test_an_output_directory_from_the_config_file_with_a_null_in_it_is_a_usage_error(
-    fake_api, config_home, capsys
+    fake_api, config_home, capsys, written
 ):
     calls = fake_api()
     config_home.parent.mkdir(parents=True)
     # TOML's own spelling of a null character, which a path cannot hold.
     null = chr(92) + "u0000"
-    config_home.write_text(f'output-dir = "here{null}dir"\n', encoding="utf-8")
+    directory = written.format(null=null)
+    config_home.write_text(f'output-dir = "{directory}"\n', encoding="utf-8")
     assert run(["A cat", "--json"]) == cli.EXIT_USAGE
-    captured = capsys.readouterr()
-    assert "null character" in json.loads(captured.out)["error"]
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert "null character" in error
+    assert f"--output-dir comes from the config file {config_home}" in error
     assert calls == []
 
 

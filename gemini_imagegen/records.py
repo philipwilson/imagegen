@@ -592,7 +592,7 @@ def _metadata_error(text: Mapping[str, object]) -> str | None:
 
 
 def _number_or_text(text: str) -> float | str:
-    """text as a number; as it is if it is none, which matters only if it comes to be used."""
+    """text as a number, or as it is if it is none: kept to be checked if it comes to be used."""
     try:
         return float(text)
     except ValueError:

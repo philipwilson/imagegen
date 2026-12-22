@@ -93,7 +93,10 @@ def response_of(*candidates):
     """A generate_content response of several candidates, each given as its parts."""
     return types.GenerateContentResponse(
         candidates=[
-            types.Candidate(content=types.Content(parts=list(parts))) for parts in candidates
+            types.Candidate(
+                content=types.Content(parts=list(parts)), finish_reason=types.FinishReason.STOP
+            )
+            for parts in candidates
         ]
     )
 

@@ -32,8 +32,8 @@ class SavedImage:
             the response held more or fewer images than there were inputs, or
             they came in more than one candidate, even if the numbers agree.
         converted: Whether the image was re-encoded locally. If not, the file
-            holds the bytes as received. They were not decoded, so the image could
-            be damaged.
+            holds the bytes as received, and there is no guarantee that they are
+            a readable image.
     """
 
     path: Path

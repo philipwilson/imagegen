@@ -13,8 +13,9 @@ inherited one can be dropped in favour of one from a higher layer, but only for 
 pairs in _clashes(). Any other conflict is an error, and so is one between two values
 from the same layer.
 
-Values are validated only if they are used. One that was replaced, dropped or
-unset never causes an error.
+Config files and records must be readable and follow their required formats, whatever
+--unset removes. Only the option values that are left after these steps are checked
+against the rules for requests.
 """
 
 import itertools

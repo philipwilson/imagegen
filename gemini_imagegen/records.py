@@ -2,12 +2,15 @@
 
 There are two kinds of record:
 
-- A sidecar is a JSON file beside the image. It holds every option, so that the
-  request can be repeated, and identifies the image that it belongs to. Its
-  layout is a file format, so it is written out here field by field.
-- The text of a PNG converted by this package holds the options that were sent,
-  but only the number of inputs. Since version 2, an option that the text can
-  name but does not had its default value. In older text, its value is unknown.
+- A sidecar is a JSON file beside the image. It holds the options, so that the
+  request can be repeated, and identifies the image that it belongs to. The number
+  of images is left out, because it describes the run. The layout is a file format,
+  so it is written out here field by field.
+- The text of a PNG holds the options that were sent, but only the number of inputs.
+  It is written only if PNG output was requested. A PNG that is only the fallback
+  format has no such text, so that the prompt is not stored without being asked for.
+  Since version 2, an option in METADATA_KEYS that is missing had its default value.
+  In older text, its value is unknown.
 """
 
 import hashlib

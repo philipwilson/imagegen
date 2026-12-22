@@ -40,8 +40,8 @@ CUSTOM_DIMENSION_MAX = 2048
 # Google's docs, 8K needs an input of at least 2K.
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
 # The version of the text that ImageRequest.metadata() writes, stored under
-# record_version. Since version 2, an option that the text can name but does not had
-# its default value. Older text has no version, and there the value is unknown.
+# record_version. Since version 2, an option in METADATA_KEYS that is missing had its
+# default value. In older text, which has no version, its value is unknown.
 # Increase the number for any change that an older reader would misread.
 METADATA_VERSION = "2"
 # The keys that ImageRequest.metadata() can write. gemini-imageinfo shows them.

@@ -188,6 +188,7 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
         {"error": {"code": 500, "message": "failure"}},
         {"candidates": []},
         {"promptFeedback": {"safetyRatings": []}, "modelVersion": "nb3"},
+        {"promptFeedback": {"blockReasonMessage": " "}},
     ],
 )
 def test_an_answer_with_nothing_in_it_is_a_failure_that_keeps_what_was_saved(api, tmp_path, body):
@@ -211,6 +212,15 @@ def test_a_model_that_stopped_or_was_kept_from_answering_did_answer(api, tmp_pat
         NoImageKind.STOPPED,
         None,
     ]
+
+
+def test_a_block_explained_by_a_message_alone_is_a_block(api, tmp_path):
+    connect, _ = api
+    blocked = {"promptFeedback": {"blockReasonMessage": "Not allowed."}}
+    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, blocked)))
+    (outcome,) = result.responses
+    assert outcome.no_image_kind is NoImageKind.BLOCKED
+    assert outcome.no_image_reason == "the prompt was blocked: Not allowed"
 
 
 def test_what_every_candidate_holds_is_kept(api, tmp_path):

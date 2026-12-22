@@ -112,7 +112,7 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
     local transport, December 2026).
     """
     candidates = response.candidates or []
-    if not candidates and _block_reason(response) is None:
+    if not candidates and _blocked(response) is None:
         raise UnreadableResponseError(
             "The API's answer held nothing: no response from the model, and no reason for there "
             "being none"
@@ -134,8 +134,15 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
     return ModelResponse(text, images, _no_image(response, bool(text), bool(images)))
 
 
-def _block_reason(response: types.GenerateContentResponse) -> types.BlockedReason | None:
-    return None if response.prompt_feedback is None else response.prompt_feedback.block_reason
+def _blocked(response: types.GenerateContentResponse) -> str | None:
+    """That the prompt was blocked, and why, if the response says so by a reason or a message."""
+    feedback = response.prompt_feedback
+    if feedback is None:
+        return None
+    message = (feedback.block_reason_message or "").strip()
+    if feedback.block_reason is not None:
+        return _with_message(f"the prompt was blocked ({feedback.block_reason.name})", message)
+    return _with_message("the prompt was blocked", message) if message else None
 
 
 def _no_image(
@@ -147,10 +154,9 @@ def _no_image(
     stopped early in the finish_reason of the candidate it stopped in. A
     model that answers in words alone finishes normally (seen December 2026).
     """
-    feedback = response.prompt_feedback
-    if feedback is not None and feedback.block_reason is not None:
-        reason = f"the prompt was blocked ({feedback.block_reason.name})"
-        return NoImageKind.BLOCKED, _with_message(reason, feedback.block_reason_message)
+    blocked = _blocked(response)
+    if blocked is not None:
+        return NoImageKind.BLOCKED, blocked
     for candidate in response.candidates or ():
         if candidate.finish_reason not in (None, types.FinishReason.STOP):
             reason = f"the model stopped ({candidate.finish_reason.name})"

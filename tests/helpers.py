@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import google.auth
 from google.genai import types
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
@@ -56,6 +57,10 @@ def text_moved_after_pixels(image: Path, *only: str) -> Path:
     kept = [chunk for chunk in chunks if chunk not in moved]
     image.write_bytes(data[:8] + b"".join([*kept[:-1], *moved, kept[-1]]))
     return image
+
+
+# The function itself: conftest.py blocks the name that create_client() uses.
+load_default_credentials = google.auth.default
 
 
 def png_bytes(color="red", mode="RGB", size=(4, 4)):

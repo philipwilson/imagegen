@@ -14,7 +14,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import ValidationError
 
-from .client import CLIENT_ERRORS, closed_afterwards, create_client
+from .client import CLIENT_ERRORS, ApiKey, choose_client, closed_afterwards
 from .errors import (
     GenerationError,
     GenerationInterrupted,
@@ -84,6 +84,7 @@ def prepared(
     *,
     sidecar: bool = False,
     client: genai.Client | None = None,
+    find_key: Callable[[], ApiKey | None] | None = None,
     on_saved: Callable[[Path], None] | None = None,
 ) -> Iterator[tuple[PreparedRun, ...]]:
     """Prepare requests for sending. Each is paired with the name for its files.
@@ -92,7 +93,7 @@ def prepared(
     this order: each input file is read, the client is created if none is given,
     and each name is claimed in output_dir. Requests that share a file send the
     same bytes, because it is read only once. Leaving the block releases the
-    names and closes a client created here.
+    names and closes a client created here. find_key is passed to choose_client().
 
     The other arguments are those of generate(), except that an exception raised
     by on_saved ends the run. Raises RequestError and CredentialsError as
@@ -117,7 +118,7 @@ def prepared(
     contents = [build_contents(request, read_input, read_mask_edit) for request, _ in requests]
     with ExitStack() as stack:
         if client is None:
-            client = stack.enter_context(closed_afterwards(create_client()))
+            client = stack.enter_context(closed_afterwards(choose_client(find_key)))
         ended = False
         sent: set[OutputFiles] = set()
 

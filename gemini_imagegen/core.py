@@ -80,7 +80,7 @@ def generate(
 
     Raises:
         RequestError: An argument or an input file is unusable. Nothing was sent.
-        CredentialsError: No credentials were found. Nothing was sent, and
+        CredentialsError: No usable credentials were found. Nothing was sent, and
             output_dir was not created.
         GenerationError: The run failed. result holds what it completed, and
             __cause__ is the underlying error. The subclass OutputError means

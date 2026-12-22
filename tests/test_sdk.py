@@ -237,7 +237,7 @@ def test_an_empty_candidate_ends_the_command_and_keeps_what_was_saved(
 ):
     connect, seen = api
     client = connect((200, answer(IMAGE)), (200, {"candidates": [{}]}), (200, answer(IMAGE)))
-    monkeypatch.setattr(execution, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "choose_client", lambda _find_key: client)
     argv = ["A cat", "-n", "3", "--name", "cat", "--json", "-o", str(tmp_path)]
     assert cli.main(argv) == cli.EXIT_FAILED
     document = json.loads(capsys.readouterr().out)

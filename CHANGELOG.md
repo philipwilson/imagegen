@@ -77,6 +77,12 @@
 - A file whose writing is interrupted (Ctrl-C) is removed, like one whose writing fails, so no partial image is left behind.
 - An unfinished response in `GenerationError.result` keeps what the model said.
 - An empty string as an input is refused; it was taken for the working directory.
+- An API key in the environment is used instead of any key in a `.env` file. A `GOOGLE_GENERATIVE_AI_API_KEY` in the file used to replace a `GEMINI_API_KEY` or `GOOGLE_API_KEY` that was exported, so a run could be billed to the wrong key. The file is not read when the environment holds a key or asks for Vertex AI, and its key is no longer put into the environment.
+- A reference in a `.env` file (`GEMINI_API_KEY=${OTHER}`) is no longer replaced by the value it names. The file can come from someone else, and could have sent any variable's value to Google as the API key. Write the key itself in the file, or export it.
+- An API key with a line break, an accented letter or any other character that is not printable ASCII is reported as a mistake, without showing the key. A line break in the middle put the whole key into the error message, and an accented letter gave a traceback. A temporary token for the Live API, which cannot generate images, is refused the same way; it gave a traceback too.
+- A Google Cloud credentials file that is missing, that cannot be read or that Google's library cannot load is reported as that. The message was "No credentials found", or a traceback. An access token, a quota project or scopes that could not be sent are now found before the output directory is created; they gave a traceback, or an error that showed the token.
+- `GOOGLE_GENAI_USE_ENTERPRISE`, the newer name in Google's SDK for `GOOGLE_GENAI_USE_VERTEXAI`, means the same here: Application Default Credentials are used. With an API key set, it used to send that key to Vertex AI.
+- A service account's credentials ask for the Google Cloud scope that Vertex AI needs. They asked for none.
 
 ## 0.2.0 (2026-12-20)
 

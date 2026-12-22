@@ -4,6 +4,7 @@ import io
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 
 from google.genai import types
 from PIL import Image, UnidentifiedImageError
@@ -114,7 +115,12 @@ def _base_image_part(path: Path, read: Reader) -> tuple[types.Part, tuple[int, i
     if mime_type not in _HEIF_MIME_TYPES.values():
         with _decoded(data, path, "image") as image:
             has_alpha = "A" in image.getbands() or "transparency" in image.info
-            if has_alpha and _extrema(image.convert("RGBA").getchannel("A"))[0] < 255:
+            # The API refused a 16-bit grey PNG that only marks a colour as transparent
+            # (verified December 2026).
+            if (
+                has_alpha
+                and _extrema(in_eight_bits(image).convert("RGBA").getchannel("A"))[0] < 255
+            ):
                 raise RequestError(
                     "The base image has transparent pixels, which mask editing does not "
                     f"accept: {path}"
@@ -135,11 +141,20 @@ def _mask_part(path: Path, base_size: tuple[int, int] | None, read: Reader) -> t
                 f"The mask is {mask.width}x{mask.height} but the base image is "
                 f"{base_size[0]}x{base_size[1]}; they must match exactly"
             )
-        _, brightest = _extrema(in_eight_bits(mask).convert("L"))
-        if brightest <= _MASK_WHITE_ABOVE:
+        if _brightest(mask) <= _MASK_WHITE_ABOVE:
             raise RequestError("The mask has no white pixels; white marks the area to edit")
     blob = types.Blob(data=data, mime_type="image/png")
     return _labelled(blob, types.ImageReferenceType.MASK)
+
+
+def _brightest(mask: Image.Image) -> int:
+    """Return the brightest shade in mask, as a value of 255."""
+    if mask.mode == "I;16":
+        # The upper 8 bits. Converting the whole mask first would take several times the
+        # memory.
+        _, highest = cast("tuple[int, int]", mask.getextrema())
+        return highest >> 8
+    return _extrema(mask.convert("L"))[1]
 
 
 def _labelled(blob: types.Blob, role: types.ImageReferenceType) -> types.Part:

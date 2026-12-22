@@ -245,7 +245,9 @@ def test_a_mask_pixel_counts_as_white_above_mid_grey(tmp_path, brightest, accept
             sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 
-@pytest.mark.parametrize(("brightest", "accepted"), [(1000, False), (32639, False), (65535, True)])
+@pytest.mark.parametrize(
+    ("brightest", "accepted"), [(1000, False), (32767, False), (32768, True), (65535, True)]
+)
 def test_a_mask_in_16_bits_is_checked_for_white_too(tmp_path, brightest, accepted):
     base, mask = mask_files(tmp_path)
     Image.new("I;16", (8, 8), brightest).save(mask)
@@ -258,10 +260,10 @@ def test_a_mask_in_16_bits_is_checked_for_white_too(tmp_path, brightest, accepte
 
 
 def test_a_text_entry_called_transparency_is_not_taken_for_a_colour(tmp_path):
-    base, mask = mask_files(tmp_path)
+    base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
     text = PngInfo()
     text.add_text("transparency", "false")
-    Image.new("I;16", (8, 8), 65535).save(mask, pnginfo=text)
+    Image.new("I;16", (8, 8), 65535).save(base, pnginfo=text)
     sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 
@@ -286,6 +288,19 @@ def test_mask_rejects_base_with_transparent_pixels(tmp_path):
     Image.new("L", (8, 8), 255).save(mask)
     with pytest.raises(RequestError, match="transparent pixels"):
         sent(tmp_path, "x", inputs=[base], mask=mask)
+
+
+@pytest.mark.parametrize(("transparent", "accepted"), [(32768, False), (65535, True)])
+def test_mask_checks_a_16_bit_base_for_the_colour_it_marks_transparent(
+    tmp_path, transparent, accepted
+):
+    base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
+    Image.new("I;16", (8, 8), 32768).save(base, transparency=transparent)
+    if accepted:
+        sent(tmp_path, "x", inputs=[base], mask=mask)
+    else:
+        with pytest.raises(RequestError, match="transparent pixels"):
+            sent(tmp_path, "x", inputs=[base], mask=mask)
 
 
 @pytest.mark.parametrize(

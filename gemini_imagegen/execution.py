@@ -239,24 +239,26 @@ def _send(
             files.save_groups(
                 groups,
                 received.images,
-                each_is_of_its_input=_each_is_of_its_input(request, len(groups)),
+                each_is_of_its_input=_each_is_of_its_input(request, answer, len(groups)),
             )
             # In place of its progress, in one assignment: a stop finds the
             # response in the history once, whichever side of this it lands.
             # Reported before it is warned about, too, and the answer's
             # images are let go.
             history[-1] = outcome = _outcome(request, received, finished=True)
+            matched = _each_is_of_its_input(request, answer, len(groups))
             del answer, groups, received
             saved = outcome.images
             if request.svg and saved and all(image.path.suffix != SVG_SUFFIX for image in saved):
                 log.warning("Response%s held no SVG, only a raster image.", label)
             returned = len(saved) + len(outcome.unsaved)
-            if request.upscale and returned != len(request.inputs):
+            if request.upscale and not matched:
                 log.warning(
-                    "Response%s held %d images for %d inputs; which is of which is not known.",
+                    "Response%s held %d images for %d inputs%s; which is of which is not known.",
                     label,
                     returned,
                     len(request.inputs),
+                    ", in more than one candidate" if returned == len(request.inputs) else "",
                 )
             if outcome.no_image_reason is not None:
                 log.warning("Response%s held no image: %s.", label, outcome.no_image_reason)
@@ -301,14 +303,19 @@ def _finalise_outcome(
     return _outcome(request, entry, finished=False)
 
 
-def _each_is_of_its_input(request: ImageRequest, returned: int | None) -> bool:
+def _each_is_of_its_input(
+    request: ImageRequest, answer: ModelResponse, returned: int | None
+) -> bool:
     """Whether each of the returned images is known to be of the input in its place.
 
     An upscale returns an image for each input, in their order (seen
     December 2026). With as many images as inputs, each is taken to be of
-    the input in its place; with more or fewer, none is.
+    the input in its place; with more or fewer, none is. Nor is any when
+    they come from more than one candidate: each would be a whole answer of
+    its own, and the images of two do not make up one.
     """
-    return request.upscale and returned == len(request.inputs)
+    in_one_answer = len({image.candidate for image in answer.images}) == 1
+    return request.upscale and returned == len(request.inputs) and in_one_answer
 
 
 def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:
@@ -323,7 +330,7 @@ def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) ->
     saved, unsaved = tuple(images.saved), images.all_unsaved()
     # Not while the images are yet to be put in order: how many parts there
     # are says nothing of which is of which, an SVG's preview being a part too.
-    if _each_is_of_its_input(request, images.returned):
+    if _each_is_of_its_input(request, answer, images.returned):
         sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
         unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)

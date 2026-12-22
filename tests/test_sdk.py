@@ -180,13 +180,50 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
     assert result.responses[0].no_image_reason == "the prompt was blocked (SAFETY): Not that"
 
 
-@pytest.mark.parametrize("body", [None, {}, {"error": {"message": "odd"}}])
-def test_an_answer_with_nothing_in_it_is_told_from_a_model_that_gave_no_reason(api, tmp_path, body):
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        {},
+        {"error": {"code": 500, "message": "failure"}},
+        {"candidates": []},
+        {"promptFeedback": {"safetyRatings": []}, "modelVersion": "nb3"},
+    ],
+)
+def test_an_answer_with_nothing_in_it_is_a_failure_that_keeps_what_was_saved(api, tmp_path, body):
+    connect, seen = api
+    client = connect((200, answer(IMAGE)), (200, body))
+    with pytest.raises(GenerationError, match="The API's answer held nothing") as exc:
+        generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
+    assert exc.value.result.files == (tmp_path / "cat_1.png",)
+    # It may have been charged for, so it is not asked for again.
+    assert (len(seen), exc.value.result.requests) == (2, 2)
+
+
+def test_a_model_that_stopped_or_was_kept_from_answering_did_answer(api, tmp_path):
     connect, _ = api
-    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, body)))
+    blocked = {"promptFeedback": {"blockReason": "SAFETY"}}
+    stopped = {"candidates": [{"finishReason": "IMAGE_SAFETY"}]}
+    client = connect((200, blocked), (200, stopped), (200, answer(IMAGE)))
+    result = generate(ImageRequest("A cat", number=3), tmp_path, client=client)
+    assert [outcome.no_image_kind for outcome in result.responses] == [
+        NoImageKind.BLOCKED,
+        NoImageKind.STOPPED,
+        None,
+    ]
+
+
+def test_what_every_candidate_holds_is_kept(api, tmp_path):
+    connect, _ = api
+    words, first, second = (answer(part) for part in ({"text": "Here."}, IMAGE, IMAGE))
+    body = {"candidates": [one["candidates"][0] for one in (words, first, second)]}
+    result = generate(ImageRequest("A cat"), tmp_path, name="cat", client=connect((200, body)))
     (outcome,) = result.responses
-    assert outcome.no_image_kind is NoImageKind.EMPTY
-    assert outcome.no_image_reason == "the API's answer held nothing"
+    assert outcome.text == ("Here.",)
+    assert [(image.path.name, image.position) for image in outcome.images] == [
+        ("cat_1.png", 1),
+        ("cat_2.png", 2),
+    ]
 
 
 @pytest.mark.parametrize(

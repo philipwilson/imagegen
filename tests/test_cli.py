@@ -463,7 +463,7 @@ def test_progress_goes_to_stdout_and_warnings_to_stderr(fake_api, tmp_path, caps
     assert "  Model: gemini-3.1-flash-lite-image" in captured.out
     assert f"Saved: {tmp_path}" in captured.out
     assert captured.out.endswith("\nSaved 1 file\n")
-    assert captured.err == "Warning: Response 2/2 held no image: the API's answer held nothing.\n"
+    assert captured.err == "Warning: Response 2/2 held no image: the model gave no reason.\n"
 
 
 def test_package_runs_as_a_module():
@@ -600,8 +600,8 @@ def test_json_prints_one_document(fake_api, tmp_path, capsys):
                         "images": [],
                         "unsaved": [],
                         "text": [],
-                        "no_image_reason": "the API's answer held nothing",
-                        "no_image_kind": "empty",
+                        "no_image_reason": "the model gave no reason",
+                        "no_image_kind": "unexplained",
                     },
                 ],
                 "error": None,
@@ -1878,3 +1878,17 @@ def test_a_recorded_temperature_that_is_no_number_is_a_usage_error_where_it_is_u
         f"  --temperature comes from the record of {image}\n"
     ) in capsys.readouterr().err
     generate.assert_not_called()
+
+
+def test_an_answer_with_nothing_in_it_fails_the_command_and_not_the_rest_of_a_sweep(
+    fake_api, tmp_path, capsys
+):
+    empty = types.GenerateContentResponse()
+    calls = fake_api([response(image_part()), empty, response(image_part())])
+    argv = ["A cat", "--json", "--sweep", "temperature=0.1,0.5,0.9", "-o", str(tmp_path)]
+    assert run(argv) == cli.EXIT_FAILED
+    document = json.loads(capsys.readouterr().out)
+    assert len(calls) == 3
+    assert "The API's answer held nothing" in document["error"]
+    assert [run_["error"] is None for run_ in document["runs"]] == [True, False, True]
+    assert (len(document["files"]), document["runs"][1]["responses"]) == (2, [])

@@ -24,6 +24,7 @@ from gemini_imagegen.output import (
 )
 from gemini_imagegen.records import image_entry, record_of, sidecar_bytes, sidecar_of, with_image
 from gemini_imagegen.reservation import reserved
+from gemini_imagegen.translation import read_response
 
 
 def png_with_text(path: Path, **text: str) -> Path:
@@ -84,11 +85,22 @@ def jpeg_part():
 
 
 def response(*parts):
-    """A generate_content response holding parts; with none given, one whose parts are None."""
-    if not parts:
-        return types.GenerateContentResponse()
-    content = types.Content(parts=list(parts))
-    return types.GenerateContentResponse(candidates=[types.Candidate(content=content)])
+    """A generate_content response of one candidate holding parts."""
+    return response_of(parts)
+
+
+def response_of(*candidates):
+    """A generate_content response of several candidates, each given as its parts."""
+    return types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(content=types.Content(parts=list(parts))) for parts in candidates
+        ]
+    )
+
+
+def returned_images(parts):
+    """The images read from a response of one candidate holding parts."""
+    return read_response(response(*parts)).images
 
 
 def numbered(paths):

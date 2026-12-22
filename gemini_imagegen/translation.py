@@ -4,19 +4,20 @@ Nothing here sends anything or writes a file: execution.py sends what these
 functions build, and nothing past them sees the SDK's response.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from google.genai import types
 
+from .errors import UnreadableResponseError
 from .inputs import Input
 from .output import ReturnedImage
 from .parts import input_part, mask_edit_parts
 from .request import ImageRequest
 from .result import NoImageKind
 
-__all__ = ["ModelResponse", "build_config", "build_contents", "read_response", "returned_images"]
+__all__ = ["ModelResponse", "build_config", "build_contents", "read_response"]
 
 # The Gemini Developer API (API key) only accepts ImageConfig.background,
 # ImageConfig.task and Part.image_metadata (mask editing) on this API version;
@@ -98,24 +99,43 @@ class ModelResponse:
 
 
 def read_response(response: types.GenerateContentResponse) -> ModelResponse:
-    """response as a ModelResponse: the one place the SDK's response is taken apart."""
-    parts = [part for part in response.parts or () if not part.thought]
-    text = tuple(part.text for part in parts if part.text)
-    images = returned_images(parts)
+    """response as a ModelResponse: the one place the SDK's response is taken apart.
+
+    One candidate is all that is ever asked for. Should there be more, what
+    each holds is kept, in their order: it was paid for.
+
+    Raises UnreadableResponseError for an answer with neither a candidate
+    nor a reason the prompt was blocked. That is not the model's word that
+    there is no image but an answer that is no answer: the SDK makes the
+    same of an empty body, and of one that holds an error with the status
+    of a success, and keeps nothing to tell them apart by (seen against a
+    local transport, December 2026).
+    """
+    candidates = response.candidates or []
+    if not candidates and _block_reason(response) is None:
+        raise UnreadableResponseError(
+            "The API's answer held nothing: no response from the model, and no reason for there "
+            "being none"
+        )
+    parts = [
+        (place, part)
+        for place, candidate in enumerate(candidates)
+        for part in (candidate.content and candidate.content.parts) or ()
+        if not part.thought
+    ]
+    text = tuple(part.text for _, part in parts if part.text)
+    images = tuple(
+        # One that came without its data is among them, empty: it was still an
+        # image the model returned, and has its place in their order.
+        ReturnedImage(part.inline_data.data or b"", part.inline_data.mime_type or "", place)
+        for place, part in parts
+        if part.inline_data is not None
+    )
     return ModelResponse(text, images, _no_image(response, bool(text), bool(images)))
 
 
-def returned_images(parts: Iterable[types.Part]) -> tuple[ReturnedImage, ...]:
-    """The images among a response's parts, the model's thoughts aside.
-
-    One that came without its data is among them, empty: it was still an
-    image the model returned, and has its place in their order.
-    """
-    return tuple(
-        ReturnedImage(part.inline_data.data or b"", part.inline_data.mime_type or "")
-        for part in parts
-        if not part.thought and part.inline_data is not None
-    )
+def _block_reason(response: types.GenerateContentResponse) -> types.BlockedReason | None:
+    return None if response.prompt_feedback is None else response.prompt_feedback.block_reason
 
 
 def _no_image(
@@ -124,21 +144,17 @@ def _no_image(
     """Why a response gave no image to save, as far as the response says.
 
     A blocked prompt names its reason in prompt_feedback, and a model that
-    stopped early in the candidate's finish_reason. A model that answers in
-    words alone finishes normally (seen December 2026). An answer with no
-    candidate in it at all is what the SDK makes of a body that is empty or
-    holds something else (seen against a local transport, December 2026).
+    stopped early in the finish_reason of the candidate it stopped in. A
+    model that answers in words alone finishes normally (seen December 2026).
     """
     feedback = response.prompt_feedback
     if feedback is not None and feedback.block_reason is not None:
         reason = f"the prompt was blocked ({feedback.block_reason.name})"
         return NoImageKind.BLOCKED, _with_message(reason, feedback.block_reason_message)
-    candidate = response.candidates[0] if response.candidates else None
-    if candidate is None:
-        return NoImageKind.EMPTY, "the API's answer held nothing"
-    if candidate.finish_reason not in (None, types.FinishReason.STOP):
-        reason = f"the model stopped ({candidate.finish_reason.name})"
-        return NoImageKind.STOPPED, _with_message(reason, candidate.finish_message)
+    for candidate in response.candidates or ():
+        if candidate.finish_reason not in (None, types.FinishReason.STOP):
+            reason = f"the model stopped ({candidate.finish_reason.name})"
+            return NoImageKind.STOPPED, _with_message(reason, candidate.finish_message)
     if has_inline_data:
         return NoImageKind.UNREADABLE, "what the model returned could not be read as an image"
     if has_text:

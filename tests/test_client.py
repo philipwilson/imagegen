@@ -379,6 +379,19 @@ def test_a_bad_file_from_gcloud_is_not_said_to_be_missing(error, reason):
     )
 
 
+def test_a_failure_that_is_not_about_a_file_is_not_blamed_on_one():
+    error = google.auth.exceptions.MutualTLSChannelError("secret")
+    with (
+        patch("google.auth.default", side_effect=error),
+        pytest.raises(CredentialsError) as exc,
+    ):
+        client.create_client()
+    assert str(exc.value) == (
+        "No API key is set, and looking for Application Default Credentials failed "
+        "(MutualTLSChannelError)"
+    )
+
+
 @pytest.mark.parametrize("length", [1, 5000])  # 5000 is too long for a file name
 def test_credentials_set_in_place_of_their_files_name_are_not_shown(monkeypatch, length):
     monkeypatch.setattr(google.auth, "default", load_default_credentials)

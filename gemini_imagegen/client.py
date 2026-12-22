@@ -284,6 +284,17 @@ def _adc_message(error: Exception | None, vertex_variables: Sequence[str]) -> st
             "(get a key at https://aistudio.google.com/apikey) or run "
             f"`{_ADC_LOGIN}` to use Application Default Credentials."
         )
+    # Without a file's name, google-auth also asks the machine that it runs on, and an
+    # error from that is not about a file.
+    if (
+        not path
+        and isinstance(error, google.auth.exceptions.GoogleAuthError)
+        and not isinstance(error, google.auth.exceptions.DefaultCredentialsError)
+    ):
+        return (
+            f"{start}, and looking for Application Default Credentials failed "
+            f"({type(error).__name__})"
+        )
     if isinstance(error, OSError):
         state = f"cannot be read ({error.strerror})"
     elif path and not os.path.exists(path):  # noqa: PTH110 - Path.exists() raises for a long name

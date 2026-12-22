@@ -7,6 +7,8 @@ from typing import NamedTuple
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
+from ._images import in_eight_bits
+
 __all__ = [
     "FALLBACK_FORMAT",
     "OUTPUT_FORMATS",
@@ -54,6 +56,7 @@ def _marks_a_colour_transparent(image: Image.Image) -> bool:
 
 def _encode_webp(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
     icc_profile = image.info.get("icc_profile")
+    image = in_eight_bits(image)
     if _marks_a_colour_transparent(image):
         image = image.convert("RGBA")
     return _saved(image, "WEBP", icc_profile=icc_profile, quality=_WEBP_QUALITY)
@@ -61,6 +64,7 @@ def _encode_webp(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
 
 def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
     icc_profile = image.info.get("icc_profile")
+    image = in_eight_bits(image)
     if image.mode not in ("RGB", "L") or _marks_a_colour_transparent(image):
         # JPEG has no alpha channel, so put the image on a white background.
         rgba = image.convert("RGBA")

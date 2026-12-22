@@ -17,7 +17,8 @@ RULES: dict[str, tuple[set[str], set[str]]] = {
     "models": (set(), set()),
     "naming": ({"errors"}, set()),
     "inputs": ({"errors"}, set()),
-    "formats": (set(), {"PIL"}),
+    "_images": (set(), {"PIL"}),
+    "formats": ({"_images"}, {"PIL"}),
     "request": ({"errors", "formats", "inputs", "models"}, set()),
 }
 # Standard library modules for I/O and logging, which these modules may not import.

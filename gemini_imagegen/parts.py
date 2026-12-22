@@ -8,7 +8,7 @@ from pathlib import Path
 from google.genai import types
 from PIL import Image, UnidentifiedImageError
 
-from ._images import UNREADABLE_IMAGE, in_png_mode, upright
+from ._images import UNREADABLE_IMAGE, in_eight_bits, in_png_mode, upright
 from .errors import RequestError
 from .formats import format_holding
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
@@ -43,6 +43,9 @@ _HEIF_MIME_TYPES = {
 # The EXIF orientation tag, and its values that swap width and height.
 _EXIF_ORIENTATION = 0x0112
 _ORIENTATIONS_ON_THE_SIDE = frozenset({5, 6, 7, 8})
+# The brightest value, of 255, that does not count as white in a mask. The API refuses a
+# mask without white, and reads 16-bit masks: it refused one that was 1000 of 65535
+# throughout, and edited only the white part of another (verified December 2026).
 _MASK_WHITE_ABOVE = 127
 # Added to the error for a file that was assumed to be an image but is not one.
 _ACCEPTED_INPUTS = (
@@ -132,7 +135,7 @@ def _mask_part(path: Path, base_size: tuple[int, int] | None, read: Reader) -> t
                 f"The mask is {mask.width}x{mask.height} but the base image is "
                 f"{base_size[0]}x{base_size[1]}; they must match exactly"
             )
-        _, brightest = _extrema(mask.convert("L"))
+        _, brightest = _extrema(in_eight_bits(mask).convert("L"))
         if brightest <= _MASK_WHITE_ABOVE:
             raise RequestError("The mask has no white pixels; white marks the area to edit")
     blob = types.Blob(data=data, mime_type="image/png")

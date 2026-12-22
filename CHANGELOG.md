@@ -88,6 +88,8 @@
 - An interrupt that comes just as a file is written, or just as a run ends, no longer leaves files out of the report. One that comes just as a name is claimed no longer leaves the claim behind.
 - `--like` and `gemini-imageinfo` find nothing recorded in a PNG from another program, such as ComfyUI, unless it names a Gemini or Imagen model as this tool's do. They took any prompt it held for one of this tool's.
 - A sidecar or a config file that is nested too deeply to read is reported as unusable, and `gemini-imageinfo` prints an escape for a character that the terminal cannot show. Both gave a traceback.
+- A 16-bit grey image keeps its brightness when it is converted to WebP or JPEG, and so does a 16-bit grey TIFF in big-endian order given as an input. Both came out almost entirely white. With Pillow 13, a 16-bit PGM input is accepted again.
+- A 16-bit mask with nothing brighter than mid-grey is refused before it is sent, as an 8-bit one is. The API refused it.
 - An API error is shown as its status and message (`The API answered HTTP 400 INVALID_ARGUMENT: API key not valid.`), without the raw answer around them. In Python, the whole answer is still on the error's `__cause__`.
 
 ## 0.2.0 (2026-12-20)

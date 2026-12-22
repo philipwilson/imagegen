@@ -215,6 +215,46 @@ def test_jpeg_shows_a_colour_marked_transparent_on_white(tmp_path):
         assert img.getpixel((0, 0)) == (255, 255, 255)
 
 
+def grey_in_16_bits(file_format, value, **options):
+    """Return the bytes of a 16-bit grey image, which Pillow opens in a mode of its own."""
+    if file_format == "PGM":  # opened as I
+        return b"P5 4 4 65535\n" + value.to_bytes(2, "big") * 16
+    buffer = io.BytesIO()
+    mode = "I;16B" if file_format == "TIFF" else "I;16"
+    Image.new(mode, (4, 4), value).save(buffer, format=file_format, **options)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("file_format", ["PNG", "TIFF", "PGM"])
+@pytest.mark.parametrize(("value", "shown"), [(0, 0), (1000, 4), (32768, 128), (65535, 255)])
+def test_grey_in_16_bits_keeps_its_brightness(tmp_path, file_format, value, shown):
+    returned = returned_images([blob_part(grey_in_16_bits(file_format, value))])
+    for output_format in ("webp", "jpeg"):
+        files = RunFiles(tmp_path, output_format, {})
+        files.save_images(returned)
+        with Image.open(saved(files)[0]) as img:
+            # The encoders are lossy.
+            assert img.convert("L").getpixel((0, 0)) == pytest.approx(shown, abs=1)
+    files = RunFiles(tmp_path, "png", {})
+    files.save_images(returned)
+    with Image.open(saved(files)[0]) as img:
+        assert (img.format, img.getpixel((0, 0))) == ("PNG", value)
+
+
+def test_a_transparent_colour_in_16_bits_stays_transparent(tmp_path):
+    returned = [
+        blob_part(grey_in_16_bits("PNG", value, transparency=1000)) for value in (1000, 1001)
+    ]
+    files = RunFiles(tmp_path, "webp", {})
+    files.save_images(returned_images(returned))
+    alphas = []
+    for path in saved(files):
+        with Image.open(path) as img:
+            alphas.append(img.convert("RGBA").getchannel("A").getpixel((0, 0)))
+    # The two values are the same in 8 bits.
+    assert alphas == [0, 255]
+
+
 @pytest.mark.parametrize("output_format", formats.OUTPUT_FORMATS)
 def test_every_format_keeps_the_colour_profile(tmp_path, output_format):
     profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()

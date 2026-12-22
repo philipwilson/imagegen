@@ -8,6 +8,7 @@ Modules that hold rules and do no I/O:
     naming.py       names of output files
     result.py       result types
     errors.py       exceptions
+    _images.py      shared Pillow helpers
 
 Modules that do the work:
     execution.py    preparing requests, sending them and cleaning up
@@ -17,7 +18,6 @@ Modules that do the work:
     reservation.py  claiming a run's name in the output directory
     output.py       saving images
     records.py      sidecars and PNG text
-    _images.py      shared Pillow helpers
     _signals.py     interrupts, and the steps that they must not separate
 
 The command line:

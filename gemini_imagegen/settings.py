@@ -10,6 +10,10 @@ The explicit layer is never altered. Where an explicit value and an
 inherited one cannot be combined, the inherited one gives way, for the few
 pairs listed in _clashes(); two explicit values that cannot be combined are
 an error, as they are to ImageRequest.
+
+A file has to be one that can be read, and that holds what it may. Whether
+a value in it suits its option is asked only of the values that are used:
+one that was replaced, gave way or was unset is never at fault.
 """
 
 import itertools
@@ -192,6 +196,10 @@ def build_plan(
     swept = names_of(options, SWEPT)
     values = _swept_values(cast("Iterable[str]", given.get("sweep", ())), swept, explicit)
 
+    # No sweep varies where the files go or whether they get a sidecar.
+    unswept = _resolved([*layers, Layer(explicit)])
+    output_dir, sidecar = _output_dir(unswept, shown), _sidecar(unswept, shown)
+
     runs: list[Run] = []
     notices: list[str] = []
     seen: set[ImageRequest] = set()
@@ -215,13 +223,12 @@ def build_plan(
             run_name = f"{stem}_{suffix}"
         runs.append(Run(request, run_name, combination))
 
-    chosen = _resolved([*layers, Layer(explicit)])
     return Plan(
         tuple(runs),
-        cast("Path", chosen["output_dir"].value),
-        bool(chosen["sidecar"].value),
+        output_dir,
+        sidecar,
         # Once each, however many runs of a sweep it is true of.
-        (*_file_notices(chosen), *dict.fromkeys(notices)),
+        (*_file_notices(unswept), *dict.fromkeys(notices)),
     )
 
 
@@ -288,12 +295,41 @@ def _request(chosen: Mapping[str, _Chosen], shown: Mapping[str, str], where: str
     try:
         return ImageRequest(**options)
     except RequestError as e:
-        origins = "".join(
-            f"\n  {shown.get(name, name)} comes from {chosen[name].origin}"
-            for name in e.options
-            if name in chosen and chosen[name].origin
-        )
-        raise RequestError(f"{e}{where}{origins}", e.options) from e
+        raise RequestError(f"{e}{where}{_origins(e.options, chosen, shown)}", e.options) from e
+
+
+def _output_dir(chosen: Mapping[str, _Chosen], shown: Mapping[str, str]) -> Path:
+    """The directory chosen. Raises RequestError if the value is not one."""
+    value = chosen["output_dir"].value
+    if isinstance(value, Path):
+        return value
+    # Text is from a file, where no shell has been at it.
+    problem = f"it must be a path, not {type(value).__name__}"
+    if isinstance(value, str):
+        try:
+            return Path(value).expanduser()
+        except RuntimeError as e:  # a ~user that is nobody
+            problem = str(e)
+    origins = _origins(("output_dir",), chosen, shown)
+    raise RequestError(f"Cannot use the output directory: {problem}{origins}", ("output_dir",))
+
+
+def _sidecar(chosen: Mapping[str, _Chosen], shown: Mapping[str, str]) -> bool:
+    """Whether a sidecar was chosen. Raises RequestError if the value does not say."""
+    value = chosen["sidecar"].value
+    if not isinstance(value, bool):
+        origins = _origins(("sidecar",), chosen, shown)
+        raise RequestError(f"sidecar must be true or false, not {value!r}{origins}", ("sidecar",))
+    return value
+
+
+def _origins(names: Iterable[str], chosen: Mapping[str, _Chosen], shown: Mapping[str, str]) -> str:
+    """A line for each of the options named whose value the user did not give: where it is from."""
+    return "".join(
+        f"\n  {shown.get(name, name)} comes from {chosen[name].origin}"
+        for name in names
+        if name in chosen and chosen[name].origin
+    )
 
 
 def _file_notices(chosen: Mapping[str, _Chosen]) -> tuple[str, ...]:
@@ -367,8 +403,8 @@ def _config_file() -> Path | None:
 def _config(standing: Mapping[str, Option]) -> Layer:
     """The config file's settings, by field.
 
-    Whether a value suits its option is for ImageRequest to say, as it is of
-    one from the command line. Raises RequestError for a file that cannot be
+    Whether a value suits its option is asked in build_plan(), once it is
+    known to be used. Raises RequestError for a file that cannot be
     read, or that sets something twice or something it cannot set.
     """
     path = _config_file()
@@ -391,15 +427,6 @@ def _config(standing: Mapping[str, Option]) -> Layer:
                 f"The config file {path} sets --{option.names[0]} twice, the second time as '{key}'"
             )
         config[option.field] = value
-    output_dir = config.get("output_dir")
-    if output_dir is not None:
-        try:
-            # No shell has been at it.
-            config["output_dir"] = Path(cast("str", output_dir)).expanduser()
-        except (TypeError, RuntimeError) as e:  # not a path, or a ~user that is nobody
-            raise RequestError(f"output-dir must be a path, in the config file {path}") from e
-    if not isinstance(config.get("sidecar", False), bool):
-        raise RequestError(f"sidecar must be true or false, in the config file {path}")
     return Layer(config, f"the config file {path}")
 
 

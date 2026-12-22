@@ -691,8 +691,9 @@ def test_the_config_file_can_be_named_by_the_environment(generate, tmp_path, mon
     [
         ('prompt = "A cat"', "Unknown setting 'prompt' in the config file"),
         ("model = ", "Cannot read the config file"),
-        ("output-dir = 3", "output-dir must be a path"),
-        ('sidecar = "yes"', "sidecar must be true or false"),
+        ("output-dir = 3", "Cannot use the output directory: it must be a path, not int"),
+        ('output-dir = "~nobody-by-this-name/a"', "Cannot use the output directory: "),
+        ('sidecar = "yes"', "sidecar must be true or false, not 'yes'"),
         ("model = 3", "model must be a string, not int"),
     ],
 )
@@ -1805,3 +1806,66 @@ def test_like_an_older_png_says_nothing_of_a_value_no_run_of_a_sweep_uses(
     assert "--image-size" not in err
     # And what both runs do use is said once.
     assert err.count("does not say whether --temperature was set: using 1.5") == 1
+
+
+@pytest.mark.parametrize(
+    ("written", "argv"),
+    [
+        ('sidecar = "yes"', ["--unset", "sidecar"]),
+        ('sidecar = "yes"', ["--no-sidecar"]),
+        ("output-dir = 3", ["-o", "elsewhere"]),
+        ("output-dir = 3", ["--unset", "output-dir"]),
+        ('output-dir = "~nobody-by-this-name/a"', ["-o", "elsewhere"]),
+        ('temperature = "warm"', ["--temperature", "1"]),
+        ('temperature = "warm"', ["--sweep", "temperature=0.1,0.9"]),
+        ("model = 3", ["--model", "nb3"]),
+        ("number = 0", ["-n", "2"]),
+        # It gives way to an upscale, and so is not used either.
+        ('number = "many"', ["--upscale", "-i", "a.jpg", "--image-size", "4K"]),
+    ],
+)
+def test_a_value_of_the_config_file_that_is_not_used_is_not_at_fault(
+    generate, config_home, written, argv
+):
+    configured(config_home, written)
+    assert run([*(() if "--upscale" in argv else ("A cat",)), *argv]) == 0
+    generate.assert_called()
+
+
+@pytest.mark.parametrize("written", ["sidecar = ", 'sidecars = "yes"'])
+def test_a_config_file_has_to_be_one_whatever_is_given_in_its_place(generate, config_home, written):
+    configured(config_home, written)
+    assert run(["A cat", "--unset", "sidecar"]) == cli.EXIT_USAGE
+    generate.assert_not_called()
+
+
+def test_an_error_about_where_files_go_says_where_the_value_came_from(
+    generate, config_home, capsys
+):
+    configured(config_home, "output-dir = 3")
+    assert run(["A cat"]) == cli.EXIT_USAGE
+    assert f"\n  --output-dir comes from the config file {config_home}\n" in capsys.readouterr().err
+    generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("argv", "used"), [(["--temperature", "1"], 1), (["--unset", "temperature"], None)]
+)
+def test_a_recorded_temperature_that_is_no_number_can_be_replaced(generate, tmp_path, argv, used):
+    text = {**ImageRequest("A cat").metadata(), "temperature": "warm"}
+    image = png_with_text(tmp_path / "saved.png", **text)
+    assert run(["--like", str(image), *argv]) == 0
+    assert sent(generate).temperature == used
+
+
+def test_a_recorded_temperature_that_is_no_number_is_a_usage_error_where_it_is_used(
+    generate, tmp_path, capsys
+):
+    text = {**ImageRequest("A cat").metadata(), "temperature": "warm"}
+    image = png_with_text(tmp_path / "saved.png", **text)
+    assert run(["--like", str(image)]) == cli.EXIT_USAGE
+    assert (
+        "temperature must be a number, not 'warm'\n"
+        f"  --temperature comes from the record of {image}\n"
+    ) in capsys.readouterr().err
+    generate.assert_not_called()

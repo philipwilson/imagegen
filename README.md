@@ -206,7 +206,7 @@ sidecar = true
 
 It can set `model`, `aspect`, `format`, `image-size`, `thinking`, `temperature`, `number`, `output-dir` and `sidecar`. An option's value is the one given on the command line, else the one `--like` finds recorded, else the config file's, else the default. A value `--sweep` gives counts as given on the command line. The Python API reads no config file.
 
-A value from the config file or a record gives way where one from a higher place leaves it no room: an aspect ratio and a number to `--upscale`, an aspect ratio to an `--image-size` in pixels (and such a size to an aspect ratio), and a format without transparency to `--transparent`. Two options given on the same command line that cannot be combined are an error, swept or not. For anything else, `--unset OPTION` leaves the option at its default for one command, and an error about a value the command line did not give says which file it came from.
+A value from the config file or a record gives way where one from a higher place leaves it no room: an aspect ratio and a number to `--upscale`, an aspect ratio to an `--image-size` in pixels (and such a size to an aspect ratio), and a format without transparency to `--transparent`. Two options given on the same command line that cannot be combined are an error, swept or not. For anything else, `--unset OPTION` leaves the option at its default for one command, and an error about a value the command line did not give says which file it came from. A value that does not suit its option is an error only if it is used: one that is replaced, gives way or is unset does no harm. The file itself always has to be readable and to set only what it can.
 
 ### Aspect ratios
 

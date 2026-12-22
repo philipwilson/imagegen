@@ -17,16 +17,14 @@ standard error.
 
 import argparse
 import os
-import signal
 import sys
-import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from dotenv import dotenv_values, find_dotenv
 
+from ._signals import ending_signals_interrupt
 from .arguments import UsageError, build_parser, parser_and_options
 from .errors import (
     GenerationError,
@@ -62,10 +60,6 @@ EXIT_FAILED = 1
 EXIT_USAGE = 2  # the same as argparse
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 _EXIT_SIGNALLED = 128  # plus the number of the signal
-# The signals that ask the process to end. Windows has no SIGHUP.
-_ENDING_SIGNALS = tuple(
-    getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)
-)
 # The prompt argument that stands for standard input.
 _STDIN = "-"
 # Reasons why a run was not sent.
@@ -150,7 +144,7 @@ def _print_path_in(output_dir: Path | str) -> Callable[[Path], None]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line (sys.argv if argv is None) and return the exit status."""
     arguments = sys.argv[1:] if argv is None else list(argv)
-    with _ending_signals_interrupt() as received:
+    with ending_signals_interrupt() as received:
         try:
             status = _run(arguments)
         except StandardOutputError as e:
@@ -161,38 +155,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KeyboardInterrupt:  # while reporting, for example
             status = EXIT_INTERRUPTED
     return _EXIT_SIGNALLED + received[0] if received else status
-
-
-@contextmanager
-def _ending_signals_interrupt() -> Iterator[list[int]]:
-    """Make a signal that asks the process to end act as Ctrl-C during the block.
-
-    Without this, the process would end at once, leaving its claims on names behind and
-    its outcome unreported. Yields a list, to which the signal's number is added. A
-    signal that is ignored stays so, because nohup relies on that.
-    """
-    received: list[int] = []
-
-    def interrupt(number: int, _frame: object) -> None:
-        # A closing terminal can send several. Another interrupt would cut short the
-        # cleaning up that the first one started.
-        if not received:
-            received.append(number)
-            raise KeyboardInterrupt
-
-    replaced = []
-    # Python lets only the main thread set handlers.
-    if threading.current_thread() is threading.main_thread():
-        replaced = [
-            number for number in _ENDING_SIGNALS if signal.getsignal(number) is signal.SIG_DFL
-        ]
-    for number in replaced:
-        signal.signal(number, interrupt)
-    try:
-        yield received
-    finally:
-        for number in replaced:
-            signal.signal(number, signal.SIG_DFL)
 
 
 def _run(arguments: Sequence[str]) -> int:
@@ -233,20 +195,19 @@ def _run(arguments: Sequence[str]) -> int:
             # Show how much will be requested before sending any of it.
             requests = sum(run.request.number for run in plan.runs)
             write_stdout(f"Sweep: {len(plan.runs)} runs, {format_count(requests, 'request')}")
-        with ExitStack() as stack:
-            stack.enter_context(library_log_sent_to(Console(progress=progress)))
+        with (
+            library_log_sent_to(Console(progress=progress)),
             # This prepares every run before the first is sent.
-            ready = stack.enter_context(
-                prepared(
-                    [(run.request, run.name) for run in plan.runs],
-                    plan.output_dir,
-                    sidecar=plan.sidecar,
-                    find_key=_api_key_from_file,
-                    # With --quiet, a path that cannot be printed ends the run,
-                    # because prepared() does not catch what on_saved raises.
-                    on_saved=_print_path_in(plan.output_dir) if quiet else None,
-                )
-            )
+            prepared(
+                [(run.request, run.name) for run in plan.runs],
+                plan.output_dir,
+                sidecar=plan.sidecar,
+                find_key=_api_key_from_file,
+                # With --quiet, a path that cannot be printed ends the run, because
+                # prepared() does not catch what on_saved raises.
+                on_saved=_print_path_in(plan.output_dir) if quiet else None,
+            ) as ready,
+        ):
             _send_each(plan.runs, ready, outcomes, progress=progress)
     except ImagegenError as e:
         # A mistake in the command, or missing credentials. No run was sent.
@@ -290,27 +251,24 @@ def _send_each(
             if run.swept:
                 write_stdout(f"Sweep {number}/{len(runs)}: {run.sweep}")
             write_stdout(summary(run.request))
-        cannot_write = False
         try:
-            outcome = RunOutcome(run, prepared_run.send())
-        except GenerationError as e:
-            outcome = RunOutcome(run, e.result, str(e))
-            cannot_write = isinstance(e, OutputError)
+            # One statement, so that an interrupt has almost no time to separate the two.
+            outcomes.append(RunOutcome(run, prepared_run.send()))
         except GenerationInterrupted as e:
             outcomes.append(RunOutcome(run, e.result, "Interrupted"))
             raise
-        # Record it before reporting it, which an interrupt could cut short.
-        outcomes.append(outcome)
-        if outcome.error is not None:
-            report_failure(outcome, progress)
-        if cannot_write:
-            unsent = _not_sent(runs[number:], _CANNOT_WRITE)
-            outcomes.extend(unsent)
-            if unsent:
-                write_stderr(
-                    f"{format_count(len(unsent), 'run')} after it not sent: {_CANNOT_WRITE}."
-                )
-            return
+        except GenerationError as e:
+            # Record it before reporting it, which an interrupt could cut short.
+            outcomes.append(RunOutcome(run, e.result, str(e)))
+            report_failure(outcomes[-1], progress)
+            if isinstance(e, OutputError):
+                unsent = _not_sent(runs[number:], _CANNOT_WRITE)
+                outcomes.extend(unsent)
+                if unsent:
+                    write_stderr(
+                        f"{format_count(len(unsent), 'run')} after it not sent: {_CANNOT_WRITE}."
+                    )
+                return
 
 
 def _status(outcomes: Sequence[RunOutcome], *, progress: bool) -> int:

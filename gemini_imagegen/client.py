@@ -336,14 +336,21 @@ def message_of(error: BaseException) -> str:
     """
     if isinstance(error, genai_errors.APIError):
         answered = _one_line(f"The API answered HTTP {error.code} {error.status or ''}")
-        # An answer that is not in Google's form, such as a proxy's, has no message.
-        message = _one_line(str(error.message or error.details or ""))
+        message = _one_line(str(error.message or ""))
+        if not message and not _is_googles(error.details):
+            # Such as a proxy's answer, which has nothing else to show.
+            message = _one_line(str(error.details or ""))
         if len(message) > _LONGEST_API_MESSAGE:  # a proxy's whole error page, for one
             message = f"{message[:_LONGEST_API_MESSAGE]}..."
         return f"{answered}: {message}" if message else answered
     if isinstance(error, google.auth.exceptions.GoogleAuthError) and error.args:
         return _one_line(str(error.args[0])) or type(error).__name__
     return str(error) or type(error).__name__
+
+
+def _is_googles(answer: object) -> bool:
+    """Return whether an error's answer has the layout of Google's APIs."""
+    return isinstance(answer, dict) and isinstance(answer.get("error"), dict)
 
 
 def _one_line(text: str) -> str:

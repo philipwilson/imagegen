@@ -24,7 +24,7 @@ from gemini_imagegen.output import (
     longest_expected_suffix,
 )
 from gemini_imagegen.records import image_entry, record_of, sidecar_bytes, sidecar_of, with_image
-from gemini_imagegen.reservation import reserved
+from gemini_imagegen.reservation import reserve
 from gemini_imagegen.translation import read_response
 
 
@@ -188,16 +188,14 @@ class RunFiles:
         started: datetime | None = None,
         on_saved: Callable[[Path], None] | None = None,
     ) -> None:
-        self._stack = ExitStack()
         self.responses: list[ResponseImages] = []
-        self.reservation = self._stack.enter_context(
-            reserved(
+        with ExitStack() as held:
+            self.reservation = reserve(
+                held,
                 directory,
                 timed_name(started) if name is None else name,
                 longest_expected_suffix(expected),
             )
-        )
-        with self._stack.pop_all() as held:
             self.writer = OutputFiles(
                 self.reservation, output_format, metadata or {}, record=record, on_saved=on_saved
             )

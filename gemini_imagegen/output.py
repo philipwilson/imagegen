@@ -13,6 +13,7 @@ from xml.etree import ElementTree
 from PIL import Image
 
 from ._images import UNREADABLE_IMAGE, in_png_mode, upright
+from ._signals import signals_held
 from .formats import (
     FALLBACK_FORMAT,
     OUTPUT_FORMATS,
@@ -369,15 +370,18 @@ class OutputFiles:
             except _NotAnImageError as e:
                 no_preview = str(e)
         self._count += 1
-        path = self._create(file.suffix, file.data)
-        progress.saved.append(
-            SavedImage(
-                path,
-                position=image.position,
-                converted=file.converted,
-                no_preview_reason=no_preview,
+        # Each file is written and recorded with signals held, so that what a run reports
+        # is what it saved.
+        with signals_held():
+            path = self._create(file.suffix, file.data)
+            progress.saved.append(
+                SavedImage(
+                    path,
+                    position=image.position,
+                    converted=file.converted,
+                    no_preview_reason=no_preview,
+                )
             )
-        )
         if self._record is not None:
             entry = image_entry(
                 name=self._file_name(file.suffix),
@@ -390,8 +394,10 @@ class OutputFiles:
                 if preview is None
                 else (self._file_name(preview.suffix), preview.data),
             )
-            sidecar = self._create(SIDECAR_SUFFIX, sidecar_bytes(with_image(self._record, entry)))
-            progress.saved[-1] = replace(progress.saved[-1], sidecar=sidecar)
+            record = sidecar_bytes(with_image(self._record, entry))
+            with signals_held():
+                sidecar = self._create(SIDECAR_SUFFIX, record)
+                progress.saved[-1] = replace(progress.saved[-1], sidecar=sidecar)
         self._announce(file.suffix)
         if progress.saved[-1].sidecar is not None:
             log.info("Recorded: %s", progress.saved[-1].sidecar)
@@ -399,12 +405,15 @@ class OutputFiles:
             if no_preview is not None:
                 log.warning("Skipped the preview of an SVG: %s.", no_preview)
             return
-        try:
-            written = self._create(preview.suffix, preview.data)
-        except WriteError as e:
-            progress.saved[-1] = replace(progress.saved[-1], no_preview_reason=_unwritten(e))
-            raise
-        progress.saved[-1] = replace(progress.saved[-1], preview=written, no_preview_reason=None)
+        with signals_held():
+            try:
+                written = self._create(preview.suffix, preview.data)
+            except WriteError as e:
+                progress.saved[-1] = replace(progress.saved[-1], no_preview_reason=_unwritten(e))
+                raise
+            progress.saved[-1] = replace(
+                progress.saved[-1], preview=written, no_preview_reason=None
+            )
         self._announce(preview.suffix, " (SVG preview)")
 
     def _file_name(self, suffix: str) -> str:

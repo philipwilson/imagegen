@@ -14,6 +14,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import ValidationError
 
+from ._signals import signals_held
 from .client import CLIENT_ERRORS, ApiKey, choose_client, closed_afterwards, message_of
 from .errors import (
     GenerationError,
@@ -35,7 +36,7 @@ from .output import (
 from .parts import input_part, mask_edit_parts, reading_once
 from .records import record_of
 from .request import ImageRequest
-from .reservation import reserved
+from .reservation import reserve
 from .result import GenerationResult, ResponseOutcome
 from .translation import ModelResponse, build_config, build_contents, read_response
 
@@ -49,8 +50,6 @@ _EXPECTED_FAILURES: tuple[type[Exception], ...] = (
     UnreadableResponseError,
     OSError,
 )
-# What ends a run early with a partial result to report.
-_STOPS: tuple[type[BaseException], ...] = (*_EXPECTED_FAILURES, KeyboardInterrupt)
 
 # Statuses to retry: 429 (sending too fast) and 503 (model overloaded). The codes
 # were checked against a local server (December 2026), because the live API cannot
@@ -119,6 +118,7 @@ def prepared(
     with ExitStack() as stack:
         if client is None:
             client = stack.enter_context(closed_afterwards(choose_client(find_key)))
+        names = stack.enter_context(ExitStack())
         ended = False
         sent: set[OutputFiles] = set()
 
@@ -133,24 +133,27 @@ def prepared(
             return _send(request, content, client, files)
 
         runs = []
-        for (request, name), content in zip(requests, contents, strict=True):
-            files = _output_files(stack, request, directory, name, sidecar, on_saved)
-            runs.append(PreparedRun(request, partial(send, request, content, files)))
         try:
+            for (request, name), content in zip(requests, contents, strict=True):
+                files = _output_files(names, request, directory, name, sidecar, on_saved)
+                runs.append(PreparedRun(request, partial(send, request, content, files)))
             yield tuple(runs)
         finally:
             ended = True
+            # An interrupt before this is held still leaves the names to stack.
+            with signals_held():
+                names.close()
 
 
 def _output_files(
-    stack: ExitStack,
+    names: ExitStack,
     request: ImageRequest,
     directory: Path,
     name: str | None,
     sidecar: bool,
     on_saved: Callable[[Path], None] | None,
 ) -> OutputFiles:
-    """Claim a name for the run's files until stack unwinds, and return their writer.
+    """Claim a name for the run's files until names unwinds, and return their writer.
 
     Raises RequestError if the directory cannot be written to, the name is too long,
     or the sidecar could not be written. Checking this before sending avoids paying
@@ -159,10 +162,11 @@ def _output_files(
     # An upscale is one request that returns an image for each input.
     expected = len(request.inputs) if request.upscale else request.number
     try:
-        reservation = stack.enter_context(
-            reserved(
-                directory, timed_name() if name is None else name, longest_expected_suffix(expected)
-            )
+        reservation = reserve(
+            names,
+            directory,
+            timed_name() if name is None else name,
+            longest_expected_suffix(expected),
         )
         return OutputFiles(
             reservation,
@@ -243,11 +247,16 @@ def _send(
                 )
             if outcome.no_image_reason is not None:
                 log.warning("Response%s held no image: %s.", label, outcome.no_image_reason)
-    except _STOPS as e:
-        if isinstance(e, KeyboardInterrupt):
-            raise GenerationInterrupted(result()) from e
-        failure = OutputError if isinstance(e, WriteError) else GenerationError
-        raise failure(message_of(e), result()) from e
+        # Here, so that an interrupt from now on is raised with the result too.
+        return result()
+    except KeyboardInterrupt as e:
+        raise GenerationInterrupted(result()) from e
+    except _EXPECTED_FAILURES as e:
+        try:
+            failure = OutputError if isinstance(e, WriteError) else GenerationError
+            raise failure(message_of(e), result()) from e
+        except KeyboardInterrupt as interrupt:
+            raise GenerationInterrupted(result()) from interrupt
     except Exception as e:
         # A bug, here or in the SDK. Add the files already saved to the traceback.
         # Read them from the history directly, because _outcome() may have failed.
@@ -255,7 +264,6 @@ def _send(
         if on_disk:
             e.add_note(f"Saved before this error: {', '.join(on_disk)}")
         raise
-    return result()
 
 
 @dataclass(frozen=True)

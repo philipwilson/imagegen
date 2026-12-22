@@ -85,7 +85,8 @@
 - A service account's credentials ask for the Google Cloud scope that Vertex AI needs. They asked for none.
 - An SVG whose preview could not be saved says so, with the reason: `no_preview_reason` in `--json` and on `SavedImage`. Only a warning did, and not if the disk was full or the run was interrupted.
 - A command ended by `SIGTERM`, or by its terminal closing, stops as an interrupted one does: it reports what it saved and gives up the name it held. It left `.<name>.claimed` in the output directory, so later runs of that name got a suffix. The status is 143 or 129.
-- `--like` and `gemini-imageinfo` find nothing recorded in a PNG that another program made. They took any prompt it held, such as a ComfyUI workflow, for one of this tool's.
+- An interrupt that comes just as a file is written, or just as a run ends, no longer leaves files out of the report. One that comes just as a name is claimed no longer leaves the claim behind.
+- `--like` and `gemini-imageinfo` find nothing recorded in a PNG from another program, such as ComfyUI, unless it names a Gemini or Imagen model as this tool's do. They took any prompt it held for one of this tool's.
 - A sidecar or a config file that is nested too deeply to read is reported as unusable, and `gemini-imageinfo` prints an escape for a character that the terminal cannot show. Both gave a traceback.
 - An API error is shown as its status and message (`The API answered HTTP 400 INVALID_ARGUMENT: API key not valid.`), without the raw answer around them. In Python, the whole answer is still on the error's `__cause__`.
 

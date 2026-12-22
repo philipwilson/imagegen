@@ -337,7 +337,7 @@ def _optional_number(value: object, name: str) -> float | None:
     if value is None:
         return None
     if not isinstance(value, (int, float)) or isinstance(value, bool):
-        raise RequestError(f"{name} must be a number, not {value!r}", (name,))
+        raise RequestError(f"{name} must be a number, not {type(value).__name__}", (name,))
     return value
 
 

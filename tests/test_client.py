@@ -65,6 +65,10 @@ def test_client_errors_cover_whichever_transport_the_sdk_has():
         ),
         (errors.ClientError(404, {"detail": "no such path"}), "{'detail': 'no such path'}"),
         (
+            errors.ClientError(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT"}}),
+            "The API answered HTTP 400 INVALID_ARGUMENT",
+        ),
+        (
             errors.ClientError(
                 400, {"error": {"message": "\x1b[2Jcaf\N{COMBINING ACUTE ACCENT}\0"}}
             ),

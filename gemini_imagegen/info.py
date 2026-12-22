@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .errors import RequestError
 from .records import RecordedImage, read_record
+from .reporting import write_stderr
 
 __all__ = ["main"]
 
@@ -82,5 +83,5 @@ def _format_value(value: object) -> str:
 
 def _unusable(message: str) -> int:
     """Print the error for a file that cannot be shown, and return the exit status."""
-    print(f"Error: {message}", file=sys.stderr)
+    write_stderr(f"Error: {message}")
     return 2

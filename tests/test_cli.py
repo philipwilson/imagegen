@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 import google.auth
 import pytest
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
@@ -40,8 +40,11 @@ from gemini_imagegen import (
     settings,
 )
 from gemini_imagegen import generate as generate_images
+from gemini_imagegen._signals import ENDING_SIGNALS
 from gemini_imagegen.inputs import ImageFile, YouTubeVideo
+from gemini_imagegen.output import OutputFiles
 from gemini_imagegen.records import record_of
+from gemini_imagegen.reservation import Reservation
 from tests.helpers import (
     fake_client,
     image_part,
@@ -52,6 +55,7 @@ from tests.helpers import (
     refuse_to_create,
     response,
     save_with_sidecar,
+    svg_part,
     text_moved_after_pixels,
 )
 
@@ -509,6 +513,15 @@ def test_info_shows_a_recorded_value_that_could_not_be_used(tmp_path, capsys):
     assert capsys.readouterr().out.endswith("\ntemperature: warm\n")
 
 
+@pytest.mark.parametrize("stream", [None, "closed"])
+def test_info_keeps_its_errors_off_standard_output(tmp_path, capsys, monkeypatch, stream):
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, "stderr", closed if stream else None)
+    assert info.main([str(tmp_path / "nope.png")]) == 2
+    assert capsys.readouterr().out == ""
+
+
 def test_info_does_without_standard_output(tmp_path, monkeypatch):
     image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
     monkeypatch.setattr(sys, "stdout", None)
@@ -584,13 +597,20 @@ def test_json_says_what_an_interrupted_run_had_saved(fake_api, tmp_path, capsys)
 
 
 @pytest.fixture
-def signalled(monkeypatch):
+def default_signals():
+    """Give the ending signals their default effect, even if pytest was started without it."""
+    inherited = {number: signal.signal(number, signal.SIG_DFL) for number in ENDING_SIGNALS}
+    yield
+    for number, handler in inherited.items():
+        signal.signal(number, handler)
+
+
+@pytest.fixture
+def signalled(monkeypatch, default_signals):  # noqa: ARG001 -- used for its effect
     """Return a function that makes the run send the process these signals, in turn.
 
-    Each arrives while a request is being answered. The signals have their default effect
-    at first, even if pytest was started with one ignored.
+    Each arrives while a request is being answered.
     """
-    inherited = {number: signal.signal(number, signal.SIG_DFL) for number in cli._ENDING_SIGNALS}
 
     def signalled(*numbers):
         client, _ = fake_client()
@@ -603,12 +623,10 @@ def signalled(monkeypatch):
         client.models.generate_content = generate_content
         monkeypatch.setattr(execution, "choose_client", lambda _find_key: client)
 
-    yield signalled
-    for number, handler in inherited.items():
-        signal.signal(number, handler)
+    return signalled
 
 
-@pytest.mark.parametrize("ending", cli._ENDING_SIGNALS)
+@pytest.mark.parametrize("ending", ENDING_SIGNALS)
 def test_a_command_told_to_end_cleans_up_and_reports_first(signalled, tmp_path, capsys, ending):
     signalled(ending)
     argv = ["A cat", "--json", "--name", "cat", "-o", str(tmp_path)]
@@ -620,8 +638,20 @@ def test_a_command_told_to_end_cleans_up_and_reports_first(signalled, tmp_path, 
     assert signal.getsignal(ending) is signal.SIG_DFL
 
 
-def test_a_second_signal_does_not_cut_the_cleaning_up_short(signalled, tmp_path, monkeypatch):
-    signalled(signal.SIGTERM)
+@pytest.mark.parametrize(
+    ("earlier", "taken"),
+    [
+        ((), False),
+        ((signal.SIGTERM,), False),
+        ((), True),  # the claim is given up at once, for one on another name
+    ],
+)
+def test_a_signal_does_not_cut_the_cleaning_up_short(
+    signalled, tmp_path, monkeypatch, earlier, taken
+):
+    signalled(*earlier)
+    if taken:
+        (tmp_path / "cat_1.jpg").touch()
     real_unlink = Path.unlink
 
     def unlink(path, *args, **kwargs):
@@ -631,7 +661,99 @@ def test_a_second_signal_does_not_cut_the_cleaning_up_short(signalled, tmp_path,
 
     monkeypatch.setattr(Path, "unlink", unlink)
     assert run(["A cat", "--name", "cat", "-o", str(tmp_path)]) == 128 + signal.SIGTERM
+    assert not (tmp_path / ".cat.claimed").exists()
+
+
+@pytest.fixture
+def signal_after(monkeypatch, default_signals):  # noqa: ARG001 -- used for its effect
+    """Return a function that makes another one send a signal, once, as it returns."""
+
+    def signal_after(owner, name, number, *, when=lambda *_args: True):
+        real = getattr(owner, name)
+        sent: list[int] = []
+
+        def then_signal(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if not sent and when(*args):
+                sent.append(number)
+                signal.raise_signal(number)
+            return result
+
+        monkeypatch.setattr(owner, name, then_signal)
+
+    return signal_after
+
+
+INTERRUPTS = [signal.SIGINT, *ENDING_SIGNALS]
+
+
+@pytest.mark.parametrize("number", INTERRUPTS)
+@pytest.mark.parametrize(
+    ("owner", "name", "when"),
+    [
+        (Path, "open", lambda path, *_args: path.name == ".cat.claimed"),
+        (Path, "open", lambda path, *_args: path.name == ".cat_1.jso"),
+        (Reservation, "claim", lambda _reservation: True),
+        (execution, "reserve", lambda *_args: True),
+    ],
+)
+def test_a_signal_as_a_name_is_claimed_leaves_it_free(
+    fake_api, signal_after, tmp_path, number, owner, name, when
+):
+    calls = fake_api()
+    signal_after(owner, name, number, when=when)
+    argv = ["A cat", "--name", "cat", "-o", str(tmp_path)]
+    assert run(argv) == 128 + number
+    assert calls == []
     assert list(tmp_path.iterdir()) == []
+    assert run(argv) == 0
+    assert [path.name for path in tmp_path.iterdir()] == ["cat_1.jpg"]
+
+
+def assert_reported_as_saved(document, directory):
+    """Assert that a --json document lists the files in directory and explains the rest."""
+    images = [
+        image
+        for ran in document["runs"]
+        for answer in ran["responses"]
+        for image in answer["images"]
+    ]
+    reported = {image[key] for image in images for key in ("path", "sidecar", "preview")}
+    assert reported - {None} == {str(path) for path in directory.iterdir()}
+    for image in images:
+        assert (image["preview"] is None) == (image["no_preview_reason"] is not None)
+
+
+@pytest.mark.parametrize("number", INTERRUPTS)
+@pytest.mark.parametrize("suffix", [".svg", ".json", ".png"])
+def test_a_file_written_as_a_signal_arrives_is_reported(
+    fake_api, signal_after, tmp_path, capsys, number, suffix
+):
+    fake_api([response(svg_part(), image_part())])
+    signal_after(
+        OutputFiles, "_create", number, when=lambda _files, written, _data: written == suffix
+    )
+    argv = ["A cat", "--svg", "--sidecar", "--json", "--name", "cat", "-o", str(tmp_path)]
+    assert run(argv) == 128 + number
+    document = json.loads(capsys.readouterr().out)
+    assert (tmp_path / f"cat_1{suffix}").exists()
+    assert document["runs"][0]["responses"][0]["unsaved"] == []
+    assert_reported_as_saved(document, tmp_path)
+
+
+@pytest.mark.parametrize("answers", [1, 2])
+def test_a_signal_as_a_run_ends_does_not_lose_its_result(
+    fake_api, signal_after, tmp_path, capsys, answers
+):
+    # With one answer, the second request fails after an image was saved.
+    refusal = errors.ClientError(400, {"error": {"message": "no"}})
+    fake_api([*[response(svg_part(), image_part())] * answers, refusal])
+    signal_after(execution, "_finalise_outcome", signal.SIGTERM)
+    argv = ["A cat", "--svg", "-n", "2", "--json", "--name", "cat", "-o", str(tmp_path)]
+    assert run(argv) == 128 + signal.SIGTERM
+    document = json.loads(capsys.readouterr().out)
+    assert document["runs"][0]["requests"] == 2
+    assert_reported_as_saved(document, tmp_path)
 
 
 def test_a_signal_that_is_ignored_stays_ignored(signalled, tmp_path):
@@ -858,8 +980,11 @@ def test_the_config_file_can_be_named_by_the_environment(generate, tmp_path, mon
         ("model = " + "[" * 5000 + "]" * 5000, "Cannot read the config file"),
         ("output-dir = 3", "Cannot use the output directory: it must be a path, not int"),
         ('output-dir = "~nobody-by-this-name/a"', "Cannot use the output directory: "),
-        ('sidecar = "yes"', "sidecar must be true or false, not 'yes'"),
+        ('sidecar = "yes"', "sidecar must be true or false, not str"),
         ("model = 3", "model must be a string, not int"),
+        # Newer releases of Python refuse a key of more than 1000 parts themselves.
+        (f"sidecar{'.a' * 900} = 1", "sidecar must be true or false, not dict"),
+        (f"temperature{'.a' * 900} = 1", "temperature must be a number, not dict"),
     ],
 )
 def test_a_config_file_that_cannot_be_used_is_a_usage_error(
@@ -2123,8 +2248,7 @@ def test_a_recorded_temperature_that_is_no_number_is_a_usage_error_where_it_is_u
     image = png_with_text(tmp_path / "saved.png", **text)
     assert run(["--like", str(image)]) == cli.EXIT_USAGE
     assert (
-        "temperature must be a number, not 'warm'\n"
-        f"  --temperature comes from the record of {image}\n"
+        f"temperature must be a number, not str\n  --temperature comes from the record of {image}\n"
     ) in capsys.readouterr().err
     generate.assert_not_called()
 

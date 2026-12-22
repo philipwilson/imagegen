@@ -83,6 +83,11 @@
 - A Google Cloud credentials file that is missing, that cannot be read or that Google's library cannot load is reported as that. The message was "No credentials found", or a traceback. An access token, a quota project or scopes that could not be sent are now found before the output directory is created; they gave a traceback, or an error that showed the token.
 - `GOOGLE_GENAI_USE_ENTERPRISE`, the newer name in Google's SDK for `GOOGLE_GENAI_USE_VERTEXAI`, means the same here: Application Default Credentials are used. With an API key set, it used to send that key to Vertex AI.
 - A service account's credentials ask for the Google Cloud scope that Vertex AI needs. They asked for none.
+- An SVG whose preview could not be saved says so, with the reason: `no_preview_reason` in `--json` and on `SavedImage`. Only a warning did, and not if the disk was full or the run was interrupted.
+- A command ended by `SIGTERM`, or by its terminal closing, stops as an interrupted one does: it reports what it saved and gives up the name it held. It left `.<name>.claimed` in the output directory, so later runs of that name got a suffix. The status is 143 or 129.
+- `--like` and `gemini-imageinfo` find nothing recorded in a PNG that another program made. They took any prompt it held, such as a ComfyUI workflow, for one of this tool's.
+- A sidecar or a config file that is nested too deeply to read is reported as unusable, and `gemini-imageinfo` prints an escape for a character that the terminal cannot show. Both gave a traceback.
+- An API error is shown as its status and message (`The API answered HTTP 400 INVALID_ARGUMENT: API key not valid.`), without the raw answer around them. In Python, the whole answer is still on the error's `__cause__`.
 
 ## 0.2.0 (2026-12-20)
 

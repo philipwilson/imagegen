@@ -187,9 +187,18 @@ def test_text_that_is_not_this_packages_is_left_out(tmp_path):
     image = tmp_path / "saved.png"
     pnginfo = PngInfo()
     pnginfo.add_text("prompt", "A cat")
+    pnginfo.add_text("model", "gemini-nano-banana-3")
     pnginfo.add_text("Software", "something else")
     Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
-    assert read_record(image).entries == {"prompt": "A cat"}
+    assert read_record(image).entries.keys() == {"prompt", "model"}
+
+
+# Other programs store a prompt under the same key, ComfyUI among them.
+@pytest.mark.parametrize("text", [{}, {"model": "another-model"}, {"temperature": "0.5"}])
+def test_a_png_from_another_program_records_nothing(tmp_path, text):
+    image = png_with_text(tmp_path / "saved.png", prompt='{"3": {}}', workflow="{}", **text)
+    assert read_record(image).entries == {}
+    assert read_record(text_moved_after_pixels(image)).entries == {}
 
 
 def test_an_image_that_records_nothing_has_an_empty_record(tmp_path):
@@ -209,9 +218,21 @@ def test_a_model_that_has_gone_is_passed_on_by_the_id_recorded(tmp_path):
         request_from(read_record(image).options)
 
 
+def test_a_png_from_the_first_versions_is_read_whichever_model_made_it(tmp_path):
+    # Commit 09eddb3 had these models, and wrote text with no version.
+    image = png_with_text(
+        tmp_path / "saved.png",
+        prompt="A cat",
+        model="imagen-4.0-ultra-generate-001",
+        aspect_ratio="1:1",
+    )
+    assert read_record(image).options["prompt"] == "A cat"
+
+
 def test_a_recorded_temperature_that_is_no_number_is_kept_to_be_checked_later(tmp_path):
     image = tmp_path / "saved.png"
     pnginfo = PngInfo()
+    pnginfo.add_text("model", "gemini-nano-banana-3")
     pnginfo.add_text("temperature", "warm")
     Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
     # The value is only checked if it is used, because it may be replaced.
@@ -582,7 +603,9 @@ def test_an_older_png_cannot_say_what_was_left_alone(tmp_path):
         "svg",
         "upscale",
     }
-    named = png_with_text(tmp_path / "named.png", prompt="A cat", temperature="0.5")
+    named = png_with_text(
+        tmp_path / "named.png", prompt="A cat", model="gemini-nano-banana-3", temperature="0.5"
+    )
     assert "temperature" not in read_record(named).unrecorded_options
 
 
@@ -611,7 +634,13 @@ def test_text_after_the_pixels_says_what_files_the_request_had(tmp_path):
         tmp_path / "saved.png", prompt="A hat", model="gemini-nano-banana-3", inputs="1"
     )
     assert read_record(text_moved_after_pixels(image, "inputs")).lacks == ("inputs",)
-    masked = png_with_text(tmp_path / "masked.png", prompt="A hat", inputs="1", mask_edit="true")
+    masked = png_with_text(
+        tmp_path / "masked.png",
+        prompt="A hat",
+        model="gemini-nano-banana-3",
+        inputs="1",
+        mask_edit="true",
+    )
     assert read_record(text_moved_after_pixels(masked)).lacks == ("inputs", "mask")
 
 
@@ -622,21 +651,22 @@ def test_a_later_version_after_the_pixels_is_not_guessed_at_either(tmp_path):
 
 
 def test_what_follows_the_end_of_a_png_is_not_its_text(tmp_path, monkeypatch):
-    image = png_with_text(tmp_path / "saved.png", prompt="A cat")
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
     with image.open("ab") as file:
         file.write(b"\0\0\0\x08tEXtprompt\0B\0\0\0\0")
     # PngImageFile.text decodes the pixels, which should not be necessary here.
     monkeypatch.setattr(PngImageFile, "text", property(lambda _: pytest.fail("decoded")))
-    assert read_record(image).entries == {"prompt": "A cat"}
+    assert read_record(image).entries["prompt"] == "A cat"
 
 
 def test_a_png_entry_that_is_not_text_is_not_read_as_text(tmp_path):
     image = tmp_path / "saved.png"
     pnginfo = PngInfo()
     pnginfo.add_text("prompt", "A cat")
+    pnginfo.add_text("model", "gemini-nano-banana-3")
     # Pillow stores the background colour under a key that a record also uses.
     Image.new("P", (4, 4)).save(image, pnginfo=pnginfo, background=0)
-    assert read_record(image).entries == {"prompt": "A cat"}
+    assert read_record(image).entries.keys() == {"prompt", "model"}
 
 
 @pytest.mark.parametrize(
@@ -665,7 +695,13 @@ def test_version_two_text_that_no_request_writes_is_refused(tmp_path, text, faul
 
 
 def test_text_with_no_version_is_read_for_what_it_has(tmp_path):
-    image = png_with_text(tmp_path / "saved.png", prompt="A cat", google_search="tru", inputs="0")
+    image = png_with_text(
+        tmp_path / "saved.png",
+        prompt="A cat",
+        model="gemini-nano-banana-3",
+        google_search="tru",
+        inputs="0",
+    )
     record = read_record(image)
     assert "google_search" not in record.options
     assert record.lacks == ("inputs",)
@@ -676,3 +712,18 @@ def test_an_upscale_of_version_two_has_no_prompt(tmp_path):
     record = read_record(in_a_png(upscale, tmp_path / "saved.png"))
     assert record.options["upscale"] is True
     assert record.lacks == ("inputs",)
+
+
+# Python can parse the first, but not print it. It cannot parse the second.
+@pytest.mark.parametrize("levels", [3_000, 200_000])
+@pytest.mark.parametrize("key", ["prompt", "version", "inputs", "image"])
+def test_a_sidecar_that_is_nested_too_deeply_is_refused(tmp_path, key, levels):
+    nested = "[" * levels + "]" * levels
+    text = json.dumps({**record_of(ImageRequest("A cat")), key: "HERE"})
+    sidecar = tmp_path / "saved.json"
+    sidecar.write_text(text.replace('"HERE"', nested), encoding="utf-8")
+    # The text of the image must not be used in its place.
+    image = in_a_png(ImageRequest("from the image"), tmp_path / "saved.png")
+    for path in (sidecar, image):
+        with pytest.raises(RequestError, match=r"saved\.json: it is nested too deeply"):
+            read_record(path)

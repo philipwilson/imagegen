@@ -6,8 +6,10 @@ import logging
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -488,18 +490,39 @@ def test_info_prints_the_embedded_options(tmp_path, capsys):
     img_path = tmp_path / "meta.png"
     meta = PngInfo()
     meta.add_text("prompt", "a teapot")
+    meta.add_text("model", "gemini-nano-banana-3")
     meta.add_text("image_size", "4K")
     meta.add_text("Software", "another program's entry")
     Image.new("RGB", (4, 4), "white").save(img_path, pnginfo=meta, dpi=(72, 72))
 
     assert info.main([str(img_path)]) == 0
-    assert capsys.readouterr().out == "prompt: a teapot\nimage_size: 4K\n"
+    assert capsys.readouterr().out == (
+        "prompt: a teapot\nmodel: gemini-nano-banana-3\nimage_size: 4K\n"
+    )
 
 
 def test_info_shows_a_recorded_value_that_could_not_be_used(tmp_path, capsys):
-    image = png_with_text(tmp_path / "saved.png", prompt="a teapot", temperature="warm")
+    image = png_with_text(
+        tmp_path / "saved.png", prompt="a teapot", model="gemini-nano-banana-3", temperature="warm"
+    )
     assert info.main([str(image)]) == 0
-    assert capsys.readouterr().out == "prompt: a teapot\ntemperature: warm\n"
+    assert capsys.readouterr().out.endswith("\ntemperature: warm\n")
+
+
+def test_info_does_without_standard_output(tmp_path, monkeypatch):
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
+    monkeypatch.setattr(sys, "stdout", None)
+    assert info.main([str(image)]) == 0
+
+
+def test_info_escapes_what_the_terminal_cannot_show(tmp_path, monkeypatch):
+    prompt = "caf\N{LATIN SMALL LETTER E WITH ACUTE} \N{GRINNING FACE}"
+    image = png_with_text(tmp_path / "saved.png", prompt=prompt, model="gemini-nano-banana-3")
+    output = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(output, encoding="ascii"))
+    assert info.main([str(image)]) == 0
+    sys.stdout.flush()
+    assert output.getvalue().splitlines()[0] == rb"prompt: caf\xe9 \U0001f600"
 
 
 def test_info_on_an_image_without_metadata(tmp_path, capsys):
@@ -560,6 +583,135 @@ def test_json_says_what_an_interrupted_run_had_saved(fake_api, tmp_path, capsys)
     assert document["error"] == document["runs"][0]["error"] == "Interrupted"
 
 
+@pytest.fixture
+def signalled(monkeypatch):
+    """Return a function that makes the run send the process these signals, in turn.
+
+    Each arrives while a request is being answered. The signals have their default effect
+    at first, even if pytest was started with one ignored.
+    """
+    inherited = {number: signal.signal(number, signal.SIG_DFL) for number in cli._ENDING_SIGNALS}
+
+    def signalled(*numbers):
+        client, _ = fake_client()
+
+        def generate_content(**_request):
+            for number in numbers:
+                signal.raise_signal(number)
+            return response(image_part())
+
+        client.models.generate_content = generate_content
+        monkeypatch.setattr(execution, "choose_client", lambda _find_key: client)
+
+    yield signalled
+    for number, handler in inherited.items():
+        signal.signal(number, handler)
+
+
+@pytest.mark.parametrize("ending", cli._ENDING_SIGNALS)
+def test_a_command_told_to_end_cleans_up_and_reports_first(signalled, tmp_path, capsys, ending):
+    signalled(ending)
+    argv = ["A cat", "--json", "--name", "cat", "-o", str(tmp_path)]
+    assert run(argv) == 128 + ending
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"] == "Interrupted"
+    assert "Interrupted." in err
+    assert list(tmp_path.iterdir()) == []  # the claim on the name is gone
+    assert signal.getsignal(ending) is signal.SIG_DFL
+
+
+def test_a_second_signal_does_not_cut_the_cleaning_up_short(signalled, tmp_path, monkeypatch):
+    signalled(signal.SIGTERM)
+    real_unlink = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path.name == ".cat.claimed":
+            signal.raise_signal(signal.SIGTERM)
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert run(["A cat", "--name", "cat", "-o", str(tmp_path)]) == 128 + signal.SIGTERM
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_signal_that_is_ignored_stays_ignored(signalled, tmp_path):
+    # As SIGHUP is under nohup, which keeps a command going after its terminal has closed.
+    signalled(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    assert run(["A cat", "-o", str(tmp_path)]) == 0
+
+
+def test_the_command_runs_in_a_thread_that_cannot_handle_signals(fake_api, tmp_path):
+    fake_api()
+    statuses = []
+    argv = ["A cat", "-o", str(tmp_path)]
+    thread = threading.Thread(target=lambda: statuses.append(run(argv)))
+    thread.start()
+    thread.join()
+    assert statuses == [0]
+
+
+@contextmanager
+def closed_terminal():
+    """Yield a stream that cannot be written to, as after its terminal has closed.
+
+    Flushes it at the end, as Python does at exit, where a failure would change the
+    status.
+    """
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "w") as stream:
+        yield stream
+        stream.flush()
+
+
+def test_an_interrupted_command_prints_its_document_without_a_terminal(
+    fake_api, tmp_path, capsys, monkeypatch
+):
+    fake_api([KeyboardInterrupt()])
+    with closed_terminal() as stderr:
+        monkeypatch.setattr(sys, "stderr", stderr)
+        assert run(["A cat", "--json", "-o", str(tmp_path)]) == cli.EXIT_INTERRUPTED
+    assert json.loads(capsys.readouterr().out)["error"] == "Interrupted"
+
+
+def test_so_does_one_interrupted_while_reading_its_prompt(capsys, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", Mock(read=Mock(side_effect=KeyboardInterrupt)))
+    with closed_terminal() as stderr:
+        monkeypatch.setattr(sys, "stderr", stderr)
+        assert run(["-", "--json"]) == cli.EXIT_INTERRUPTED
+    assert json.loads(capsys.readouterr().out)["error"] == "Interrupted"
+
+
+@pytest.mark.parametrize("stream", [None, "closed"])
+def test_without_standard_error_the_document_is_still_all_there_is(
+    fake_api, tmp_path, capsys, monkeypatch, stream
+):
+    fake_api([KeyboardInterrupt()])
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, "stderr", closed if stream else None)
+    assert run(["A cat", "--json", "-o", str(tmp_path)]) == cli.EXIT_INTERRUPTED
+    assert json.loads(capsys.readouterr().out)["error"] == "Interrupted"
+    assert run(["A cat", "--json", "--nonsense"]) == cli.EXIT_USAGE
+    assert "--nonsense" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_the_status_names_the_signal_when_nothing_can_be_printed(signalled, tmp_path, monkeypatch):
+    signalled(signal.SIGTERM)
+    with closed_terminal() as stdout, closed_terminal() as stderr:
+        monkeypatch.setattr(sys, "stdout", stdout)
+        monkeypatch.setattr(sys, "stderr", stderr)
+        assert run(["A cat", "--json", "-o", str(tmp_path)]) == 128 + signal.SIGTERM
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_interrupt_while_reporting_ends_the_command_quietly(fake_api, tmp_path, monkeypatch):
+    fake_api()
+    monkeypatch.setattr(cli, "_status", Mock(side_effect=KeyboardInterrupt))
+    assert run(["A cat", "-o", str(tmp_path)]) == cli.EXIT_INTERRUPTED
+
+
 def test_quiet_still_warns_and_reports_errors(fake_api, tmp_path, capsys):
     fake_api([response(), GenerationError("unused")])
     assert run(["A cat", "-q", "-o", str(tmp_path)]) == cli.EXIT_FAILED
@@ -590,6 +742,7 @@ def test_json_prints_one_document(fake_api, tmp_path, capsys):
                             {
                                 "path": str(saved),
                                 "preview": None,
+                                "no_preview_reason": None,
                                 "sidecar": None,
                                 "position": 1,
                                 "source": None,
@@ -702,6 +855,7 @@ def test_the_config_file_can_be_named_by_the_environment(generate, tmp_path, mon
     [
         ('prompt = "A cat"', "Unknown setting 'prompt' in the config file"),
         ("model = ", "Cannot read the config file"),
+        ("model = " + "[" * 5000 + "]" * 5000, "Cannot read the config file"),
         ("output-dir = 3", "Cannot use the output directory: it must be a path, not int"),
         ('output-dir = "~nobody-by-this-name/a"', "Cannot use the output directory: "),
         ('sidecar = "yes"', "sidecar must be true or false, not 'yes'"),
@@ -1001,6 +1155,7 @@ def test_like_will_not_repeat_a_mask_edit_without_its_files(generate, tmp_path, 
     image = tmp_path / "edited.png"
     pnginfo = PngInfo()
     pnginfo.add_text("prompt", "Add a balloon")
+    pnginfo.add_text("model", "gemini-nano-banana-3")
     pnginfo.add_text("mask_edit", "true")
     Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
     assert run(["--like", str(image)]) == cli.EXIT_USAGE
@@ -1329,6 +1484,7 @@ def test_unset_leaves_out_the_mask_a_png_says_there_was(generate, tmp_path):
     image = tmp_path / "edited.png"
     pnginfo = PngInfo()
     pnginfo.add_text("prompt", "Add a balloon")
+    pnginfo.add_text("model", "gemini-nano-banana-3")
     pnginfo.add_text("mask_edit", "true")
     Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
     assert run(["--like", str(image), "-i", "photo.jpg", "--unset", "mask"]) == 0
@@ -1851,7 +2007,7 @@ def test_like_an_older_png_says_nothing_of_an_option_that_is_swept(
     generate, tmp_path, config_home, capsys
 ):
     _standing(config_home, "temperature = 1.5\n")
-    image = png_with_text(tmp_path / "saved.png", prompt="A cat")
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
     assert run(["--like", str(image), "--sweep", "temperature=0.1,0.9"]) == 0
     assert generate.call_count == 2
     assert "does not say whether" not in capsys.readouterr().err
@@ -1900,7 +2056,7 @@ def test_like_an_older_png_says_nothing_of_a_value_no_run_of_a_sweep_uses(
     generate, tmp_path, config_home, capsys
 ):
     _standing(config_home, 'image-size = "1024x1024"\ntemperature = 1.5\n')
-    image = png_with_text(tmp_path / "saved.png", prompt="A cat")
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
     assert run(["--like", str(image), "--sweep", "aspect=1:1,16:9"]) == 0
     assert [call.args[0].image_size for call in generate.call_args_list] == [None, None]
     err = capsys.readouterr().err

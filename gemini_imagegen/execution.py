@@ -14,7 +14,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import ValidationError
 
-from .client import CLIENT_ERRORS, ApiKey, choose_client, closed_afterwards
+from .client import CLIENT_ERRORS, ApiKey, choose_client, closed_afterwards, message_of
 from .errors import (
     GenerationError,
     GenerationInterrupted,
@@ -247,8 +247,7 @@ def _send(
         if isinstance(e, KeyboardInterrupt):
             raise GenerationInterrupted(result()) from e
         failure = OutputError if isinstance(e, WriteError) else GenerationError
-        # Some failures, such as a network timeout, have no message.
-        raise failure(str(e) or type(e).__name__, result()) from e
+        raise failure(message_of(e), result()) from e
     except Exception as e:
         # A bug, here or in the SDK. Add the files already saved to the traceback.
         # Read them from the history directly, because _outcome() may have failed.

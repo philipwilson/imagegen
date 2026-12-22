@@ -23,7 +23,9 @@ class SavedImage:
 
     Attributes:
         path: The image file.
-        preview: The raster preview of an SVG, if there was one.
+        preview: The raster preview of an SVG, if one was saved.
+        no_preview_reason: Why a preview that was returned was not saved, for display.
+            None if it was saved, or if there was none.
         sidecar: The JSON record beside the image, if one was written.
         position: Position among the images in the response, from 1. Missing
             positions belong to images in ResponseOutcome.unsaved.
@@ -42,6 +44,7 @@ class SavedImage:
     position: int = 1
     source: Path | None = None
     converted: bool = False
+    no_preview_reason: str | None = None
 
     @property
     def files(self) -> tuple[Path, ...]:

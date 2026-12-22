@@ -413,7 +413,8 @@ def _config(standing: Mapping[str, Option]) -> Layer:
         return Layer({})
     try:
         written = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:  # ValueError: not UTF-8, or not TOML
+    except (OSError, ValueError, RecursionError) as e:
+        # ValueError: not UTF-8, or not TOML. RecursionError: nested too deeply.
         raise RequestError(f"Cannot read the config file {path}: {e}") from e
     config: dict[str, object] = {}
     for key, value in written.items():

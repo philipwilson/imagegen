@@ -267,8 +267,9 @@ def test_each_request_of_a_run_has_its_own_three_attempts(tmp_path, fake_api, wa
 
 def test_any_other_refusal_is_not_sent_again(tmp_path, fake_api, waits):
     calls = fake_api([errors.ClientError(400, {"error": {"message": "bad request"}})])
-    with pytest.raises(GenerationError, match="bad request"):
+    with pytest.raises(GenerationError) as exc:
         generate(ImageRequest("a cat"), tmp_path)
+    assert str(exc.value) == "The API answered HTTP 400: bad request"
     assert len(calls) == 1
     assert waits == []
 

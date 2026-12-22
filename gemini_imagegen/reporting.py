@@ -2,11 +2,13 @@
 
 import json
 import logging
+import os
 import sys
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from .inputs import location_of
 from .request import ImageRequest
@@ -17,6 +19,7 @@ __all__ = [
     "Console",
     "RunOutcome",
     "StandardOutputError",
+    "discard",
     "document",
     "format_count",
     "library_log_sent_to",
@@ -24,6 +27,7 @@ __all__ = [
     "report_failure",
     "require_stdout",
     "summary",
+    "write_stderr",
     "write_stdout",
 ]
 
@@ -76,6 +80,31 @@ def write_stdout(line: object) -> None:
         raise StandardOutputError(f"Cannot write to standard output: {e}") from e
 
 
+def write_stderr(line: str) -> None:
+    """Print a line to standard error, or nowhere if it cannot be written to.
+
+    There is no place left to report that. It happens when the terminal has closed,
+    which is no reason to lose the command's outcome.
+    """
+    if sys.stderr is None:  # print() would write to standard output
+        return
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):  # ValueError: it is closed
+        discard(sys.stderr)
+
+
+def discard(stream: TextIO) -> None:
+    """Redirect stream to os.devnull, so that flushing it at exit cannot fail."""
+    # ValueError: it is closed or not a real file. AttributeError: it has no descriptor.
+    with suppress(OSError, ValueError, AttributeError):
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(nowhere, stream.fileno())
+        finally:
+            os.close(nowhere)
+
+
 class Console(logging.Handler):
     """Prints log records: warnings to stderr and, if wanted, progress to stdout."""
 
@@ -85,7 +114,7 @@ class Console(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.levelno >= logging.WARNING:
-            print(f"Warning: {record.getMessage()}", file=sys.stderr)
+            write_stderr(f"Warning: {record.getMessage()}")
         elif self._progress:
             write_stdout(record.getMessage())
 
@@ -180,6 +209,7 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
                             {
                                 "path": str(image.path),
                                 "preview": shown(image.preview),
+                                "no_preview_reason": image.no_preview_reason,
                                 "sidecar": shown(image.sidecar),
                                 "position": image.position,
                                 "source": shown(image.source),
@@ -219,12 +249,9 @@ def print_document(outcomes: Sequence[RunOutcome], stopped: str | None) -> None:
 def report_failure(outcome: RunOutcome, progress: bool) -> None:
     """Print to standard error that a run failed, and which files it saved."""
     where = f" ({outcome.run.sweep})" if outcome.run.swept else ""
-    print(f"Error generating image{where}: {outcome.error}", file=sys.stderr)
+    write_stderr(f"Error generating image{where}: {outcome.error}")
     files = outcome.result.files
     if progress and files:
-        print(
-            f"The run stopped early, after saving {format_count(len(files), 'file')}:",
-            file=sys.stderr,
-        )
+        write_stderr(f"The run stopped early, after saving {format_count(len(files), 'file')}:")
         for saved_file in files:
-            print(f"  {saved_file}", file=sys.stderr)
+            write_stderr(f"  {saved_file}")

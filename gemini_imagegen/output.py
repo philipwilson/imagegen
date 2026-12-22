@@ -341,11 +341,7 @@ class OutputFiles:
                 just_recorded = [known.position for known in progress.saved[-1:]]
                 just_recorded += [known.position for known in progress.unsaved[-1:]]
                 if image.position not in just_recorded:
-                    reason = (
-                        f"it could not be written ({e.strerror})"
-                        if isinstance(e, WriteError)
-                        else _STOPPED_BEFORE_SAVED
-                    )
+                    reason = _unwritten(e) if isinstance(e, WriteError) else _STOPPED_BEFORE_SAVED
                     progress.unsaved.append(UnsavedImage(image.position, reason))
                 raise
 
@@ -354,8 +350,8 @@ class OutputFiles:
     ) -> None:
         """Save one image and its preview.
 
-        Logs a warning if either is invalid. An invalid image is recorded as unsaved. An
-        invalid preview is only skipped.
+        Logs a warning if either is invalid. An invalid image is recorded as unsaved. If
+        the preview is not saved, the image is recorded with the reason.
         """
         try:
             file = self._file_of(image.main, is_svg=image.is_svg)
@@ -367,13 +363,21 @@ class OutputFiles:
         # Prepare the preview before writing anything, because the sidecar describes it.
         preview, no_preview = None, None
         if image.preview is not None:
+            no_preview = _STOPPED_BEFORE_SAVED  # until it is saved
             try:
                 preview = self._file_of(image.preview, is_svg=False)
             except _NotAnImageError as e:
-                no_preview = e
+                no_preview = str(e)
         self._count += 1
         path = self._create(file.suffix, file.data)
-        progress.saved.append(SavedImage(path, position=image.position, converted=file.converted))
+        progress.saved.append(
+            SavedImage(
+                path,
+                position=image.position,
+                converted=file.converted,
+                no_preview_reason=no_preview,
+            )
+        )
         if self._record is not None:
             entry = image_entry(
                 name=self._file_name(file.suffix),
@@ -391,12 +395,16 @@ class OutputFiles:
         self._announce(file.suffix)
         if progress.saved[-1].sidecar is not None:
             log.info("Recorded: %s", progress.saved[-1].sidecar)
-        if no_preview is not None:
-            log.warning("Skipped the preview of an SVG: %s.", no_preview)
         if preview is None:
+            if no_preview is not None:
+                log.warning("Skipped the preview of an SVG: %s.", no_preview)
             return
-        written = self._create(preview.suffix, preview.data)
-        progress.saved[-1] = replace(progress.saved[-1], preview=written)
+        try:
+            written = self._create(preview.suffix, preview.data)
+        except WriteError as e:
+            progress.saved[-1] = replace(progress.saved[-1], no_preview_reason=_unwritten(e))
+            raise
+        progress.saved[-1] = replace(progress.saved[-1], preview=written, no_preview_reason=None)
         self._announce(preview.suffix, " (SVG preview)")
 
     def _file_name(self, suffix: str) -> str:
@@ -448,3 +456,8 @@ class OutputFiles:
 
 def _write_error(e: OSError, path: Path) -> WriteError:
     return WriteError(e.errno, e.strerror or str(e), str(path))
+
+
+def _unwritten(error: WriteError) -> str:
+    """Return the reason why an image is unsaved, for a file that could not be written."""
+    return f"it could not be written ({error.strerror})"

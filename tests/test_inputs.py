@@ -1,4 +1,4 @@
-"""Reading the input files: what is sent for each, and which are refused before a client exists."""
+"""Tests of the input files: how each is sent, and which are rejected."""
 
 import io
 from unittest.mock import Mock
@@ -11,7 +11,7 @@ from tests.helpers import fake_client, mask_files, png_bytes
 
 
 def sent(tmp_path, *args, **kwargs):
-    """The parts generate() sends for the inputs of ImageRequest(*args, **kwargs)."""
+    """Return the parts sent for the inputs of ImageRequest(*args, **kwargs)."""
     client, calls = fake_client()
     generate(ImageRequest(*args, **kwargs), tmp_path / "out", client=client)
     _prompt, *parts = calls[0]["contents"]
@@ -19,7 +19,7 @@ def sent(tmp_path, *args, **kwargs):
 
 
 def blob(tmp_path, path):
-    """The inline data sent for one image input."""
+    """Return the inline data sent for one image input."""
     (part,) = sent(tmp_path, "edit this", inputs=[path])
     return part.inline_data
 
@@ -28,7 +28,7 @@ def blob(tmp_path, path):
 
 
 def test_png_jpeg_and_webp_are_sent_as_the_files_own_bytes(tmp_path):
-    # Re-encoding would drop the EXIF orientation and send a phone photo sideways.
+    # Re-encoding would lose the EXIF orientation and send a phone photo sideways.
     photo = tmp_path / "photo.jpg"
     exif = Image.Exif()
     exif[0x0112] = 6
@@ -93,7 +93,7 @@ def test_a_mode_png_cannot_hold_is_converted(tmp_path, mode, sent_mode):
 
 
 def test_a_converted_image_is_turned_the_way_its_exif_data_says(tmp_path):
-    # Pillow turns a TIFF as it loads it; an AVIF it leaves as stored.
+    # Uses AVIF, because Pillow already rotates a TIFF when loading it.
     Image.init()
     if "AVIF" not in Image.SAVE:
         pytest.skip("this Pillow cannot write AVIF")
@@ -106,7 +106,7 @@ def test_a_converted_image_is_turned_the_way_its_exif_data_says(tmp_path):
 
 
 def test_a_damaged_image_is_a_request_error_however_pillow_reports_it(tmp_path):
-    # Pillow raises ValueError for this header, not OSError.
+    # For this header, Pillow raises ValueError and not OSError.
     damaged = tmp_path / "scan.ppm"
     damaged.write_bytes(b"P6\n64\x0448\n255\n" + bytes(64 * 48 * 3))
     with pytest.raises(RequestError, match=r"Cannot read image .*scan\.ppm: "):
@@ -208,7 +208,7 @@ def test_missing_base_image_or_mask_is_named(tmp_path):
 
 
 def test_a_heif_base_image_is_sent_unopened_and_its_mask_left_to_the_api(tmp_path):
-    # Pillow cannot read its size, and the API accepted one as the base image.
+    # Pillow cannot read its size, but the API accepted one as a base image.
     _, mask = mask_files(tmp_path, mask_size=(3, 5))
     photo = tmp_path / "IMG_0001.HEIC"
     photo.write_bytes(b"\x00\x00\x00\x18ftypheic" + bytes(64))

@@ -1,4 +1,4 @@
-"""The inputs of a request, classified by name. Nothing here reads a file: parts.py does."""
+"""The inputs of a request, classified by name. parts.py reads the files."""
 
 import re
 from collections.abc import Mapping
@@ -20,18 +20,17 @@ __all__ = [
     "parse_input",
 ]
 
-# A video is a local file or a YouTube URL (any youtube.com or youtu.be
-# address; the API decides which it can read); other URLs are not fetched.
-# Local videos and PDFs are sent inline. No size limit is enforced here:
-# inline videos up to 210 MB were accepted by the Gemini API (verified
-# December 2026). Nor is the number of inputs limited: Google's docs give 14
-# as the most, but flash-lite and nb3 took 15 (December 2026).
+# Any youtube.com or youtu.be address counts as a video; the API decides which it
+# can read. Other URLs are rejected, because nothing here downloads them.
+#
+# Two limits are deliberately not enforced. The Gemini API accepted inline videos
+# up to 210 MB. Google's docs allow 14 inputs at most, but flash-lite and nb3
+# accepted 15 (both verified December 2026).
 _URL = re.compile(r"[a-z][a-z0-9+.-]+://", re.IGNORECASE)
 _YOUTUBE_URL = re.compile(r"https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be)/\S+", re.IGNORECASE)
 PDF_SUFFIX = ".pdf"
-# The file names taken for local videos, and the MIME type each is sent with
-# (the one Python's mimetypes module gives the name). A table, because what
-# mimetypes knows varies with the Python version and the machine.
+# Local video extensions and their MIME types, as in Python's mimetypes module.
+# That module is not used because its table varies by Python version and machine.
 VIDEO_MIME_TYPES: Mapping[str, str] = MappingProxyType(
     {
         ".mp4": "video/mp4",
@@ -49,11 +48,11 @@ VIDEO_MIME_TYPES: Mapping[str, str] = MappingProxyType(
 )
 
 
-# Each class checks itself, because one can be built by hand and given to a
-# request: whatever a request holds is then what parse_input() could have made.
+# These classes are public and can be built without parse_input(), so each
+# validates its own fields.
 @dataclass(frozen=True)
 class _LocalFile:
-    """An input read from a file at path."""
+    """An input read from a local file."""
 
     path: Path
 
@@ -66,7 +65,7 @@ class _LocalFile:
 
 @dataclass(frozen=True)
 class ImageFile(_LocalFile):
-    """A reference image. The file itself says what format it holds, once it is read."""
+    """A reference image. Its format is detected from its contents when it is read."""
 
 
 @dataclass(frozen=True)
@@ -76,7 +75,7 @@ class PdfFile(_LocalFile):
 
 @dataclass(frozen=True)
 class VideoFile(_LocalFile):
-    """A local video, sent inline as mime_type."""
+    """A local video, sent inline with mime_type."""
 
     mime_type: str
 
@@ -90,7 +89,7 @@ class VideoFile(_LocalFile):
 
 @dataclass(frozen=True)
 class YouTubeVideo:
-    """A video the API fetches itself from a YouTube URL."""
+    """A YouTube video, which the API fetches itself."""
 
     url: str
 
@@ -105,7 +104,7 @@ Input = ImageFile | PdfFile | VideoFile | YouTubeVideo
 
 
 def location_of(item: object) -> str:
-    """Where an input is, as it is shown: a video's URL, a file's path, anything else as it is."""
+    """Return the URL or path of an input, for display. Other values become strings."""
     if isinstance(item, YouTubeVideo):
         return item.url
     if isinstance(item, ImageFile | PdfFile | VideoFile):
@@ -114,12 +113,12 @@ def location_of(item: object) -> str:
 
 
 def parse_input(ref: Path | str | Input) -> Input:
-    """Classify one input by its name alone; nothing is read.
+    """Classify an input by its name, without reading it.
 
-    A PDF_SUFFIX name is a PDF, a name ending in a key of VIDEO_MIME_TYPES is
-    a video, and any other file is taken for an image, which
-    parts.input_part() confirms by reading it. One that is classified already is returned as it
-    is. Raises RequestError for a URL that cannot be sent.
+    PDFs and videos are recognised by extension. Any other file is assumed to be
+    an image, which parts.input_part() checks later. An input that is already
+    classified is returned unchanged. Raises RequestError for a URL that is not
+    a YouTube video, and for an empty string.
     """
     if isinstance(ref, Input):
         return ref

@@ -1,4 +1,4 @@
-"""The inputs as they are sent: each file read once, into the part the request carries."""
+"""Reads the input files and converts them to request parts."""
 
 import io
 from collections.abc import Callable, Iterator
@@ -15,49 +15,45 @@ from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, Vid
 
 __all__ = ["Reader", "input_part", "mask_edit_parts", "reading_once"]
 
-# Gives a file's bytes; the second argument says what the file is, for the
-# RequestError it raises if there are none.
+# Returns a file's bytes. The second argument describes the file in the RequestError
+# raised if it cannot be read.
 Reader = Callable[[Path, str], bytes]
 
 _YOUTUBE_MIME_TYPE = "video/mp4"
 _PDF_MIME_TYPE = "application/pdf"
-# PNG, JPEG and WebP images are sent as the file's own bytes, which keeps what
-# re-encoding loses: the EXIF orientation of a phone photo, and the
-# compression. The Gemini API accepted them and showed the model a rotated
-# JPEG the way it is displayed. A camera's MPO file, a JPEG holding several
-# pictures, starts as a JPEG does and is sent as one; the API read the first
-# picture (all verified December 2026). Any other image Pillow can read is
-# converted to PNG.
+# PNG, JPEG and WebP files are sent unchanged, because re-encoding would lose the
+# EXIF orientation and the original compression. The Gemini API accepted all three,
+# and showed the model a rotated JPEG the right way up. A camera's MPO file, a JPEG
+# holding several pictures, is sent as a JPEG; the API read the first picture (all
+# verified December 2026). The format is detected from the first bytes, without
+# opening the image. So Pillow's size limits do not apply, and a damaged file is left
+# for the API to reject.
 #
-# Each is known by how the file starts (see formats.format_holding) and is
-# not opened, so no limit of Pillow's is put on a file that is sent untouched;
-# what is wrong with one is for the API to say.
-# HEIF photos, the iPhone's format, are also sent as they are: the Gemini API
-# reads them (image/heic verified December 2026) and Pillow does not. They are
-# known by the brand in the file's header.
+# HEIF photos, the iPhone's format, are sent unchanged too: the Gemini API reads
+# them (image/heic verified December 2026) and Pillow does not. They are recognised
+# by the brand in the file's header.
+#
+# Any other image that Pillow can read is converted to PNG.
 _HEIF_MIME_TYPES = {
     b"heic": "image/heic",
     b"heix": "image/heic",
     b"mif1": "image/heif",
     b"msf1": "image/heif",
 }
-# The EXIF tag saying how a photo is to be turned for display, and its values
-# that turn it on its side, swapping width and height.
+# The EXIF orientation tag, and its values that swap width and height.
 _EXIF_ORIENTATION = 0x0112
 _ORIENTATIONS_ON_THE_SIDE = frozenset({5, 6, 7, 8})
-# A mask pixel brighter than this counts as white.
 _MASK_WHITE_ABOVE = 127
-# Said of a file taken for an image, by its name, that turns out not to be one.
+# Added to the error for a file that was assumed to be an image but is not one.
 _ACCEPTED_INPUTS = (
     f" Inputs are images, PDFs ({PDF_SUFFIX}) and videos ({', '.join(VIDEO_MIME_TYPES)})"
 )
 
 
 def reading_once() -> Reader:
-    """A reader that reads each file once and gives those bytes for it from then on.
+    """Return a reader that reads each file only once.
 
-    For the requests of one command: whatever they make of a file, as an
-    input or as the image a mask edit changes, they make it of the same bytes.
+    Requests that share it send the same bytes for a file, however they use it.
     """
     held: dict[Path, bytes] = {}
 
@@ -70,9 +66,9 @@ def reading_once() -> Reader:
 
 
 def input_part(item: Input, read: Reader | None = None) -> types.Part:
-    """item as it is sent. Raises RequestError if it cannot be used.
+    """Return item as a request part. Raises RequestError if it cannot be used.
 
-    read gives its file's bytes; left out, the file is read.
+    read defaults to reading the file directly.
     """
     read = read or _read
     match item:
@@ -91,13 +87,13 @@ def input_part(item: Input, read: Reader | None = None) -> types.Part:
 def mask_edit_parts(
     base_path: Path, mask_path: Path, read: Reader | None = None
 ) -> tuple[types.Part, types.Part]:
-    """The base image and the mask of a mask edit, each labelled with its role.
+    """Return the base image and mask of a mask edit, each labelled with its role.
 
-    Raises RequestError if the pair breaks a rule the API enforces: the base
-    image is opaque, and the mask is a PNG with the base image's pixel
-    dimensions and some white in it. A HEIC or HEIF base image cannot be
-    opened here, so what the mask is checked against is left to the API.
-    read is as for input_part().
+    Raises RequestError if the pair breaks a rule that the API enforces: the base
+    image must be opaque, and the mask must be a PNG with the same pixel
+    dimensions and some white in it. Pillow cannot read a HEIC or HEIF base
+    image, so the API has to check its opacity and size. read is as for
+    input_part().
     """
     read = read or _read
     base, base_size = _base_image_part(base_path, read)
@@ -105,11 +101,10 @@ def mask_edit_parts(
 
 
 def _base_image_part(path: Path, read: Reader) -> tuple[types.Part, tuple[int, int] | None]:
-    """The image a mask edit changes, and its size as displayed, which its mask must have.
+    """Return the base image as a part, with its displayed size.
 
-    The size is None for a HEIC or HEIF photo, which Pillow does not read: the
-    Gemini API took one as the base image (verified December 2026) and makes
-    the checks itself.
+    The size is None for HEIC and HEIF files, which Pillow does not read. The
+    Gemini API accepted one as the base image (verified December 2026).
     """
     data, mime_type = _sent_image(path, read)
     size = None
@@ -127,7 +122,7 @@ def _base_image_part(path: Path, read: Reader) -> tuple[types.Part, tuple[int, i
 
 
 def _mask_part(path: Path, base_size: tuple[int, int] | None, read: Reader) -> types.Part:
-    """The mask of a mask edit on an image of base_size, if that is known."""
+    """Return the mask as a part, after checking its size against base_size, if known."""
     data = read(path, "mask")
     with _decoded(data, path, "mask") as mask:
         if mask.format != "PNG":
@@ -149,29 +144,29 @@ def _labelled(blob: types.Blob, role: types.ImageReferenceType) -> types.Part:
 
 
 def _read(path: Path, noun: str) -> bytes:
-    """The file's bytes; noun says what the file is in the error if there are none."""
+    """Return the file's bytes. noun describes the file in the error if that fails."""
     try:
         return path.read_bytes()
     except FileNotFoundError as e:
         raise RequestError(f"{noun[0].upper()}{noun[1:]} not found: {path}") from e
     except OSError as e:
         raise RequestError(f"Cannot read {noun} {path}: {e.strerror or e}") from e
-    except ValueError as e:  # a path no file can have, such as one with a null in it
+    except ValueError as e:  # an impossible path, such as one with a null character
         raise RequestError(f"Cannot read {noun} {path!r}: {e}") from e
 
 
 @contextmanager
 def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Image.Image]:
-    """data opened as an image for the block.
+    """Open data as an image, and turn Pillow's errors into RequestErrors.
 
-    What Pillow raises, on opening it or inside the block, becomes a
-    RequestError naming path; hint is added if data is no image at all.
+    This includes errors raised inside the block. hint is added to the message if
+    data is not an image.
     """
     try:
         with Image.open(io.BytesIO(data)) as image:
             yield image
     except RequestError:
-        # Raised by the block itself, about an image that was read.
+        # Raised inside the block, and already in its final form.
         raise
     except UnidentifiedImageError as e:
         raise RequestError(f"Cannot read {noun} {path}: it is not an image.{hint}") from e
@@ -180,10 +175,7 @@ def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Ima
 
 
 def _sent_image(path: Path, read: Reader) -> tuple[bytes, str]:
-    """(bytes, MIME type) an image file is sent as: its own, or a PNG copy's.
-
-    The copy is for a format that is not sent as it is.
-    """
+    """Return the (bytes, MIME type) to send for an image, converted to PNG if necessary."""
     data = read(path, "image")
     mime_type = _passthrough_mime_type(data)
     if mime_type is not None:
@@ -193,7 +185,7 @@ def _sent_image(path: Path, read: Reader) -> tuple[bytes, str]:
 
 
 def _passthrough_mime_type(data: bytes) -> str | None:
-    """The MIME type of a file that is sent as it is, going by how it starts; else None."""
+    """Return the MIME type of data if it can be sent unchanged, else None."""
     known = format_holding(data)
     if known is not None:
         return known.input_mime_type
@@ -203,15 +195,14 @@ def _passthrough_mime_type(data: bytes) -> str | None:
 
 
 def _displayed_size(image: Image.Image) -> tuple[int, int]:
-    """(width, height) of image as it is displayed, which is how the API sees it."""
+    """Return (width, height) as displayed, which is how the API sees the image."""
     if image.getexif().get(_EXIF_ORIENTATION) in _ORIENTATIONS_ON_THE_SIDE:
         return image.height, image.width
     return image.size
 
 
 def _png_copy(image: Image.Image) -> bytes:
-    """image re-encoded as a PNG, for a format that is not sent as it is."""
-    # The copy has no EXIF data, so it is turned the way the original is displayed.
+    # The copy has no EXIF data, so rotate the pixels instead.
     copy = in_png_mode(upright(image))
     buffer = io.BytesIO()
     copy.save(buffer, format="PNG")
@@ -219,6 +210,6 @@ def _png_copy(image: Image.Image) -> bytes:
 
 
 def _extrema(band: Image.Image) -> tuple[int, int]:
-    """(lowest, highest) pixel value of an 8-bit single-band image."""
+    """Return the (lowest, highest) pixel value of an 8-bit single-band image."""
     present = [value for value, count in enumerate(band.histogram()) if count]
     return present[0], present[-1]

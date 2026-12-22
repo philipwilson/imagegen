@@ -1,4 +1,4 @@
-"""The model table: every per-model capability lives in MODEL_SPECS."""
+"""The model table. Every per-model capability is in MODEL_SPECS."""
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -18,27 +18,25 @@ __all__ = [
 ]
 
 STANDARD_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9")
-# Wide and tall panoramic ratios. Accepted by gemini-3.1-flash-lite-image,
-# gemini-nano-banana-2.1 and gemini-nano-banana-3; rejected (HTTP 400) by
-# gemini-3-pro-image as of October 2026.
+# Accepted by flash-lite, nb21 and nb3. Rejected by gemini-3-pro-image (HTTP 400,
+# October 2026).
 PANORAMIC_ASPECT_RATIOS = ("1:4", "4:1", "1:8", "8:1")
 
-# Every model accepts a temperature in this range; flash-lite and nb3 answered
-# HTTP 400 just outside either end (verified December 2026).
+# Accepted by every model. flash-lite and nb3 answered HTTP 400 just outside
+# either end (verified December 2026).
 TEMPERATURE_RANGE = (0.0, 2.0)
 
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Capabilities of one model alias; ImageRequest checks every option against it."""
+    """The capabilities of one model, against which ImageRequest validates its options."""
 
     model_id: str
-    name: str  # what Google calls the model
+    name: str  # Google's name for the model
     aspect_ratios: tuple[str, ...]
-    image_sizes: tuple[str, ...]  # the named sizes accepted
+    image_sizes: tuple[str, ...]  # named sizes, such as '2K'
     thinking_levels: tuple[str, ...]
-    # Modalities requested per generate_content call. TEXT lets a model explain
-    # a refusal, but some models misbehave when it is requested.
+    # TEXT lets a model explain a refusal, but nb21 misbehaves when it is requested.
     response_modalities: tuple[str, ...] = ("TEXT", "IMAGE")
     supports_search: bool = False  # Google Search grounding
     supports_transparent: bool = False  # transparent (RGBA) output
@@ -57,9 +55,8 @@ class ModelSpec:
 _ALL_ASPECT_RATIOS = STANDARD_ASPECT_RATIOS + PANORAMIC_ASPECT_RATIOS
 _SIZES_TO_4K = ("1K", "2K", "4K")
 
-# Each entry states everything its model can do; a capability it leaves out is
-# one the model lacks. Read-only: the checks and the command line's help are
-# both derived from it at import.
+# A capability that an entry omits is unsupported. The table is read-only, because the
+# constants below are derived from it at import and would not follow a change.
 MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
     {
         "flash-lite": ModelSpec(
@@ -80,9 +77,8 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
             thinking_levels=("low", "high"),
             supports_search=True,
         ),
-        # nb21 returns every image twice (same pixels, re-encoded) when TEXT is
-        # also requested, so one request would save two files. Requesting IMAGE
-        # alone yields exactly one part (verified October 2026).
+        # With TEXT also requested, nb21 returns every image twice (same pixels,
+        # re-encoded). With IMAGE alone it returns one (verified October 2026).
         "nb21": ModelSpec(
             model_id="gemini-nano-banana-2.1",
             name="Nano Banana 2.1",
@@ -93,13 +89,10 @@ MODEL_SPECS: Mapping[str, ModelSpec] = MappingProxyType(
             supports_search=True,
             supports_video=True,
         ),
-        # Nano Banana 3 (released 2026-12-08, Gemini API paid tier only). Adds
-        # 8K output, transparent backgrounds, layered SVG output and custom
-        # WIDTHxHEIGHT dimensions, binary mask editing and upscaling. Unlike
-        # nb21 it returns a single image part when TEXT is also requested.
-        # Ratios, sizes, thinking levels, search, temperature, transparency,
-        # SVG, custom dimensions, mask editing, upscaling and video/PDF inputs
-        # were verified against the Gemini API in December 2026.
+        # Released 2026-12-08, for the paid tier of the Gemini API only. Every
+        # capability below, temperature and PDF inputs were verified against the
+        # Gemini API in December 2026. Unlike nb21, it returns one image when TEXT
+        # is also requested.
         "nb3": ModelSpec(
             model_id="gemini-nano-banana-3",
             name="Nano Banana 3",
@@ -121,13 +114,13 @@ DEFAULT_MODEL = "nb3"
 
 
 def _union(values: Callable[[ModelSpec], Iterable[str]]) -> tuple[str, ...]:
-    """Every value some model accepts, in first-seen order."""
+    """Return every value that some model accepts, in first-seen order."""
     return tuple(dict.fromkeys(value for spec in MODEL_SPECS.values() for value in values(spec)))
 
 
 ASPECT_RATIOS = _union(lambda spec: spec.aspect_ratios)
 IMAGE_SIZES = _union(lambda spec: spec.image_sizes)
-# Shallowest first. A level missing from this order fails at import.
+# Shallowest first. A level missing here causes an error at import.
 _THINKING_ORDER = ("minimal", "low", "medium", "high")
 THINKING_LEVELS = tuple(
     sorted(_union(lambda spec: spec.thinking_levels), key=_THINKING_ORDER.index)
@@ -135,5 +128,5 @@ THINKING_LEVELS = tuple(
 
 
 def models_supporting(predicate: Callable[[ModelSpec], bool]) -> list[str]:
-    """The aliases whose spec satisfies predicate(spec), in table order."""
+    """Return the aliases of the models whose spec satisfies predicate, in table order."""
     return [alias for alias, spec in MODEL_SPECS.items() if predicate(spec)]

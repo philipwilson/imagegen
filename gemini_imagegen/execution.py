@@ -1,8 +1,4 @@
-"""Running requests: what is made ready before the first is sent, and the sending.
-
-prepared() owns the lifetime of a command's requests: the inputs it reads,
-the client it makes, the names it claims, and giving them up again.
-"""
+"""Prepares requests, sends them, and cleans up afterwards."""
 
 import json
 import logging
@@ -47,40 +43,34 @@ __all__ = ["PreparedRun", "prepared"]
 
 log = logging.getLogger(__name__)
 
-# What can stop a run for reasons outside this program: the API, the network,
-# and writing a file.
+# Failures with causes outside this program: the API, the network and the disk.
 _EXPECTED_FAILURES: tuple[type[Exception], ...] = (
     *CLIENT_ERRORS,
     UnreadableResponseError,
     OSError,
 )
-# What ends a run early and leaves a result to report: those, and the user.
+# What ends a run early with a partial result to report.
 _STOPS: tuple[type[BaseException], ...] = (*_EXPECTED_FAILURES, KeyboardInterrupt)
 
-# A request the API refuses with one of these is sent again: 429 says the
-# caller is sending too fast, 503 that the model is overloaded. Each wait is
-# announced; two of them make three attempts. The codes are the ones the SDK's
-# errors carry (checked against a local server, December 2026): the live API
-# cannot be made to give either on demand.
+# Statuses to retry: 429 (sending too fast) and 503 (model overloaded). The codes
+# were checked against a local server (December 2026), because the live API cannot
+# be made to return them on demand. Two waits make three attempts.
 _RETRIED_STATUSES = (429, 503)
 _RETRY_WAITS_SECONDS = (2, 8)
 
-# What the SDK raises, taking apart an answer that is JSON of the wrong shape:
-# a number where a list belongs, say.
+# Raised by the SDK for JSON of the wrong shape, such as a number in place of a list.
 _WRONG_SHAPE: tuple[type[Exception], ...] = (TypeError, AttributeError, KeyError, IndexError)
-# The SDK's functions that take an answer apart all begin with this
-# (google-genai 3.9, December 2026).
+# The prefix of the SDK functions that parse an answer (google-genai 3.9, December
+# 2026).
 _SDK_RESPONSE_READER = "_GenerateContentResponse_from_"
 
 
 @dataclass(frozen=True)
 class PreparedRun:
-    """A request that is ready to send: its inputs read and its files' name claimed.
+    """A request whose inputs are read and whose output name is claimed.
 
-    send() sends it and returns or raises what generate() does. It is good
-    once, within the block of the prepared() that made it, and raises
-    RuntimeError after either: a run is sent once, and after the block its
-    name may be another run's.
+    send() sends it, and returns or raises as generate() does. It can be called
+    once, inside the prepared() block. Otherwise it raises RuntimeError.
     """
 
     request: ImageRequest
@@ -96,27 +86,21 @@ def prepared(
     client: genai.Client | None = None,
     on_saved: Callable[[Path], None] | None = None,
 ) -> Iterator[tuple[PreparedRun, ...]]:
-    """Several requests made ready to send, each with its files' name.
+    """Prepare requests for sending. Each is paired with the name for its files.
 
-    The send() of each sends its request as generate() does, and returns or
-    raises what generate() does once something is sent. The other arguments
-    are generate()'s, but that what on_saved raises is not caught here: it
-    ends the run as any bug would. generate() passes one that only warns.
+    Everything that can fail without sending is done before the block starts, in
+    this order: each input file is read, the client is created if none is given,
+    and each name is claimed in output_dir. Requests that share a file send the
+    same bytes, because it is read only once. Leaving the block releases the
+    names and closes a client created here.
 
-    What can be known to fail is known before the block starts, and so
-    before anything is sent. In order: every input file is read, once
-    however many requests name it and whatever they use it as, so that all
-    of them send the same bytes; the client is made, if none is given; and
-    each request's name is claimed in output_dir, with room for the names of
-    as many images as it asks for (see OutputFiles). After the block the
-    claims are given up and a client made here is closed.
-
-    Raises RequestError and CredentialsError as generate() does.
+    The other arguments are those of generate(), except that an exception raised
+    by on_saved ends the run. Raises RequestError and CredentialsError as
+    generate() does.
     """
     if not isinstance(output_dir, (str, Path)):
         raise RequestError(f"output_dir must be a path, not {type(output_dir).__name__}")
-    # Asked for as True or False and nothing like them: 'false' is not False,
-    # and a sidecar holds the prompt.
+    # Accept only a bool. The string 'false' is truthy, and a sidecar stores the prompt.
     if not isinstance(sidecar, bool):
         raise RequestError(f"sidecar must be True or False, not {type(sidecar).__name__}")
     if on_saved is not None and not callable(on_saved):
@@ -126,7 +110,7 @@ def prepared(
         raise RequestError("The output directory's name cannot hold a null character")
     for _, name in requests:
         check_name(name)
-    # A file is read once whatever is made of it, and each thing made of it is made once.
+    # Cache the files' contents, and the parts built from them.
     read = reading_once()
     read_input = cache(partial(input_part, read=read))
     read_mask_edit = cache(partial(mask_edit_parts, read=read))
@@ -165,11 +149,11 @@ def _output_files(
     sidecar: bool,
     on_saved: Callable[[Path], None] | None,
 ) -> OutputFiles:
-    """Where the run's images go, under a name that is reserved until stack is unwound.
+    """Claim a name for the run's files until stack unwinds, and return their writer.
 
-    The name is the one given, or one for the time. Raises RequestError if
-    the directory does not take it, so that an image is not generated only
-    to have nowhere to go.
+    Raises RequestError if the directory cannot be written to, the name is too long,
+    or the sidecar could not be written. Checking this before sending avoids paying
+    for images that cannot be saved.
     """
     # An upscale is one request that returns an image for each input.
     expected = len(request.inputs) if request.upscale else request.number
@@ -191,7 +175,7 @@ def _output_files(
             f"Cannot write to the output directory {directory}: {e.strerror or e}"
         ) from e
     except UnicodeEncodeError as e:
-        # A path the disk holds as bytes that are not text, which JSON cannot hold.
+        # A file name that is not valid Unicode cannot be stored as JSON.
         raise RequestError(f"The request cannot be recorded in a sidecar: {e}") from e
 
 
@@ -201,11 +185,10 @@ def _send(
     client: genai.Client,
     files: OutputFiles,
 ) -> GenerationResult:
-    """Send contents request.number times, saving what each response holds into files.
+    """Send the request request.number times, saving the images of each response.
 
-    Each request is logged as it is sent, and so is what the model says; a
-    response that yields no image is warned about, with the reason it gives.
-    A request refused because the API is busy is sent again (see _response).
+    Logs each request, the model's text, and a warning for a response without an
+    image.
     """
     config = build_config(request, vertexai=bool(client.vertexai))
     request_count = 0
@@ -217,8 +200,7 @@ def _send(
             model=request.model_id, contents=contents, config=config
         )
 
-    # Every response received, in order: what it came to or, for the one
-    # being gone through, how far that has got. The one record of the run.
+    # One entry for each response received. The last may still be in progress.
     history: list[ResponseOutcome | _InProgress] = []
 
     def result() -> GenerationResult:
@@ -239,15 +221,13 @@ def _send(
             files.save_groups(
                 groups,
                 received.images,
-                each_is_of_its_input=_each_is_of_its_input(request, answer, len(groups)),
+                images_match_inputs=_images_match_inputs(request, answer, len(groups)),
             )
-            # In place of its progress, in one assignment: a stop finds the
-            # response in the history once, whichever side of this it lands.
-            # Reported before it is warned about, too, and the answer's
-            # images are let go.
+            # A single assignment, so that an interrupt at any point finds the
+            # response in the history exactly once.
             history[-1] = outcome = _outcome(request, received, finished=True)
-            matched = _each_is_of_its_input(request, answer, len(groups))
-            del answer, groups, received
+            matched = _images_match_inputs(request, answer, len(groups))
+            del answer, groups, received  # frees the image data
             saved = outcome.images
             if request.svg and saved and all(image.path.suffix != SVG_SUFFIX for image in saved):
                 log.warning("Response%s held no SVG, only a raster image.", label)
@@ -266,13 +246,11 @@ def _send(
         if isinstance(e, KeyboardInterrupt):
             raise GenerationInterrupted(result()) from e
         failure = OutputError if isinstance(e, WriteError) else GenerationError
-        # Some failures, a network timeout among them, carry no message.
+        # Some failures, such as a network timeout, have no message.
         raise failure(str(e) or type(e).__name__, result()) from e
     except Exception as e:
-        # A bug, here or in the SDK, raised as it is. What the run had saved
-        # is on disk all the same, and the traceback would not say so.
-        # Read from the history as it stands: making an outcome of a response
-        # in progress may be the very thing that failed.
+        # A bug, here or in the SDK. Add the files already saved to the traceback.
+        # Read them from the history directly, because _outcome() may have failed.
         on_disk = [str(path) for entry in history for path in _files_saved_in(entry)]
         if on_disk:
             e.add_note(f"Saved before this error: {', '.join(on_disk)}")
@@ -282,14 +260,14 @@ def _send(
 
 @dataclass(frozen=True)
 class _InProgress:
-    """A received response and its current save progress."""
+    """A response whose images are still being saved."""
 
     answer: ModelResponse
     images: ResponseImages
 
 
 def _files_saved_in(entry: "ResponseOutcome | _InProgress") -> list[Path]:
-    """Every file written for the images of a response, finished or not."""
+    """Return every image file saved from a response, including previews."""
     saved = entry.images if isinstance(entry, ResponseOutcome) else entry.images.saved
     return [path for image in saved for path in image.files]
 
@@ -297,22 +275,20 @@ def _files_saved_in(entry: "ResponseOutcome | _InProgress") -> list[Path]:
 def _finalise_outcome(
     request: ImageRequest, entry: "ResponseOutcome | _InProgress"
 ) -> ResponseOutcome:
-    """entry as an outcome: itself, or what a response had come to when the run stopped in it."""
+    """Return entry as an outcome, whether or not all its images were saved."""
     if isinstance(entry, ResponseOutcome):
         return entry
     return _outcome(request, entry, finished=False)
 
 
-def _each_is_of_its_input(
+def _images_match_inputs(
     request: ImageRequest, answer: ModelResponse, returned: int | None
 ) -> bool:
-    """Whether each of the returned images is known to be of the input in its place.
+    """Return whether the images of an upscale can be matched to its inputs by position.
 
-    An upscale returns an image for each input, in their order (seen
-    December 2026). With as many images as inputs, each is taken to be of
-    the input in its place; with more or fewer, none is. Nor is any when
-    they come from more than one candidate: each would be a whole answer of
-    its own, and the images of two do not make up one.
+    The API returns one image for each input, in order (seen December 2026).
+    Images cannot be matched if there are more or fewer of them than inputs, or if
+    they come from more than one candidate.
     """
     if not request.upscale or returned != len(request.inputs):
         return False
@@ -320,18 +296,17 @@ def _each_is_of_its_input(
 
 
 def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:
-    """What a response came to, given what has become of its images.
+    """Build the outcome of a response from its images' progress.
 
-    finished says that all of it was gone through, and not that the run was
-    stopped part of the way. Why it held no image is known if it was, or if
-    it returned none with anything in it; if it returned one that was not
-    saved yet, that is the stop's doing and not the response's.
+    finished is False if the run stopped before all images were saved. The
+    outcome then has no reason for a missing image, unless the response held no
+    image data at all.
     """
     answer, images = received.answer, received.images
     saved, unsaved = tuple(images.saved), images.all_unsaved()
-    # Not while the images are yet to be put in order: how many parts there
-    # are says nothing of which is of which, an SVG's preview being a part too.
-    if _each_is_of_its_input(request, answer, images.returned):
+    # images.returned is None until the parts are grouped. The number of parts is no
+    # substitute, because an SVG and its preview are two parts of one image.
+    if _images_match_inputs(request, answer, images.returned):
         sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
         unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)
@@ -343,24 +318,24 @@ def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) ->
 def _response(
     ask: Callable[[], types.GenerateContentResponse], label: str
 ) -> types.GenerateContentResponse:
-    """The model's response to one request, which is sent again if the API is too busy for it.
+    """Return the API's response to one request, retrying while the API is too busy.
 
-    ask sends it. label names the request in the warning that announces
-    each wait. Raises what the client does, the last refusal included.
+    label identifies the request in the warning before each retry. Raises
+    UnreadableResponseError, or any client error, including the last refusal.
     """
     waits = iter(_RETRY_WAITS_SECONDS)
     while True:
         try:
             return ask()
         except json.JSONDecodeError as e:
-            # The SDK lets this through when an answer of 200 is not JSON, as a
-            # proxy's error page is (seen against a local transport, December
-            # 2026). Caught here and nowhere wider: elsewhere it would be a bug.
+            # The SDK does not wrap this error when an HTTP 200 answer is not JSON,
+            # such as a proxy's error page (seen against a local transport, December
+            # 2026).
             raise UnreadableResponseError(f"The API's answer was not JSON: {e}") from e
         except ValidationError as e:
-            # So does this, when the JSON is not what a response holds: an
-            # image that is not base64, say (seen the same way, December 2026).
-            # Only the response's own failure; of anything else it is a bug.
+            # The SDK does not wrap this error either, when the JSON does not fit the
+            # response model, such as image data that is not base64 (seen the same way,
+            # December 2026). A ValidationError of any other model is a bug.
             if e.title != types.GenerateContentResponse.__name__:
                 raise
             first = e.errors()[0]
@@ -380,7 +355,7 @@ def _response(
             )
             sleep(wait)
         except _WRONG_SHAPE as e:
-            # Raised anywhere else, by the SDK or by this package, it is a bug.
+            # A bug can raise these too, so check where the error came from.
             if not _raised_reading_the_answer(e):
                 raise
             raise UnreadableResponseError(
@@ -390,7 +365,7 @@ def _response(
 
 
 def _raised_reading_the_answer(error: Exception) -> bool:
-    """Whether error came out of the SDK's taking apart of an answer it had received."""
+    """Return whether error was raised while the SDK was parsing an answer."""
     traceback = error.__traceback__
     while traceback is not None:
         if traceback.tb_frame.f_code.co_name.startswith(_SDK_RESPONSE_READER):

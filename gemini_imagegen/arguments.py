@@ -1,4 +1,4 @@
-"""The command line's options: the parser, its help, and what each option sets."""
+"""The command line parser: the options and their help."""
 
 import argparse
 from collections.abc import Callable, Iterable, Sequence
@@ -32,11 +32,11 @@ __all__ = ["Parser", "UsageError", "build_parser", "parser_and_options"]
 
 
 class UsageError(Exception):
-    """The command line cannot be parsed, or names a prompt that cannot be read."""
+    """The command line is invalid, or it names a prompt that cannot be read."""
 
 
 class Parser(argparse.ArgumentParser):
-    """A parser that raises UsageError where argparse would print and exit."""
+    """An ArgumentParser that raises UsageError instead of printing it and exiting."""
 
     def error(self, message: str) -> NoReturn:
         raise UsageError(message)
@@ -48,21 +48,20 @@ def _model_help() -> str:
 
 
 def _models(predicate: Callable[[ModelSpec], bool]) -> str:
-    """The aliases of the models satisfying predicate, for a help string."""
+    """Return the models that satisfy predicate, for a help text."""
     return ", ".join(models_supporting(predicate))
 
 
 def _one_of(choices: Iterable[str]) -> str:
-    """How an option's values are shown in the usage line: {a,b,c}.
+    """Return the choices for the usage line, as {a,b,c}.
 
-    They are not given to argparse as choices: whether a value is one of
-    them is for ImageRequest to say, like every other rule about a request.
+    They are not passed to argparse as choices, because ImageRequest checks them.
     """
     return f"{{{','.join(choices)}}}"
 
 
 def _size_limits_help() -> str:
-    """Which models take each image size that not every model takes."""
+    """Return which models take each size that some models do not, for a help text."""
     notes = []
     for size in IMAGE_SIZES:
         supporting = [alias for alias, spec in MODEL_SPECS.items() if size in spec.image_sizes]
@@ -84,7 +83,7 @@ def _format_help() -> str:
 
 
 def _model_list() -> str:
-    """Every model and what it can do, as --list-models prints it, straight from MODEL_SPECS."""
+    """Return the text of --list-models, generated from MODEL_SPECS."""
     capabilities = [field.name for field in fields(ModelSpec) if field.name.startswith("supports_")]
     entries = []
     for alias, spec in MODEL_SPECS.items():
@@ -106,7 +105,7 @@ def _model_list() -> str:
 
 
 class _ListModels(argparse.Action):
-    """Print the models and exit, as --version does the version."""
+    """Prints the models and exits, as argparse's version action does for the version."""
 
     def __init__(
         self,
@@ -123,16 +122,16 @@ class _ListModels(argparse.Action):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The command line's parser, with its help derived from MODEL_SPECS."""
+    """Return the command line's parser. Its help is generated from MODEL_SPECS."""
     return parser_and_options()[0]
 
 
 def _options(actions: Iterable[argparse.Action]) -> tuple[Option, ...]:
-    """The parser's actions as settings.py knows options."""
+    """Convert argparse actions to the Option type of settings.py."""
     return tuple(
         Option(
             action.dest,
-            # A flag's --no- form is not a name of its own.
+            # Skip the --no- form of a flag, which is not a separate option.
             tuple(
                 name.removeprefix("--")
                 for name in action.option_strings
@@ -145,13 +144,13 @@ def _options(actions: Iterable[argparse.Action]) -> tuple[Option, ...]:
 
 
 def parser_and_options() -> tuple[argparse.ArgumentParser, tuple[Option, ...]]:
-    """The parser, and its options that have a value to set: see settings.py."""
+    """Return the parser, and the options that the config file, --sweep or --unset can name."""
     parser = Parser(
         prog="gemini-imagegen",
         description="Generate images using Gemini (Nano Banana) image models",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        # An option that is not given is left out of the result, so that what
-        # was given can be told from a default.
+        # Leave out options that are not given, so that settings.py can tell them
+        # from options given with their default value.
         argument_default=argparse.SUPPRESS,
         epilog="""
 Examples:
@@ -195,7 +194,7 @@ Examples:
 
 
 def _request_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
-    """Register the options that describe the request; returns those that take a value."""
+    """Add the options that describe the request. Returns those that --unset can name."""
     add = parser.add_argument_group("the request").add_argument
     add(
         "prompt",
@@ -319,7 +318,7 @@ def _request_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]
 
 
 def _file_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
-    """Register the options that say where the files go; returns those that take a value."""
+    """Add the options for the output files. Returns those that --unset can name."""
     add = parser.add_argument_group("the files").add_argument
     add(
         "--name",
@@ -354,10 +353,7 @@ def _file_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
 
 
 def _repeating_arguments(parser: argparse.ArgumentParser, options: Sequence[Option]) -> None:
-    """Add what asks again for an earlier request, or several times for this one.
-
-    options are the ones that --unset and --sweep can name.
-    """
+    """Add --like, --unset and --sweep. options are the ones that the last two can name."""
     add = parser.add_argument_group("asking again, and asking several times").add_argument
     add(
         "--like",
@@ -394,7 +390,6 @@ def _repeating_arguments(parser: argparse.ArgumentParser, options: Sequence[Opti
 
 
 def _printing_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register the options that choose what the command prints."""
     group = parser.add_argument_group("what is printed")
     printed = group.add_mutually_exclusive_group()
     printed.add_argument(

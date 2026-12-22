@@ -1,6 +1,6 @@
-"""The errors this package raises on purpose.
+"""The package's exceptions.
 
-Anything else that escapes generate() is a bug and keeps its traceback.
+Any other exception that escapes generate() is a bug.
 """
 
 from .result import GenerationResult
@@ -17,20 +17,19 @@ __all__ = [
 
 
 class ImagegenError(Exception):
-    """Base of the errors a caller is meant to catch.
+    """Base class of the errors callers are expected to catch.
 
-    Two below are deliberately not among them: GenerationInterrupted is a
-    KeyboardInterrupt, and UnreadableResponseError is only ever the cause
+    GenerationInterrupted is not a subclass, because it is a KeyboardInterrupt.
+    Neither is UnreadableResponseError, which callers only see as the __cause__
     of a GenerationError.
     """
 
 
 class RequestError(ImagegenError, ValueError):
-    """An option, an input file or the output directory cannot be used. Nothing was sent.
+    """An option, input file or output directory is unusable. Nothing was sent.
 
-    options names the options of ImageRequest at fault, when the error is
-    about some: one for a value that is wrong by itself, more for values that
-    are wrong together.
+    options names the ImageRequest options at fault, if any. There are several
+    if the values are only invalid in combination.
     """
 
     def __init__(self, message: str, options: tuple[str, ...] = ()) -> None:
@@ -43,12 +42,10 @@ class CredentialsError(ImagegenError):
 
 
 class GenerationError(ImagegenError):
-    """A run failed once it was under way.
+    """A run failed after it started: an API, network or file error.
 
-    The API refused or failed a request, the network failed, or a file could
-    not be written (an OutputError). result is what the run came to before that: every
-    response received, the last of them possibly saved only in part.
-    __cause__ is the underlying error.
+    result holds every response received before the failure. The last one may
+    be only partly saved. __cause__ is the underlying error.
     """
 
     def __init__(self, message: str, result: GenerationResult | None = None) -> None:
@@ -57,22 +54,14 @@ class GenerationError(ImagegenError):
 
 
 class OutputError(GenerationError):
-    """A run failed because a file of its own could not be written.
+    """A file could not be written, for example because the disk is full.
 
-    The disk is full, say, or the directory has gone. Unlike a request the
-    API refused, it is no likelier to go well for the next run that writes
-    to the same place. result is as on GenerationError; what was written
-    before the failure is in it.
+    Later runs that write to the same directory are likely to fail too.
     """
 
 
 class GenerationInterrupted(KeyboardInterrupt):
-    """A run was interrupted (Ctrl-C) once it was under way.
-
-    It is a KeyboardInterrupt, so a caller that does nothing about it stops
-    as usual. result is what the run came to before the interrupt, as on
-    GenerationError.
-    """
+    """A run was interrupted (Ctrl-C) after it started. result is as on GenerationError."""
 
     def __init__(self, result: GenerationResult) -> None:
         super().__init__()
@@ -80,8 +69,4 @@ class GenerationInterrupted(KeyboardInterrupt):
 
 
 class UnreadableResponseError(Exception):
-    """The API answered with something that is not a response.
-
-    Not an ImagegenError: generate() never lets it out by itself. It is the
-    __cause__ of the GenerationError that the run ends with.
-    """
+    """The API's answer could not be read as a response."""

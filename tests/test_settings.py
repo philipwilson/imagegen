@@ -1,4 +1,4 @@
-"""build_plan(): which layer an option's value comes from, and the requests a sweep makes."""
+"""Tests of where option values come from, and of the requests that a sweep makes."""
 
 from pathlib import Path
 from typing import Any
@@ -46,26 +46,26 @@ def test_each_layer_is_over_the_ones_before_it():
 @pytest.mark.parametrize(
     ("given", "config", "recorded", "expected"),
     [
-        # An aspect ratio and a size in pixels both say the shape: the later word wins.
+        # An aspect ratio and a size in pixels both set the shape, so the higher layer wins.
         ({"image_size": "1280x720"}, {"aspect_ratio": "16:9"}, {}, {"image_size": "1280x720"}),
         ({"aspect_ratio": "16:9"}, {}, {"image_size": "1280x720"}, {"aspect_ratio": "16:9"}),
         ({}, {"aspect_ratio": "16:9"}, {"image_size": "1280x720"}, {"image_size": "1280x720"}),
         ({}, {"image_size": "1280x720"}, {"aspect_ratio": "16:9"}, {"aspect_ratio": "16:9"}),
-        # A size that is a name leaves the ratio room.
+        # A named size can be combined with an aspect ratio.
         (
             {"image_size": "4K"},
             {"aspect_ratio": "16:9"},
             {},
             {"image_size": "4K", "aspect_ratio": "16:9"},
         ),
-        # An upscale has no use for a ratio or a number.
+        # An upscale takes neither an aspect ratio nor a number.
         (
             {"upscale": True, "inputs": ["a.png"], "prompt": "", "image_size": "4K"},
             {"aspect_ratio": "16:9", "number": 3},
             {},
             {"upscale": True, "inputs": ["a.png"], "prompt": "", "image_size": "4K"},
         ),
-        # A transparent image cannot be saved without alpha.
+        # A transparent image needs a format with alpha.
         ({"transparent": True}, {"output_format": "jpeg"}, {}, {"transparent": True}),
         (
             {"transparent": True},
@@ -95,7 +95,7 @@ def test_two_explicit_values_that_cannot_be_combined_are_an_error(given):
 
 
 def test_what_is_swept_is_as_explicit_as_what_is_given():
-    # Each used to drop the other without a word.
+    # These conflicts are errors, because both values are explicit.
     with pytest.raises(RequestError, match=r"\(in the sweep: image-size=1280x720\)"):
         load_plan({"aspect_ratio": "16:9", "sweep": ["image-size=1280x720,4K"]}, {}, {})
     with pytest.raises(RequestError, match=r"\(in the sweep: aspect=1:1\)"):

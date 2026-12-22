@@ -1,4 +1,4 @@
-"""The record kept with an image: what a request records, and reading it back."""
+"""Tests of records: what is stored for a request, and how it is read back."""
 
 import hashlib
 import json
@@ -43,7 +43,7 @@ def in_a_png(request_: ImageRequest, path: Path) -> Path:
     return path
 
 
-# Paths in full, as a record names them.
+# Records contain absolute paths.
 HERE = Path.cwd()
 REQUESTS = [
     ImageRequest("A cat"),
@@ -56,12 +56,12 @@ REQUESTS = [
     ),
     ImageRequest("Add a balloon", inputs=[HERE / "photo.jpg"], mask=HERE / "sky.png"),
     ImageRequest(inputs=[HERE / "photo.jpg"], upscale=True, image_size="4K"),
-    # A kind and a type that the file's name would not give it.
+    # A type that the file's name does not suggest.
     ImageRequest("A poster", inputs=[VideoFile(HERE / "clip.bin", "video/x-matroska")]),
 ]
 
 
-# What a sidecar says of the file it was written for.
+# The "image" entry of a sidecar.
 AN_IMAGE = image_entry(name="saved.jpg", data=b"an image", position=1, returned=1)
 
 
@@ -69,7 +69,7 @@ A_PREVIEW = {"file": "saved.png", "bytes": 3, "sha256": hashlib.sha256(b"png").h
 
 
 def marked(**entries: object) -> bytes:
-    """A sidecar's contents: a whole record, with entries in place of its own."""
+    """Return the contents of a sidecar, with entries replacing those of a valid one."""
     return json.dumps({**record_of(ImageRequest("A cat")), **entries}).encode()
 
 
@@ -96,7 +96,7 @@ def test_a_sidecar_can_name_every_option_but_the_number(tmp_path):
         transparent=True,
         mask=HERE / "sky.png",
     )
-    # Every one, in use or not: a reader need not know what the defaults were.
+    # Every option is recorded, so that readers do not need to know the defaults.
     assert set(record_of(ImageRequest("A cat"))) == {
         "format",
         "version",
@@ -153,7 +153,7 @@ def test_the_model_is_the_one_with_the_id_recorded_whatever_it_is_called_now(tmp
 )
 def test_a_png_gives_back_a_request_that_named_no_file(request_, tmp_path):
     record = read_record(in_a_png(request_, tmp_path / "saved.png"))
-    # The ratio comes back as the one that was sent, asked for or not.
+    # The text records the ratio that was sent, even if it was the default.
     assert request_from(record.options) == replace(
         request_, aspect_ratio=request_.effective_aspect_ratio
     )
@@ -177,7 +177,7 @@ def test_a_png_says_that_a_request_had_inputs(tmp_path):
 
 
 def test_only_a_pngs_text_is_a_record(tmp_path):
-    # A GIF has a 'background' of its own, which is a colour and not this package's word.
+    # A GIF can have a 'background' entry of its own, which is a colour.
     image = tmp_path / "saved.gif"
     Image.new("P", (4, 4)).save(image, background=0)
     assert read_record(image).entries == {}
@@ -214,7 +214,7 @@ def test_a_recorded_temperature_that_is_no_number_is_kept_to_be_checked_later(tm
     pnginfo = PngInfo()
     pnginfo.add_text("temperature", "warm")
     Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
-    # It is for whoever uses it to find fault with it: it may be replaced.
+    # The value is only checked if it is used, because it may be replaced.
     assert read_record(image).options["temperature"] == "warm"
 
 
@@ -238,7 +238,7 @@ def test_the_sidecar_is_read_before_the_image(tmp_path):
         b"\xff\xfe",
         b'["a list"]',
         b'{"prompt": "x"}',
-        # Something else's file, which has a version of its own.
+        # Another program's file, which also has a version.
         b'{"version": 1, "name": "saved"}',
     ],
 )
@@ -272,7 +272,7 @@ def test_a_file_that_only_has_the_sidecars_name_is_passed_over(tmp_path, written
             "which the rest of it does not bear out",
         ),
         (marked(image={**AN_IMAGE, "position": 0}), "its image is not described"),
-        # A preview of something that is no SVG: a second file to be taken for.
+        # Only an SVG can have a preview.
         (marked(image={**AN_IMAGE, "preview": A_PREVIEW}), "its image is not described"),
         (marked(image={**AN_IMAGE, "position": 2}), "its image is not described"),
         (marked(image={**AN_IMAGE, "returned": -1}), "its image is not described"),
@@ -371,7 +371,7 @@ def test_a_sidecar_that_is_not_one_is_refused_though_its_image_is_missing(tmp_pa
     (tmp_path / "saved.json").write_text('{"name": "something else"}', encoding="utf-8")
     with pytest.raises(RequestError, match="gemini-imagegen did not write it"):
         read_record(tmp_path / "saved.json")
-    # Whether it is a record is not looked into for the hint, which only says "if".
+    # The hint says "if", because the file was not checked.
     with pytest.raises(RequestError) as refused:
         read_record(tmp_path / "saved.jpg")
     assert f"If {tmp_path / 'saved.json'} is its generation record" in str(refused.value)
@@ -384,7 +384,7 @@ def test_a_file_where_a_directory_should_be_means_the_image_is_missing(tmp_path)
 
 
 def test_a_sidecar_that_cannot_be_looked_for_leaves_the_image_missing(tmp_path):
-    # saved.jpg fits in a file name; saved.json, a character longer, does not.
+    # The image's name has the maximum length, and its sidecar's is one longer.
     image = tmp_path / f"{'a' * 251}.jpg"
     with pytest.raises(RequestError) as refused:
         read_record(image)
@@ -406,7 +406,7 @@ def test_a_directory_with_the_sidecars_name_is_not_offered_as_a_record(tmp_path)
 
 
 def version_1(request_: ImageRequest) -> bytes:
-    """A sidecar as version 1 wrote it: the request, and nothing of the file."""
+    """Return a sidecar as version 1 wrote it, without the "image" entry."""
     record = {**record_of(request_), "version": 1}
     del record["image"]
     return sidecar_bytes(record)
@@ -419,13 +419,13 @@ def test_a_version_1_sidecar_is_still_read(tmp_path):
     record = read_record(sidecar)
     assert request_from(record.options) == request_
     assert record.image is None
-    # Nor can it be checked against the image beside it, which is read as its own.
+    # It cannot be checked against the image beside it, so it is accepted.
     (tmp_path / "saved.jpg").write_bytes(b"any image at all")
     assert read_record(tmp_path / "saved.jpg") == record
 
 
 def saved_with_a_sidecar(directory: Path, data: bytes = b"the image") -> tuple[Path, Path]:
-    """An image file and the sidecar written for it."""
+    """Write an image and its sidecar, and return their paths."""
     image, sidecar = directory / "saved.jpg", directory / "saved.json"
     image.write_bytes(data)
     entry = image_entry(name=image.name, data=data, position=2, returned=3, converted=True)
@@ -448,7 +448,7 @@ def test_a_sidecar_is_not_the_record_of_another_image_beside_it(tmp_path):
         read_record(image)
     assert str(refused.value).startswith(f"{sidecar} is not the record of {image}: ")
     assert "saved.jpg (9 bytes)" in str(refused.value)
-    # Chosen as itself, it is read: whoever names a record means that record.
+    # The sidecar can still be read by naming it directly.
     assert read_record(sidecar).options["prompt"] == "A cat"
 
 
@@ -507,7 +507,7 @@ def test_a_record_of_no_file_is_not_taken_for_the_image_beside_it(tmp_path):
 
 
 def upscale_record(inputs: list[Path], **image: object) -> bytes:
-    """The sidecar of the second image of an upscale of inputs, with image in place of its own."""
+    """Return the sidecar of an upscale's second image, with changes to its "image" entry."""
     request_ = ImageRequest(inputs=inputs, upscale=True, image_size="4K")
     entry = image_entry(
         name="big_2.png", data=b"big", position=2, returned=len(inputs), source=str(inputs[1])
@@ -527,9 +527,9 @@ def test_a_sidecar_names_the_input_its_upscaled_image_is_of(tmp_path):
 @pytest.mark.parametrize(
     "image",
     [
-        # Of the first input, though it is the second image.
+        # This is the first input, but the second image.
         {"source": str(HERE / "blue.png")},
-        # More images than inputs: which is of which was not known.
+        # There are more images than inputs, so the source cannot be known.
         {"returned": 3},
         {"position": 1},
     ],
@@ -562,7 +562,7 @@ def test_an_image_of_the_same_size_and_other_contents_is_refused(tmp_path):
 def test_a_png_says_that_what_it_does_not_name_was_left_alone(tmp_path):
     record = read_record(in_a_png(ImageRequest("A cat", temperature=0.5), tmp_path / "saved.png"))
     assert record.entries["record_version"] == "2"
-    # Named as their defaults, so that nothing else fills them in.
+    # These are returned as defaults, so that no other source sets them.
     assert (record.options["image_size"], record.options["thinking_level"]) == (None, None)
     assert record.options["google_search"] is False
     assert record.options["temperature"] == 0.5
@@ -599,7 +599,7 @@ def test_a_png_is_read_whole_wherever_its_text_lies(tmp_path):
     record = read_record(image)
     assert record.unrecorded_options == ()
     assert (record.options["temperature"], record.options["google_search"]) == (0.5, True)
-    # Some of it before the pixels and some after.
+    # Some of the text is before the image data and some after it.
     split = in_a_png(request_, tmp_path / "split.png")
     record = read_record(text_moved_after_pixels(split, "record_version", "temperature"))
     assert record.unrecorded_options == ()
@@ -625,7 +625,7 @@ def test_what_follows_the_end_of_a_png_is_not_its_text(tmp_path, monkeypatch):
     image = png_with_text(tmp_path / "saved.png", prompt="A cat")
     with image.open("ab") as file:
         file.write(b"\0\0\0\x08tEXtprompt\0B\0\0\0\0")
-    # Pillow's text decodes the pixels, which nothing here calls for.
+    # PngImageFile.text decodes the pixels, which should not be necessary here.
     monkeypatch.setattr(PngImageFile, "text", property(lambda _: pytest.fail("decoded")))
     assert read_record(image).entries == {"prompt": "A cat"}
 
@@ -634,7 +634,7 @@ def test_a_png_entry_that_is_not_text_is_not_read_as_text(tmp_path):
     image = tmp_path / "saved.png"
     pnginfo = PngInfo()
     pnginfo.add_text("prompt", "A cat")
-    # A background colour, which Pillow keeps under the key of the transparency marker.
+    # Pillow stores the background colour under a key that a record also uses.
     Image.new("P", (4, 4)).save(image, pnginfo=pnginfo, background=0)
     assert read_record(image).entries == {"prompt": "A cat"}
 

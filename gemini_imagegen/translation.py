@@ -1,7 +1,6 @@
-"""Between an ImageRequest and the SDK: what is sent for one, and what a response says.
+"""Converts requests and responses to and from SDK types.
 
-Nothing here sends anything or writes a file: execution.py sends what these
-functions build, and nothing past them sees the SDK's response.
+No other module reads the SDK's response.
 """
 
 from collections.abc import Callable
@@ -19,17 +18,15 @@ from .result import NoImageKind
 
 __all__ = ["ModelResponse", "build_config", "build_contents", "read_response"]
 
-# The Gemini Developer API (API key) only accepts ImageConfig.background,
-# ImageConfig.task and Part.image_metadata (mask editing) on this API version;
-# the default version answers HTTP 400 "Unknown name" (verified December
-# 2026). Vertex AI accepted background and task without an override when
-# transparent and SVG output were added; mask editing and upscaling have not
-# been tried on Vertex AI.
+# With an API key, ImageConfig.background, ImageConfig.task and Part.image_metadata
+# (mask editing) need this API version. The default version answers HTTP 400
+# "Unknown name" (verified December 2026). Vertex AI accepted background and task
+# without it; mask editing and upscaling have not been tried there.
 _PREVIEW_API_VERSION = "v1alpha"
 
 
 def build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateContentConfig:
-    """Translate a request into the SDK's generation config."""
+    """Return the SDK's generation config for request."""
     task = None
     if request.svg:
         task = types.ImageTask.SVG_LAYERING
@@ -64,11 +61,10 @@ def build_contents(
     read_input: Callable[[Input], types.Part] = input_part,
     read_mask_edit: Callable[[Path, Path], tuple[types.Part, types.Part]] = mask_edit_parts,
 ) -> list[types.PartUnionDict]:
-    """The prompt (none when upscaling) followed by the inputs, read from their files.
+    """Return the prompt, unless upscaling, followed by the inputs as parts.
 
-    read_input and read_mask_edit do the reading; a caller with several
-    requests over the same files passes ones that remember what they read.
-    Raises RequestError for an input file that is missing or cannot be used.
+    read_input and read_mask_edit read the files. A caller with several requests
+    can pass cached versions. Raises RequestError for an unusable file.
     """
     contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
     inputs = request.inputs
@@ -81,16 +77,14 @@ def build_contents(
 
 @dataclass(frozen=True)
 class ModelResponse:
-    """What a response holds, in this package's own terms.
+    """The contents of a response, without the model's thoughts.
 
     Attributes:
-        text: What the model said in words, its thoughts aside.
-        images: The images it returned, in order, its thoughts aside. One
-            that came empty, or without its data, is among them: it still
-            has a place in their order.
-        no_image: Why no image came of it, as far as the response says, as a
-            kind and a sentence. It is what to report if none of images is
-            saved, and says so whether or not there are any.
+        text: The text parts, in order.
+        images: The image parts, in order. Parts without data are included, so
+            that positions stay correct.
+        no_image: Why there is no usable image, as a kind and a sentence. Always
+            set, but only relevant if no image is saved.
     """
 
     text: tuple[str, ...]

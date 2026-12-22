@@ -1,37 +1,33 @@
-"""Image generation with Gemini image models (generate_content).
+"""The Python API: generate() and generate_image().
 
-generate() sends an ImageRequest; generate_image() builds the request from
-keyword arguments first. Both are one request through execution.py.
-
-The rules, which touch neither a file, the network nor the SDK:
+Modules that hold rules and do no I/O:
     models.py       the MODEL_SPECS table
-    request.py      ImageRequest and its checks
-    inputs.py       the inputs, classified by name
-    formats.py      the output formats and their encoders
-    naming.py       what a run's files are called
-    result.py       what a run returns
-    errors.py       what all of them raise
+    request.py      ImageRequest and its validation
+    inputs.py       input types, classified by name
+    formats.py      output formats and their encoders
+    naming.py       names of output files
+    result.py       result types
+    errors.py       exceptions
 
-Doing the work:
-    execution.py    making requests ready, sending them, and cleaning up
-    translation.py  what the SDK is given for a request, and what its response says
-    parts.py        reading the input files
+Modules that do the work:
+    execution.py    preparing requests, sending them and cleaning up
+    translation.py  converting requests and responses to and from SDK types
+    parts.py        reading input files
     client.py       authentication
-    reservation.py  a run's name, claimed in its output directory
-    output.py       saving the images
-    records.py      the record of a request kept with its images
+    reservation.py  claiming a run's name in the output directory
+    output.py       saving images
+    records.py      sidecars and PNG text
+    _images.py      shared Pillow helpers
 
 The command line:
-    cli.py          the entry point: one command from arguments to exit status
-    arguments.py    the parser and its help
-    settings.py     where each option gets its value, and the runs of a command
-    reporting.py    what is printed
-    info.py         gemini-imageinfo
+    cli.py          entry point and exit status
+    arguments.py    the parser and its help text
+    settings.py     option precedence, config file, --like and --sweep
+    reporting.py    printed output and the JSON document
+    info.py         the gemini-imageinfo command
 
-The package's __init__ is its public interface.
-
-Progress and warnings go to the 'gemini_imagegen' logger; nothing is printed.
-What a run did is in what generate() returns or raises, never only in the log.
+The library prints nothing. Progress and warnings go to the 'gemini_imagegen' logger,
+and everything that a run did is also in what generate() returns or raises.
 """
 
 import logging
@@ -61,49 +57,36 @@ def generate(
     client: genai.Client | None = None,
     on_saved: Callable[[Path], None] | None = None,
 ) -> GenerationResult:
-    """Send request and save the images it returns into output_dir.
+    """Send request and save the returned images in output_dir.
 
-    name is what the files are called, before their numbers and extensions:
-    'sunset' gives sunset_1.jpg, sunset_2.jpg. Left out, they are named for
-    the time the run started. No file is overwritten either way: a name that
-    is taken, by files already there or by a run in progress, gains a suffix
-    (sunset-2_1.jpg).
-
-    With sidecar, a record of the request is written beside each image as a
-    JSON file of the same name (sunset_1.json): the prompt, the options and
-    the paths of the inputs (see records.py). It is how an image saved as the
-    model returned it keeps a record of what made it. Each image in the
-    result names its sidecar.
-
-    on_saved is called with the path of each image file, previews included,
-    once it and its sidecar are written: a way to follow a long run. The
-    path is absolute, so it is the file's wherever the working directory is
-    by then; the paths in the result are under output_dir as it was given,
-    which if relative is where it was when the run started. It is
-    told and no more. An Exception it raises is logged as a warning and the
-    run goes on, since the file is saved either way; an interrupt it raises
-    stops the run as any other does.
-
-    client is the genai client to send it with, for a caller that has one or
-    sends many requests. Left out, one is created from the environment (see
-    create_client) and closed afterwards.
+    Args:
+        request: What to generate.
+        output_dir: Created if needed. A relative path is resolved when the run
+            starts.
+        name: The start of the file names: 'sunset' gives sunset_1.jpg,
+            sunset_2.jpg. The default is based on the current time. No file is
+            overwritten: if the name is taken, it gets a suffix (sunset-2_1.jpg).
+        sidecar: Write a JSON record of the request beside each image
+            (sunset_1.json), with the prompt, the options and the input paths.
+        client: The genai client to use. By default, one is created from the
+            environment (see create_client) and closed afterwards.
+        on_saved: Called with the absolute path of each image file, including
+            previews, once the file and its sidecar are written. If it raises an
+            Exception, that is logged and the run continues.
 
     Returns:
-        What the run came to: its responses say what each response held, the
-        images saved with their previews and sidecars, or why it held none.
-        Its files are every image file saved, empty if there was no image.
+        The images saved from each response, or why there were none. Paths are
+        under output_dir as given.
 
     Raises:
-        RequestError: an input file is missing or unusable, name is not a
-            plain file name, output_dir cannot be written to, or sidecar or
-            on_saved is not what it should be; nothing was sent.
-        CredentialsError: no credentials were found; nothing was sent, and
+        RequestError: An argument or an input file is unusable. Nothing was sent.
+        CredentialsError: No credentials were found. Nothing was sent, and
             output_dir was not created.
-        GenerationError: the run failed; its result is what the run came to
-            before that, any images saved among it, and __cause__ is the
-            failure. It is an OutputError if what failed was writing a file.
-        GenerationInterrupted: the run was interrupted (it is a
-            KeyboardInterrupt); its result is what the run came to before that.
+        GenerationError: The run failed. result holds what it completed, and
+            __cause__ is the underlying error. The subclass OutputError means
+            that a file could not be written.
+        GenerationInterrupted: The run was interrupted. result holds what it
+            completed.
     """
     result = None
     try:
@@ -122,19 +105,15 @@ def generate(
     except KeyboardInterrupt as e:
         if result is None or isinstance(e, GenerationInterrupted):
             raise
-        # Interrupted while cleaning up, after a run that finished or failed:
-        # what it came to is kept.
+        # Interrupted during cleanup, when the run already has a result.
         raise GenerationInterrupted(result) from e
     return result
 
 
 def _observer(on_saved: Callable[[Path], None] | None) -> Callable[[Path], None] | None:
-    """on_saved as a run of generate()'s calls it: told, and no more.
+    """Wrap on_saved so that an Exception it raises is logged and the run continues.
 
-    An Exception it raises is warned about and the run goes on: the file
-    is saved whatever became of telling someone, and the rest of the run is
-    still owed. An interrupt is not caught. What is not a function is
-    passed on as it is, for prepared() to refuse.
+    A value that is not callable is returned unchanged, for prepared() to reject.
     """
     if on_saved is None or not callable(on_saved):
         return on_saved
@@ -142,7 +121,7 @@ def _observer(on_saved: Callable[[Path], None] | None) -> Callable[[Path], None]
     def notify_safely(path: Path) -> None:
         try:
             on_saved(path)
-        except Exception as e:  # the caller's own code: whatever it raises
+        except Exception as e:  # the caller's code can raise anything
             log.warning("on_saved failed for %s: %r.", path, e, exc_info=True)
 
     return notify_safely
@@ -158,12 +137,11 @@ def generate_image(
     on_saved: Callable[[Path], None] | None = None,
     **options: Unpack[ImageOptions],
 ) -> GenerationResult:
-    """Generate images from a prompt: generate(ImageRequest(prompt, **options), output_dir).
+    """Build an ImageRequest from prompt and options, and pass it to generate().
 
-    name, sidecar, client and on_saved are passed on to generate() too.
-    options are the keywords of ImageRequest, which documents them. Raises
-    RequestError if one is invalid for the model, and whatever generate()
-    raises.
+    options are the keyword arguments of ImageRequest. The other arguments are
+    those of generate(). Raises RequestError for an invalid option, and whatever
+    generate() raises.
     """
     request = ImageRequest(prompt, **options)
     return generate(

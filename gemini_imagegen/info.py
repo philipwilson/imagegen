@@ -1,7 +1,4 @@
-"""Display the options gemini-imagegen recorded with an image.
-
-They are in the PNG files it converts to, and in the sidecar file beside an
-image saved with one.
+"""The gemini-imageinfo command, which shows the options recorded with an image.
 
 Exit status: 0 if the file was read, 2 if it is missing or cannot be read.
 """
@@ -40,8 +37,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not record.entries:
         print("No recorded options found.")
     for key, value in record.entries.items():
-        # A sidecar names every option; the ones not in use say nothing here.
-        # By identity: a temperature of 0.0 equals False, and is worth showing.
+        # Skip options that are not in use. Compare with False by identity, because a
+        # temperature of 0.0 is equal to it.
         if (
             key not in ("format", "image")
             and value is not None
@@ -55,7 +52,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _print_image(image: RecordedImage) -> None:
-    """What a sidecar says of the file it was written for."""
     shown: dict[str, object] = {
         "file": image.file.name,
         "preview": None if image.preview is None else image.preview.name,
@@ -69,15 +65,15 @@ def _print_image(image: RecordedImage) -> None:
 
 
 def _format_value(value: object) -> str:
-    """A recorded value on one line: a list's items side by side, a flag as JSON spells it."""
+    """Return a recorded value on one line, with booleans as in JSON."""
     if isinstance(value, list):
         return ", ".join(map(_format_value, value))
-    if isinstance(value, dict):  # an input: its file or its address says which
+    if isinstance(value, dict):  # an input: show its path or URL
         return str(value.get("path", value.get("url", value)))
     return str(value).lower() if isinstance(value, bool) else str(value)
 
 
 def _unusable(message: str) -> int:
-    """Report a file that cannot be shown the way gemini-imagegen reports a mistake."""
+    """Print the error for a file that cannot be shown, and return the exit status."""
     print(f"Error: {message}", file=sys.stderr)
     return 2

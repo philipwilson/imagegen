@@ -1,4 +1,4 @@
-"""Saving what the model returned: which images become files, and under what names."""
+"""Saves the images of a response as files."""
 
 import io
 import logging
@@ -40,13 +40,12 @@ log = logging.getLogger(__name__)
 
 _SVG_MIME_TYPE = "image/svg+xml"
 _SVG_NAMESPACE = "http://www.w3.org/2000/svg"
-# How much of a document is given to the XML reader at a time, as its root element is looked for.
+# How much data to give the XML parser at a time while looking for the root element.
 _XML_CHUNK_BYTES = 64 * 1024
-# Why an image is unsaved that a failure or an interrupt, not the image, kept from its file.
+# Why an image is unsaved when the run stopped, rather than the image being invalid.
 _STOPPED_BEFORE_SAVED = "the run stopped before it was saved"
 _STOPPED_BEFORE_REACHED = "the run stopped before it was reached"
-# What an SVG is saved under, by which a saved file is known to be one.
-# The longest ending a run's file can have: the room a name must leave.
+# The longest suffix of any file of a run, for which its name must leave room.
 _LONGEST_SUFFIX = max(
     (SVG_SUFFIX, SIDECAR_SUFFIX, *(f".{format_named(name).extension}" for name in OUTPUT_FORMATS)),
     key=len,
@@ -55,9 +54,9 @@ _LONGEST_SUFFIX = max(
 
 @dataclass(frozen=True)
 class ReturnedImage:
-    """An image as the model returned it: its bytes and what the API calls them.
+    """An image part of a response, with the MIME type that the API gave it.
 
-    candidate is the place among a response's candidates, from 0, of the one it is in.
+    candidate is the index of the candidate that it came from.
     """
 
     data: bytes
@@ -66,21 +65,20 @@ class ReturnedImage:
 
 
 class _Kind(Enum):
-    """What a returned part is, going by its data as much as by what it is called."""
+    """What an image part holds, judged by its data as well as its MIME type."""
 
-    SVG = "svg"  # called an SVG, and a document whose root element is svg
-    NOT_SVG = "not svg"  # called an SVG, and neither that nor any image that can be read
-    RASTER = "raster"  # anything else: a raster image, if it is an image at all
+    SVG = "svg"  # declared as SVG, and its root element is svg
+    NOT_SVG = "not svg"  # declared as SVG, but not an image of any kind
+    RASTER = "raster"  # anything else, not necessarily readable
 
 
 def _kind(returned: ReturnedImage) -> _Kind:
-    """What returned is. A PNG called an SVG is a raster; an error page called one is not an SVG."""
+    """Classify a part. The API's MIME type is not trusted on its own."""
     if media_type(returned.mime_type) != _SVG_MIME_TYPE or format_holding(returned.data):
         return _Kind.RASTER
     if _root_is_svg(returned.data):
         return _Kind.SVG
-    # A raster in a format that is only saved converted (a TIFF, say) is one
-    # here too, as it will be when it is saved.
+    # It may still be a raster that Pillow can read, such as a TIFF.
     try:
         Image.open(io.BytesIO(returned.data)).close()
     except UNREADABLE_IMAGE:
@@ -89,12 +87,10 @@ def _kind(returned: ReturnedImage) -> _Kind:
 
 
 def _root_is_svg(data: bytes) -> bool:
-    """Whether data is an XML document whose root element is svg.
+    """Return whether data is an XML document with an svg root element.
 
-    Read as far as the start of its first element and no further, so what
-    comes after need not be well formed. The reader fetches nothing: it has
-    no handler for an external entity or document type, and without one
-    expat leaves them unread.
+    Parsing stops at the root element, so errors after it do not matter. External
+    entities are never fetched, because the parser has no handler for them.
     """
     reader: Any = ElementTree.XMLPullParser(events=("start",))
     try:
@@ -103,16 +99,15 @@ def _root_is_svg(data: bytes) -> bool:
             for _, root in reader.read_events():
                 return bool(root.tag in ("svg", f"{{{_SVG_NAMESPACE}}}svg"))
     except (ElementTree.ParseError, LookupError, ValueError):
-        # Not XML, or XML in an encoding the reader does not know (a
-        # LookupError) or cannot read a byte at a time (a ValueError): each
-        # seen with Python 3.13, December 2026.
+        # Not XML, or in an encoding that is unknown (LookupError) or multi-byte and
+        # unsupported (ValueError). All seen with Python 3.13, December 2026.
         pass
     return False
 
 
 @dataclass(frozen=True)
 class ReturnedGroup:
-    """One image a response returned, in its place: an SVG has the raster that came after it."""
+    """One returned image: its position, its data and, for an SVG, its preview."""
 
     position: int
     main: ReturnedImage
@@ -121,13 +116,11 @@ class ReturnedGroup:
 
 
 def group_images(returned: Iterable[ReturnedImage]) -> tuple[ReturnedGroup, ...]:
-    """The images a response returned, each with its position, from 1.
+    """Group the parts of a response into images, with positions from 1.
 
-    A raster that follows an SVG is its preview, readable or not, and
-    shares its position. That order is the only one the API has been seen
-    to use (December 2026); a raster that came first is an image of its
-    own, and so is one in another candidate. What each part is is decided
-    once, here (see _kind).
+    A raster that directly follows an SVG in the same candidate is its preview,
+    even if it is unreadable. The API has only been seen to use that order
+    (December 2026). Any other raster is an image of its own.
     """
     images: list[ReturnedGroup] = []
     for part in returned:
@@ -148,14 +141,16 @@ def group_images(returned: Iterable[ReturnedImage]) -> tuple[ReturnedGroup, ...]
 
 @dataclass
 class ResponseImages:
-    """What has become of the images one response returned, so far.
+    """The progress of saving one response's images.
 
-    parts is how many parts of the response may each be an image. returned
-    is how many images those come to, an SVG and its preview being one; it
-    is None until they have been put in order, which reads them. saved and
-    unsaved are filled as they are gone through; all_unsaved() adds the
-    ones that never were. It holds no image itself, only what was made of
-    each, so that it can outlive them.
+    It holds no image data, so that it can outlive the response.
+
+    Attributes:
+        parts: The number of image parts in the response.
+        returned: The number of images. An SVG and its preview count as one. None
+            until the parts are grouped.
+        saved: The images saved so far.
+        unsaved: The images that could not be saved so far.
     """
 
     parts: int = 0
@@ -164,10 +159,9 @@ class ResponseImages:
     unsaved: list[UnsavedImage] = field(default_factory=list)
 
     def all_unsaved(self) -> tuple[UnsavedImage, ...]:
-        """unsaved, and every image that is in neither list because the run stopped before it.
+        """Return the unsaved images, including those not reached before the run stopped.
 
-        Before the images are put in order, each part is taken for one:
-        that says what was lost, though not which image is which.
+        If the parts are not grouped yet, each counts as an image.
         """
         count = self.parts if self.returned is None else self.returned
         known = {image.position for image in self.saved}
@@ -181,39 +175,34 @@ class ResponseImages:
 
 
 class WriteError(OSError):
-    """A file of a run's could not be written; it is the OSError that said so, with the file."""
+    """A file could not be written. It carries the path and the original error's details."""
 
 
 class _NotAnImageError(Exception):
-    """What a response returned as an image cannot be saved as one; the message says why."""
+    """Returned data cannot be saved as an image. The message says why."""
 
 
 @dataclass(frozen=True)
 class _File:
-    """One returned image as it is to be saved."""
+    """A returned image, ready to be written."""
 
     suffix: str
     data: bytes
-    converted: bool = False  # re-encoded here, not the bytes that came
+    converted: bool = False  # whether it was re-encoded locally
 
 
 def _file_for(data: bytes, output_format: str | None, metadata: Mapping[str, str]) -> _File:
-    """One returned raster image as it is to be saved.
+    """Prepare a returned raster image for saving.
 
-    output_format is one of OUTPUT_FORMATS, or None for the image as it came.
-    What format the data is in is read from the data, not from what the API
-    calls it (see format_holding). The bytes are kept as they came if no
-    format was asked for, or if the one asked for is the one they are in and
-    has nothing to add to them. Otherwise they are converted, to the format
-    asked for or, for an image in a format not in the table, to the fallback
-    format. metadata is recorded only in a format that was asked for and
-    records it: an image that falls back to such a format was not asked to
-    carry the prompt.
+    The bytes are kept unchanged if they are in a known format, and output_format
+    either is None or is that format and stores no metadata. Otherwise the image is
+    converted to output_format, or to the fallback format if that is None. A
+    fallback never stores metadata, because the user did not ask for a file that
+    contains the prompt.
 
-    Nothing the model returned is lost to a conversion: an image that
-    cannot be converted is kept as it came, with a warning. Only data that
-    is neither in a format in the table nor readable as an image is not
-    saved: _NotAnImageError.
+    An image that cannot be converted is saved unchanged, with a warning. Raises
+    _NotAnImageError if the data is neither in a known format nor readable as an
+    image.
     """
     returned = format_holding(data)
     target_format = None if output_format is None else format_named(output_format)
@@ -229,7 +218,7 @@ def _file_for(data: bytes, output_format: str | None, metadata: Mapping[str, str
                     *_encoded(image, target_format or FALLBACK_FORMAT, recorded), converted=True
                 )
             except UNREADABLE_IMAGE as e:
-                # It was read, so it is an image, and is kept though no copy could be made.
+                # It is a readable image, so save it even though it cannot be converted.
                 log.warning(
                     "A returned image could not be converted (%s); saving it as it came.", e
                 )
@@ -243,10 +232,10 @@ def _file_for(data: bytes, output_format: str | None, metadata: Mapping[str, str
 
 @contextmanager
 def _decoded(data: bytes) -> Iterator[tuple[Image.Image, str]]:
-    """data read in full as an image, for the block, and what Pillow calls its format.
+    """Decode data, and yield the image and Pillow's name for its format.
 
-    The image is turned the way it is displayed and is in a mode every
-    encoder here takes. Raises _NotAnImageError for data Pillow cannot read.
+    The image is upright, and in a mode that every encoder accepts. Raises
+    _NotAnImageError if Pillow cannot read the data.
     """
     try:
         stored = Image.open(io.BytesIO(data))
@@ -255,7 +244,7 @@ def _decoded(data: bytes) -> Iterator[tuple[Image.Image, str]]:
     with stored:
         try:
             stored.load()
-            # A copy has no EXIF data, so it is turned the way the original is displayed.
+            # A converted copy has no EXIF data, so rotate the pixels instead.
             image = in_png_mode(upright(stored))
         except UNREADABLE_IMAGE as e:
             raise _NotAnImageError(f"it could not be read as an image ({e})") from e
@@ -263,9 +252,10 @@ def _decoded(data: bytes) -> Iterator[tuple[Image.Image, str]]:
 
 
 def _encoded(image: Image.Image, target: Format, metadata: Mapping[str, str]) -> tuple[str, bytes]:
-    """(suffix, bytes) of image as target, or as the fallback format if target cannot hold it.
+    """Encode image as target, and return its suffix and bytes.
 
-    Raises what Pillow does for an image it cannot write.
+    Uses the fallback format if the image is too large for target. Raises
+    Pillow's errors if the image cannot be encoded.
     """
     if target.max_side is not None and max(image.size) > target.max_side:
         # Never lose a generated image to an encoder limit.
@@ -281,28 +271,27 @@ def _encoded(image: Image.Image, target: Format, metadata: Mapping[str, str]) ->
 
 
 def longest_expected_suffix(expected: int) -> str:
-    """How the longest file name of a run that saves expected images ends, after the run's name."""
+    """Return the longest suffix that a run saving expected images adds to its name."""
     return f"_{expected}{_LONGEST_SUFFIX}"
 
 
 class OutputFiles:
-    """The files one run writes, under the name reserved for it.
+    """Writes the files of one run, named <name>_<number>.<extension>.
 
-    Files are named <name>_<number>.<extension> in the reservation's
-    directory, and nothing is written once the reservation is given up.
+    The paths it reports start with the output directory as it was given.
 
-    output_format is one of OUTPUT_FORMATS to convert every image to, or None
-    to save each one as the model returned it; metadata is what a format that
-    records the request's options is given to record. record, if given, is
-    written beside each image as a sidecar, <name>_<number>.json, with what
-    is known of that image added to it; an SVG and its preview share one.
-    on_saved is called with the path of each image file, previews included,
-    once it and its sidecar are written: a caller told of an image finds the
-    whole of it there. What it raises is raised here: what a failure to tell
-    someone should cost is for the caller to say, by what it passes.
-
-    The paths reported are under the directory as it was given; on_saved is
-    given absolute ones, since by then the working directory may have moved.
+    Args:
+        reservation: The claim on the name and directory. Nothing can be written
+            once it is released.
+        output_format: One of OUTPUT_FORMATS to convert images to, or None to save
+            them as returned.
+        metadata: The request's options, for formats that can store them.
+        record: If given, it is written beside each image as a sidecar,
+            <name>_<number>.json, with details of that image. An SVG and its
+            preview share one.
+        on_saved: Called with the absolute path of each image file, including
+            previews, once the file and its sidecar are written. Its exceptions are
+            not caught.
     """
 
     def __init__(
@@ -319,11 +308,10 @@ class OutputFiles:
         self._metadata = metadata
         self._record = record
         if record is not None:
-            # Now, while nothing is paid for: a record that cannot be written
-            # (see sidecar_bytes) is the request's fault, or the name's, and
-            # not any image's. A sidecar names its file, so the name is in it.
-            a_file = image_entry(name=reservation.name, data=b"", position=1, returned=1)
-            sidecar_bytes(with_image(record, a_file))
+            # Check that the record can be stored as JSON before anything is paid for.
+            # A sidecar contains its image's file name, so include the run's name.
+            sample = image_entry(name=reservation.name, data=b"", position=1, returned=1)
+            sidecar_bytes(with_image(record, sample))
         self._on_saved = on_saved
         self._count = 0
 
@@ -332,50 +320,51 @@ class OutputFiles:
         images: tuple[ReturnedGroup, ...],
         progress: ResponseImages,
         *,
-        each_is_of_its_input: bool = False,
+        images_match_inputs: bool = False,
     ) -> None:
-        """Save what group_images() made of a response, noting in progress what became of each.
+        """Save the images of a response, and record the outcome of each in progress.
 
-        Every image has its position, and one that is not saved is
-        unsaved: one that is not an image, and one that could not be
-        written. If this raises, those after it are in neither list (see
-        ResponseImages.all_unsaved). An SVG and its preview are one image,
-        with one file number.
+        An image that is invalid or cannot be written is recorded as unsaved. If this
+        raises, the images after the failed one are not recorded (see
+        ResponseImages.all_unsaved).
 
-        each_is_of_its_input says that the images are an upscale's, one
-        for each input and in their order: a sidecar then says which input
-        its image is of, by the path the record gives it.
+        images_match_inputs says that each image was enlarged from the input at the
+        same position, which its sidecar then names.
 
         Raises WriteError if a file cannot be written.
         """
         for image in images:
             try:
-                self._save(image, progress, len(images), has_source=each_is_of_its_input)
-            except BaseException as e:  # an interrupt too; it is raised again
-                # Unless it was saved, or set down as unsaved, before the stop.
-                last = [known.position for known in progress.saved[-1:]]
-                last += [known.position for known in progress.unsaved[-1:]]
-                if image.position not in last:
-                    why = (
+                self._save(image, progress, len(images), has_source=images_match_inputs)
+            except BaseException as e:  # including interrupts; raised again
+                # Record the image as unsaved, unless it was recorded before the failure.
+                just_recorded = [known.position for known in progress.saved[-1:]]
+                just_recorded += [known.position for known in progress.unsaved[-1:]]
+                if image.position not in just_recorded:
+                    reason = (
                         f"it could not be written ({e.strerror})"
                         if isinstance(e, WriteError)
                         else _STOPPED_BEFORE_SAVED
                     )
-                    progress.unsaved.append(UnsavedImage(image.position, why))
+                    progress.unsaved.append(UnsavedImage(image.position, reason))
                 raise
 
     def _save(
         self, image: ReturnedGroup, progress: ResponseImages, returned: int, *, has_source: bool
     ) -> None:
-        """Write one returned image and its preview, or note it as unsaved with a warning."""
+        """Save one image and its preview.
+
+        Logs a warning if either is invalid. An invalid image is recorded as unsaved. An
+        invalid preview is only skipped.
+        """
         try:
             file = self._file_of(image.main, is_svg=image.is_svg)
         except _NotAnImageError as e:
-            # Kept before it is warned about: a stop during the warning does not lose it.
+            # Record it before logging, which an interrupt could cut short.
             progress.unsaved.append(UnsavedImage(image.position, str(e)))
             log.warning("Skipped returned image %d: %s.", image.position, e)
             return
-        # Made ready before anything is written, since the sidecar says what it is.
+        # Prepare the preview before writing anything, because the sidecar describes it.
         preview, no_preview = None, None
         if image.preview is not None:
             try:
@@ -411,7 +400,7 @@ class OutputFiles:
         self._announce(preview.suffix, " (SVG preview)")
 
     def _file_name(self, suffix: str) -> str:
-        """The name of the current number's file with this suffix."""
+        """Return the current image's file name with this suffix."""
         return f"{self._reservation.name}_{self._count}{suffix}"
 
     def _file_of(self, returned: ReturnedImage, *, is_svg: bool) -> _File:
@@ -422,36 +411,33 @@ class OutputFiles:
         return _file_for(returned.data, self._format, self._metadata)
 
     def _announce(self, suffix: str, note: str = "") -> None:
-        """Say that the current number's file with this suffix is saved."""
+        """Log that the current image's file with this suffix is saved, and call on_saved."""
         file_name = self._file_name(suffix)
         log.info("Saved: %s%s", self._reservation.display_directory / file_name, note)
         if self._on_saved is not None:
-            # Where the file is, whatever the working directory is by now.
+            # Absolute, because the working directory may have changed.
             self._on_saved(self._reservation.directory / file_name)
 
     def _create(self, suffix: str, data: bytes) -> Path:
-        """Write the current number's file with this suffix; returns its path.
+        """Write the current image's file with this suffix, and return its path.
 
-        The file is created exclusively: the run's name is its own, so one
-        that is there already was put there by something else, and is left
-        alone. A file that is not written in full is removed again, whether
-        the write failed or was interrupted, so that every file a run leaves
-        behind is whole. Raises WriteError if it cannot be written.
+        Never overwrites an existing file, and removes a file that was not written in
+        full. Raises WriteError if writing fails.
         """
         self._reservation.check_active()
         file_name = self._file_name(suffix)
         path = self._reservation.directory / file_name
         shown = self._reservation.display_directory / file_name
         try:
-            new_file = path.open("xb")  # by itself: a file in the way is not ours to remove
+            new_file = path.open("xb")  # not in the try below, which would remove an existing file
         except OSError as e:
             raise _write_error(e, shown) from e
         try:
-            # Closing is part of writing: it is when the last of the data goes to disk.
+            # Closing the file can fail too, because it writes the last of the data.
             with new_file:
                 new_file.write(data)
-        except BaseException as e:  # an interrupt too; it is raised again
-            # Whatever comes of removing it, the failure reported is the write's.
+        except BaseException as e:  # including interrupts; raised again
+            # Report the original failure, even if the file cannot be removed.
             with suppress(OSError):
                 path.unlink(missing_ok=True)
             if isinstance(e, OSError):

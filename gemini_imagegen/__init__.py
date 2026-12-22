@@ -1,8 +1,7 @@
 """Generate images with Google's Gemini (Nano Banana) image models.
 
-This module is the package's public interface: everything meant to be used
-from outside is imported here. The submodules are how it is put together, and
-what they hold beyond these names can change between releases.
+This module is the public interface. Anything in a submodule that is not
+exported here can change between releases.
 """
 
 from importlib import import_module
@@ -48,9 +47,9 @@ if TYPE_CHECKING:
 
 __version__ = version("gemini-imagegen")
 
-# The names that need the SDK, and the module each is in. Loading the SDK
-# takes a quarter of a second, which a command that sends nothing (--help,
-# gemini-imageinfo) should not pay, so these are imported when first asked for.
+# Names imported on first use, and the module each comes from. They need the
+# SDK, which takes a quarter of a second to load; --help and gemini-imageinfo
+# do without it.
 _NEEDS_THE_SDK = {
     "API_KEY_VARIABLES": "client",
     "REQUEST_TIMEOUT_SECONDS": "client",
@@ -60,8 +59,7 @@ _NEEDS_THE_SDK = {
 }
 
 
-# Hidden from a type checker, which would take it to mean that the package
-# has every name: the imports above tell it which ones there are.
+# Hidden from type checkers, which would otherwise accept any attribute name.
 if not TYPE_CHECKING:  # pragma: no branch
 
     def __getattr__(name: str) -> object:

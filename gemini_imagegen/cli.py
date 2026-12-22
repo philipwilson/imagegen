@@ -94,7 +94,7 @@ def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -
 def _api_key_from_file() -> "ApiKey | None":
     """Return the API key in the .env file of the working directory or the nearest above.
 
-    Returns None if there is no such file or no key in it. create_client() calls this
+    Returns None if there is no such file or no key in it. choose_client() calls this
     only if the environment does not decide which credentials to use. Raises
     RequestError if the file cannot be read.
     """

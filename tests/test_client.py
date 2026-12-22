@@ -1,4 +1,4 @@
-"""Tests of create_client() and CLIENT_ERRORS."""
+"""Tests of create_client(), choose_client() and CLIENT_ERRORS."""
 
 import importlib
 import importlib.util
@@ -74,11 +74,11 @@ def test_the_first_api_key_variable_that_is_set_wins(monkeypatch, variables, exp
 def test_a_key_is_looked_for_elsewhere_only_if_the_environment_has_none(monkeypatch):
     find_key = Mock(return_value=ApiKey(" found ", "a file"))
     with patch.object(genai, "Client") as mock_client:
-        client.create_client(find_key)
+        client.choose_client(find_key)
         assert mock_client.call_args.kwargs["api_key"] == "found"
         find_key.reset_mock()
         monkeypatch.setenv("GEMINI_API_KEY", "from-the-environment")
-        client.create_client(find_key)
+        client.choose_client(find_key)
         assert mock_client.call_args.kwargs["api_key"] == "from-the-environment"
     find_key.assert_not_called()
 
@@ -103,7 +103,7 @@ def test_a_key_that_cannot_be_sent_is_refused_without_quoting_it(monkeypatch, ke
 
 def test_a_blank_key_that_was_found_elsewhere_is_refused():
     with pytest.raises(CredentialsError, match="Cannot use a file: it is blank"):
-        client.create_client(Mock(return_value=ApiKey(" ", "a file")))
+        client.choose_client(Mock(return_value=ApiKey(" ", "a file")))
 
 
 def test_the_repr_of_a_key_does_not_show_it():
@@ -123,7 +123,7 @@ def test_create_client_forces_vertex_when_env_set(monkeypatch, yes, variable):
         patch("google.auth.default", return_value=(fake_creds, "adc-proj")),
         patch.object(genai, "Client") as mock_client,
     ):
-        client.create_client(Mock(return_value=ApiKey("found", "a file")))
+        client.choose_client(Mock(return_value=ApiKey("found", "a file")))
 
     mock_client.assert_called_once_with(
         vertexai=True,

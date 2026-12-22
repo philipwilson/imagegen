@@ -1179,7 +1179,7 @@ def test_a_reference_in_an_env_file_is_not_expanded(env_file, key_used, monkeypa
     assert key_used() == "${OTHER}"
 
 
-def test_an_env_file_without_a_key_leaves_the_choice_to_create_client(env_file, tmp_path, capsys):
+def test_an_env_file_without_a_key_leaves_the_choice_to_the_environment(env_file, tmp_path, capsys):
     env_file.write_text("GEMINI_API_KEY=\nOTHER=1\n")
     with patch("google.auth.default", return_value=(object(), None)):
         assert run(["A cat", "-o", str(tmp_path / "out")]) == cli.EXIT_FAILED
@@ -1230,6 +1230,22 @@ def test_an_api_key_in_an_env_file_that_cannot_be_sent_is_reported_without_quoti
     out, err = capsys.readouterr()
     assert f"Cannot use GEMINI_API_KEY from {env_file}" in json.loads(out)["error"]
     assert "not printable ASCII" in err
+    assert "secret" not in out + err
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("source", ["environment", "file"])
+def test_a_temporary_token_is_refused_as_an_api_key(
+    env_file, tmp_path, monkeypatch, capsys, source
+):
+    if source == "environment":
+        monkeypatch.setenv("GEMINI_API_KEY", "auth_tokens/secret")
+    else:
+        env_file.write_text("GEMINI_API_KEY=auth_tokens/secret\n")
+    output = tmp_path / "out"
+    assert run(["A cat", "--json", "-o", str(output)]) == cli.EXIT_FAILED
+    out, err = capsys.readouterr()
+    assert "it is a temporary token for the Live API" in json.loads(out)["error"]
     assert "secret" not in out + err
     assert not output.exists()
 
@@ -1409,7 +1425,7 @@ def test_a_sweep_reads_its_input_once(fake_api, tmp_path):
 
 def test_a_sweep_without_credentials_sends_nothing(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(
-        execution, "create_client", Mock(side_effect=CredentialsError("None found."))
+        execution, "choose_client", Mock(side_effect=CredentialsError("None found."))
     )
     argv = ["A cat", "--sweep", "temperature=0.5,1.5", "-o", str(tmp_path / "out")]
     assert run(argv) == cli.EXIT_FAILED
@@ -1585,7 +1601,7 @@ def test_an_interrupt_while_the_runs_are_made_ready_lists_them_all(monkeypatch, 
     def interrupted(_find_key: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(execution, "create_client", interrupted)
+    monkeypatch.setattr(execution, "choose_client", interrupted)
     argv = ["A cat", "--sweep", "temperature=0.1,0.5,1.0", "--json", "-o", str(tmp_path)]
     assert run(argv) == cli.EXIT_INTERRUPTED
     document = json.loads(capsys.readouterr().out)

@@ -358,7 +358,7 @@ request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio
 result = generate(request, "output")
 
 # Pass a client to reuse it across requests; otherwise each call creates one and
-# closes it. create_client() is what they use: it reads the environment as
+# closes it. create_client() makes the same client: it reads the environment as
 # described under Setup and sets a ten-minute timeout (REQUEST_TIMEOUT_SECONDS).
 # A google.genai.Client of your own works too, with whatever timeout you give it.
 from contextlib import closing

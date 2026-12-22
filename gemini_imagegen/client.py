@@ -27,6 +27,7 @@ __all__ = [
     "CLIENT_ERRORS",
     "REQUEST_TIMEOUT_SECONDS",
     "ApiKey",
+    "choose_client",
     "closed_afterwards",
     "create_client",
 ]
@@ -109,20 +110,27 @@ class ApiKey:
     source: str
 
 
-def create_client(find_key: Callable[[], ApiKey | None] | None = None) -> genai.Client:
-    """Create a client from the first credentials found, in this order:
+def create_client() -> genai.Client:
+    """Create a client from the first credentials that the environment gives, in this order:
 
     1. Application Default Credentials (Vertex AI), if the environment selects
        Vertex AI.
     2. The API key (Gemini Developer API) in the first variable in API_KEY_VARIABLES
        that is not blank.
-    3. The API key that find_key returns. It is called only at this point, and its
-       errors are passed on. The CLI uses it to read a .env file.
-    4. Application Default Credentials, which
+    3. Application Default Credentials, which
        `gcloud auth application-default login` sets up.
 
     Requests time out after REQUEST_TIMEOUT_SECONDS. Raises CredentialsError if
     there are no credentials, or if the first ones found cannot be used.
+    """
+    return choose_client(None)
+
+
+def choose_client(find_key: Callable[[], ApiKey | None] | None) -> genai.Client:
+    """Create a client as create_client() does, with one more place to look for a key.
+
+    find_key is called after step 2, only if the environment has decided nothing. Its
+    errors are passed on. The CLI uses it to read a .env file.
     """
     http_options = types.HttpOptions(timeout=REQUEST_TIMEOUT_SECONDS * 1000)
     vertex_variables = _vertex_variables()
@@ -168,9 +176,14 @@ def create_client(find_key: Callable[[], ApiKey | None] | None = None) -> genai.
 def _vertex_variables() -> list[str]:
     """Return the variables that select Vertex AI, or an empty list if it is not selected."""
     present = [name for name in _VERTEX_VARIABLES if name in os.environ]
-    selecting = [name for name in present if os.environ[name].lower() in _YES]
     # The first one that is set decides.
-    return selecting if selecting[:1] == present[:1] else []
+    if not present or not _means_yes(present[0]):
+        return []
+    return [name for name in present if _means_yes(name)]
+
+
+def _means_yes(variable: str) -> bool:
+    return os.environ[variable].lower() in _YES
 
 
 def _key_in_environment() -> ApiKey | None:
@@ -195,6 +208,12 @@ def _checked(key: ApiKey) -> str:
         raise CredentialsError(
             f"Cannot use {key.source}: it has a character that is not printable ASCII, so it "
             "is not an API key"
+        )
+    # The SDK refuses one only once a request is sent (google-genai 3.9, December 2026).
+    if value.startswith("auth_tokens/"):
+        raise CredentialsError(
+            f"Cannot use {key.source}: it is a temporary token for the Live API, which cannot "
+            "generate images. Use an API key."
         )
     return value
 

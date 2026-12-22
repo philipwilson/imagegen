@@ -16,14 +16,17 @@ left alone from one it had no word for.
 
 import hashlib
 import json
+import os
 import re
 import stat
+import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from PIL import Image
+from PIL.PngImagePlugin import PngImageFile
 
 from ._images import UNREADABLE_IMAGE
 from .errors import RequestError
@@ -97,6 +100,8 @@ _FLAGS_IN_TEXT = {
     "svg": ("svg_preview", "true"),
     "upscale": ("upscale", "true"),
 }
+# Every key of that text whose one value is a word, and the word.
+_MARKERS = {**dict(_FLAGS_IN_TEXT.values()), "mask_edit": "true"}
 
 
 @dataclass(frozen=True)
@@ -505,8 +510,8 @@ def _text_record(path: Path) -> Record:
     try:
         with Image.open(path) as image:
             # Other formats have entries of their own under some of the same keys.
-            info = image.info if image.format == "PNG" else {}
-            entries = {key: info[key] for key in METADATA_KEYS if key in info}
+            text = _text_of(image, path) if isinstance(image, PngImageFile) else {}
+            entries = {key: text[key] for key in METADATA_KEYS if key in text}
     except FileNotFoundError as e:
         raise RequestError(f"File not found: {path}") from e
     except UNREADABLE_IMAGE as e:
@@ -523,6 +528,66 @@ def _text_record(path: Path) -> Record:
     return Record(entries, options, lacks, unsaid=unsaid)
 
 
+def _text_of(image: PngImageFile, path: Path) -> Mapping[str, str]:
+    """All the text of the PNG open as image, which is the file at path.
+
+    Pillow has read the text that comes before the image data, and reads
+    what comes after it only along with the pixels. Few files have any
+    there, and a large image takes a while to decode, so the file is looked
+    through first for whether this one does. A PNG has other entries under
+    some of the same keys, a background colour for one, which are not text.
+    """
+    if _has_text_after_its_pixels(path):
+        return dict(image.text)
+    return {
+        key: value
+        for key, value in image.info.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _has_text_after_its_pixels(path: Path) -> bool:
+    """Whether the PNG at path has a chunk of text after its image data; no chunk is read."""
+    with path.open("rb") as file:
+        file.seek(len(_PNG_SIGNATURE))
+        past_pixels = False
+        while len(head := file.read(8)) == 8:
+            length, kind = struct.unpack(">I4s", head)
+            if kind == b"IDAT":
+                past_pixels = True
+            elif past_pixels and kind in _TEXT_CHUNKS:
+                return True
+            # Its data, and the checksum after it.
+            file.seek(length + 4, os.SEEK_CUR)
+    return False
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_TEXT_CHUNKS = (b"tEXt", b"zTXt", b"iTXt")
+
+
+def _fault_in(text: Mapping[str, object]) -> str | None:
+    """What text has that no request of version 2 writes, or None if it is as one writes it.
+
+    Text of that version is taken at its word about what was left alone, so
+    it has to be all there: with a word missing or misspelt, the request
+    made again would be another one, and nothing would say so.
+    """
+    if "model" not in text:
+        return "it names no model"
+    for key, word in _MARKERS.items():
+        if key in text and text[key] != word:
+            return f"its {key} is '{text[key]}', not '{word}'"
+    if "inputs" in text and not re.fullmatch("[1-9][0-9]*", str(text["inputs"])):
+        return f"its count of inputs is '{text['inputs']}'"
+    for key in ("mask_edit", "upscale"):
+        if key in text and "inputs" not in text:
+            return f"it has '{key}' and no count of inputs"
+    if "prompt" not in text and "upscale" not in text:
+        return "it has no prompt"
+    return None
+
+
 def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, object]:
     """The options of the request whose metadata() the PNG at path holds as text.
 
@@ -534,14 +599,21 @@ def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, obje
     sent, whether or not it was asked for, and None if none was. The values
     are passed on as they are for ImageRequest to check.
 
-    Raises RequestError if the temperature is not a number, or the text
-    is of a version later than this reads.
+    Raises RequestError if the temperature is not a number, if the text is
+    of a version later than this reads, or if it is of version 2 and not as
+    a request writes it.
     """
     version = text.get("record_version")
     if version not in (None, METADATA_VERSION):
         raise RequestError(
             f"Cannot read what {path} records: it is version {version} of that text, and "
             f"this gemini-imagegen reads up to version {METADATA_VERSION}"
+        )
+    fault = None if version is None else _fault_in(text)
+    if fault is not None:
+        raise RequestError(
+            f"Cannot read what {path} records: {fault}, which is not what version {version} "
+            "of that text holds"
         )
     options = {
         key: text[key]

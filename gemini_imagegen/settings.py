@@ -192,6 +192,7 @@ def build_plan(
     values = _swept_values(cast("Iterable[str]", given.get("sweep", ())), swept, explicit)
 
     runs: list[Run] = []
+    notices: list[str] = []
     seen: set[ImageRequest] = set()
     # With no sweep there is one combination, of nothing, and so one run.
     for texts in itertools.product(*values.values()):
@@ -200,6 +201,7 @@ def build_plan(
         chosen = _resolved([*layers, Layer({**explicit, **varied})])
         where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
         request = _request(chosen, shown, where)
+        notices += _notices_of_the_unsaid(chosen, inherited, shown)
         if request in seen:
             raise RequestError(
                 f"--sweep asks for the same request twice: {_sweep_text(combination)}"
@@ -217,10 +219,8 @@ def build_plan(
         tuple(runs),
         cast("Path", chosen["output_dir"].value),
         bool(chosen["sidecar"].value),
-        (
-            *_file_notices(chosen),
-            *_notices_of_the_unsaid(chosen, inherited, shown, {swept[key].field for key in values}),
-        ),
+        # Once each, however many runs of a sweep it is true of.
+        (*_file_notices(chosen), *dict.fromkeys(notices)),
     )
 
 
@@ -312,19 +312,19 @@ def _notices_of_the_unsaid(
     chosen: Mapping[str, _Chosen],
     inherited: Sequence[Layer],
     shown: Mapping[str, str],
-    swept: Iterable[str],
 ) -> list[str]:
     """A notice for each value used where a record could not say what the request had.
 
     The request made again is then not known to be the one recorded: the
-    value may be one it never had. swept are the fields a sweep sets, which
-    need no notice.
+    value may be one it never had. chosen is what one run resolved to, so
+    a value the user gave, a sweep's included, and one that gave way to
+    another get no notice.
     """
     notices = []
     for layer in inherited:
         for name in layer.unsaid:
             choice = chosen.get(name)
-            if choice is None or not choice.origin or name in swept:
+            if choice is None or not choice.origin:
                 continue
             notices.append(
                 f"{layer.origin[:1].upper()}{layer.origin[1:]} does not say whether "

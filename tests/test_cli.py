@@ -44,6 +44,7 @@ from tests.helpers import (
     refuse_to_create,
     response,
     save_with_sidecar,
+    text_moved_after_pixels,
 )
 
 
@@ -1758,3 +1759,56 @@ def test_like_an_older_png_says_nothing_of_an_option_that_is_swept(
     assert run(["--like", str(image), "--sweep", "temperature=0.1,0.9"]) == 0
     assert generate.call_count == 2
     assert "does not say whether" not in capsys.readouterr().err
+
+
+def test_like_a_png_of_a_later_version_sends_nothing_wherever_its_text_lies(
+    generate, tmp_path, capsys
+):
+    image = _png_recording(tmp_path / "saved.png", record_version="3", prompt="A cat")
+    assert run(["--like", str(text_moved_after_pixels(image))]) == 2
+    generate.assert_not_called()
+    assert "it is version 3 of that text" in capsys.readouterr().err
+
+
+def test_like_a_png_whose_text_is_after_its_pixels_asks_for_what_it_recorded(
+    generate, tmp_path, config_home, capsys
+):
+    _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\n')
+    metadata = ImageRequest("A cat", temperature=0.5).metadata()
+    image = text_moved_after_pixels(_png_recording(tmp_path / "saved.png", **metadata))
+    assert run(["--like", str(image)]) == 0
+    again = sent(generate)
+    assert (again.temperature, again.image_size) == (0.5, None)
+    assert "does not say whether" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        {"record_version": "2", "prompt": "boat"},
+        {**ImageRequest("A cat").metadata(), "google_search": "tru"},
+        {**ImageRequest("A cat").metadata(), "mask_edit": "true"},
+    ],
+)
+def test_like_a_png_of_version_two_that_is_not_whole_sends_nothing(
+    generate, tmp_path, config_home, capsys, text
+):
+    _standing(config_home, 'model = "pro"\naspect = "16:9"\n')
+    image = _png_recording(tmp_path / "saved.png", **text)
+    assert run(["--like", str(image)]) == 2
+    generate.assert_not_called()
+    assert "which is not what version 2 of that text holds" in capsys.readouterr().err
+
+
+def test_like_an_older_png_says_nothing_of_a_value_no_run_of_a_sweep_uses(
+    generate, tmp_path, config_home, capsys
+):
+    _standing(config_home, 'image-size = "1024x1024"\ntemperature = 1.5\n')
+    image = _png_recording(tmp_path / "saved.png", prompt="A cat")
+    assert run(["--like", str(image), "--sweep", "aspect=1:1,16:9"]) == 0
+    assert [call.args[0].image_size for call in generate.call_args_list] == [None, None]
+    err = capsys.readouterr().err
+    # The swept ratios displaced the size, in every run.
+    assert "--image-size" not in err
+    # And what both runs do use is said once.
+    assert err.count("does not say whether --temperature was set: using 1.5") == 1

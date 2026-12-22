@@ -230,24 +230,65 @@ def test_create_client_raises_when_adc_missing_project():
         client.create_client()
 
 
-@pytest.mark.parametrize(
-    ("variable", "adc_project", "named"),
-    [
-        ("GOOGLE_CLOUD_PROJECT", None, "project"),
-        ("GOOGLE_CLOUD_LOCATION", "adc-proj", "location"),
-        (None, "adc\nproj", "project"),
-    ],
-)
-def test_a_project_or_location_that_cannot_be_in_a_url_is_refused(
-    monkeypatch, variable, adc_project, named
-):
-    if variable:
-        monkeypatch.setenv(variable, "a\nb")
+@pytest.mark.parametrize("from_the_environment", [True, False])
+def test_a_project_that_cannot_be_in_a_url_is_refused(monkeypatch, from_the_environment):
+    if from_the_environment:
+        monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "a\nb")
+    adc_project = None if from_the_environment else "a\nb"
     with (
         patch("google.auth.default", return_value=(object(), adc_project)),
-        pytest.raises(CredentialsError, match=f"Cannot use the Google Cloud {named}: it has a"),
+        pytest.raises(CredentialsError, match="Cannot use the Google Cloud project: it has a"),
     ):
         client.create_client()
+
+
+# The SDK puts the location at the start of a host name.
+@pytest.mark.parametrize("location", ["us-central1/", "us-central1:443", "evil.example/", "a\nb"])
+def test_a_location_that_would_change_the_host_is_refused(monkeypatch, location):
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", location)
+    with (
+        patch("google.auth.default", return_value=(object(), "adc-proj")),
+        pytest.raises(CredentialsError, match="Cannot use GOOGLE_CLOUD_LOCATION"),
+    ):
+        client.create_client()
+
+
+def test_a_blank_location_is_the_global_one(monkeypatch):
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "")
+    with (
+        patch("google.auth.default", return_value=(object(), "adc-proj")),
+        patch.object(genai, "Client") as mock_client,
+    ):
+        client.create_client()
+    assert mock_client.call_args.kwargs["location"] == "global"
+
+
+def test_the_credentials_that_impersonate_a_service_account_are_checked_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(google.auth, "default", load_default_credentials)
+    account = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/a@example.com"
+    source = {
+        "type": "authorized_user",
+        "client_id": "a",
+        "client_secret": "b",
+        "refresh_token": "c",
+        "token": "secret\nmore",
+        "expiry": "2999-01-01T00:00:00Z",
+    }
+    path = tmp_path / "credentials.json"
+    path.write_text(
+        json.dumps(
+            {
+                "type": "impersonated_service_account",
+                "service_account_impersonation_url": f"{account}:generateAccessToken",
+                "source_credentials": source,
+            }
+        )
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(path))
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "a-project")
+    with pytest.raises(CredentialsError, match="does not hold valid credentials") as exc:
+        client.create_client()
+    assert "secret" not in "".join(traceback.format_exception(exc.value))
 
 
 @pytest.mark.parametrize("value", ["a\nb", "a "])

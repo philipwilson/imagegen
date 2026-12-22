@@ -7,6 +7,7 @@ The order of precedence is decided here. The CLI only supplies a function that r
 import importlib
 import logging
 import os
+import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ _YES = ("true", "1")
 # Names a file with Application Default Credentials.
 _ADC_FILE_VARIABLE = "GOOGLE_APPLICATION_CREDENTIALS"
 _QUOTA_PROJECT_VARIABLE = "GOOGLE_CLOUD_QUOTA_PROJECT"
+_LOCATION = re.compile(r"[A-Za-z0-9-]+")
 # The scope that the SDK asks for when it loads the credentials itself. Without it, a
 # service account's token request names no scope (seen against a local server,
 # December 2026).
@@ -141,15 +143,19 @@ def create_client(find_key: Callable[[], ApiKey | None] | None = None) -> genai.
             "`gcloud auth application-default set-quota-project PROJECT_ID`."
         )
 
-    location = os.environ.get("GOOGLE_CLOUD_LOCATION", "global")
-    for name, value in (("project", project), ("location", location)):
-        # Both become part of the URL, where the HTTP library raises an error that is not
-        # in CLIENT_ERRORS (seen with httpx2 2.18, December 2026).
-        if not _is_printable_ascii(str(value)):
-            raise CredentialsError(
-                f"Cannot use the Google Cloud {name}: it has a character that is not "
-                "printable ASCII"
-            )
+    # The project becomes part of the URL, where the HTTP library raises an error that is
+    # not in CLIENT_ERRORS (seen with httpx2 2.18, December 2026).
+    if not _is_printable_ascii(str(project)):
+        raise CredentialsError(
+            "Cannot use the Google Cloud project: it has a character that is not printable ASCII"
+        )
+    location = os.environ.get("GOOGLE_CLOUD_LOCATION") or "global"
+    # The location becomes part of the host name, so a slash in it would change the host.
+    if not _LOCATION.fullmatch(location):
+        raise CredentialsError(
+            "Cannot use GOOGLE_CLOUD_LOCATION: a location has only letters, digits and hyphens, "
+            "such as us-central1"
+        )
     return genai.Client(
         vertexai=True,
         project=project,
@@ -244,9 +250,16 @@ def _can_be_sent(credentials: google.auth.credentials.Credentials) -> bool:
     """
     headers = (getattr(credentials, name, None) for name in ("token", "quota_project_id"))
     scopes = getattr(credentials, "scopes", None)
-    return all(value is None or _is_header_value(value) for value in headers) and (
-        scopes is None
-        or (isinstance(scopes, Sequence) and all(isinstance(scope, str) for scope in scopes))
+    # Credentials that impersonate a service account hold the ones they do it with, which
+    # have no public name.
+    source = getattr(credentials, "_source_credentials", None)
+    return (
+        all(value is None or _is_header_value(value) for value in headers)
+        and (
+            scopes is None
+            or (isinstance(scopes, Sequence) and all(isinstance(scope, str) for scope in scopes))
+        )
+        and (source is None or _can_be_sent(source))
     )
 
 

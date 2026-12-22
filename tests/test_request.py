@@ -474,6 +474,7 @@ def test_custom_dimensions_range_is_inclusive(size):
 
 def test_metadata_lists_only_the_options_in_use(tmp_path):
     assert ImageRequest("a cat").metadata() == {
+        "record_version": "2",
         "prompt": "a cat",
         "model": "gemini-nano-banana-3",
         "aspect_ratio": "1:1",
@@ -481,6 +482,7 @@ def test_metadata_lists_only_the_options_in_use(tmp_path):
     base, mask = mask_files(tmp_path)
     request = ImageRequest("add a balloon", inputs=[base], mask=mask, transparent=True)
     assert request.metadata() == {
+        "record_version": "2",
         "prompt": "add a balloon",
         "model": "gemini-nano-banana-3",
         "background": "transparent",

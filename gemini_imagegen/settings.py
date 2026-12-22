@@ -82,10 +82,15 @@ class Layer:
 
     origin is said in an error about one of the values; it is empty for
     values the user gave explicitly, who knows where those came from.
+    unrecorded_options names the fields the layer's source is silent about
+    without that meaning they were left alone (see the same field of
+    Record): a value a lower layer gives one of them is used, and the user
+    is told.
     """
 
     values: Mapping[str, object]
     origin: str = ""
+    unrecorded_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -151,7 +156,9 @@ def load_plan(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
     config = _config(names_of(options, STANDING))
     inherited = [
         Layer(
-            {name: value for name, value in layer.values.items() if name not in unset}, layer.origin
+            {name: value for name, value in layer.values.items() if name not in unset},
+            layer.origin,
+            layer.unrecorded_options,
         )
         for layer in (config, *_recorded(given, unset))
     ]
@@ -186,6 +193,7 @@ def build_plan(
     values = _swept_values(cast("Iterable[str]", given.get("sweep", ())), swept, explicit)
 
     runs: list[Run] = []
+    notices: list[str] = []
     seen: set[ImageRequest] = set()
     # With no sweep there is one combination, of nothing, and so one run.
     for texts in itertools.product(*values.values()):
@@ -194,6 +202,7 @@ def build_plan(
         chosen = _resolved([*layers, Layer({**explicit, **varied})])
         where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
         request = _request(chosen, shown, where)
+        notices += _inherited_option_notices(chosen, inherited, shown)
         if request in seen:
             raise RequestError(
                 f"--sweep asks for the same request twice: {_sweep_text(combination)}"
@@ -211,7 +220,8 @@ def build_plan(
         tuple(runs),
         cast("Path", chosen["output_dir"].value),
         bool(chosen["sidecar"].value),
-        _file_notices(chosen),
+        # Once each, however many runs of a sweep it is true of.
+        (*_file_notices(chosen), *dict.fromkeys(notices)),
     )
 
 
@@ -297,6 +307,31 @@ def _file_notices(chosen: Mapping[str, _Chosen]) -> tuple[str, ...]:
         locations = ", ".join(location_of(item) for item in files)
         notices.append(f"Using the {name} named by {choice.origin}: {locations}")
     return tuple(notices)
+
+
+def _inherited_option_notices(
+    chosen: Mapping[str, _Chosen],
+    inherited: Sequence[Layer],
+    shown: Mapping[str, str],
+) -> list[str]:
+    """A notice for each value used where a record could not say what the request had.
+
+    The request made again is then not known to be the one recorded: the
+    value may be one it never had. chosen is what one run resolved to, so
+    a value the user gave, a sweep's included, and one that gave way to
+    another get no notice.
+    """
+    notices = []
+    for layer in inherited:
+        for name in layer.unrecorded_options:
+            choice = chosen.get(name)
+            if choice is None or not choice.origin:
+                continue
+            notices.append(
+                f"{layer.origin[:1].upper()}{layer.origin[1:]} does not say whether "
+                f"{shown.get(name, name)} was set: using {choice.value} from {choice.origin}"
+            )
+    return notices
 
 
 def _unset(given: Mapping[str, object], unsettable: Mapping[str, Option]) -> set[str]:
@@ -396,7 +431,7 @@ def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> list[Layer]:
             f"{image} was made from files its record does not name: give them again with "
             f"{flags}, or leave them out with --unset"
         )
-    layers = [Layer(record.options, f"the record of {image}")]
+    layers = [Layer(record.options, f"the record of {image}", record.unrecorded_options)]
     inputs = cast("tuple[Input, ...]", record.options.get("inputs", ()))
     source = None if record.image is None else record.image.source
     if source is not None and len(inputs) > 1:

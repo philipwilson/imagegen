@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 from PIL import Image
-from PIL.PngImagePlugin import PngInfo
+from PIL.PngImagePlugin import PngImageFile, PngInfo
 
 from gemini_imagegen import ImageOptions, ImageRequest, RequestError
 from gemini_imagegen.inputs import VideoFile
@@ -23,6 +23,7 @@ from gemini_imagegen.records import (
     sidecar_of,
     with_image,
 )
+from tests.helpers import png_with_text, text_moved_after_pixels
 
 
 def request_from(options: Any) -> ImageRequest:
@@ -556,3 +557,122 @@ def test_an_image_of_the_same_size_and_other_contents_is_refused(tmp_path):
     image.write_bytes(b"THE IMAGE")
     with pytest.raises(RequestError, match="is not the record of"):
         read_record(image)
+
+
+def test_a_png_says_that_what_it_does_not_name_was_left_alone(tmp_path):
+    record = read_record(in_a_png(ImageRequest("A cat", temperature=0.5), tmp_path / "saved.png"))
+    assert record.entries["record_version"] == "2"
+    # Named as their defaults, so that nothing else fills them in.
+    assert (record.options["image_size"], record.options["thinking_level"]) == (None, None)
+    assert record.options["google_search"] is False
+    assert record.options["temperature"] == 0.5
+    assert record.unrecorded_options == ()
+
+
+def test_an_older_png_cannot_say_what_was_left_alone(tmp_path):
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
+    record = read_record(image)
+    assert record.options.keys() == {"prompt", "model", "aspect_ratio"}
+    assert set(record.unrecorded_options) == {
+        "temperature",
+        "image_size",
+        "thinking_level",
+        "google_search",
+        "transparent",
+        "svg",
+        "upscale",
+    }
+    named = png_with_text(tmp_path / "named.png", prompt="A cat", temperature="0.5")
+    assert "temperature" not in read_record(named).unrecorded_options
+
+
+def test_a_png_of_a_later_version_is_not_guessed_at(tmp_path):
+    image = png_with_text(tmp_path / "saved.png", record_version="3", prompt="A cat")
+    with pytest.raises(RequestError, match="it is version 3 of that text") as refused:
+        read_record(image)
+    assert "reads up to version 2" in str(refused.value)
+
+
+def test_a_png_is_read_whole_wherever_its_text_lies(tmp_path):
+    request_ = ImageRequest("A cat", temperature=0.5, google_search=True)
+    image = text_moved_after_pixels(in_a_png(request_, tmp_path / "saved.png"))
+    record = read_record(image)
+    assert record.unrecorded_options == ()
+    assert (record.options["temperature"], record.options["google_search"]) == (0.5, True)
+    # Some of it before the pixels and some after.
+    split = in_a_png(request_, tmp_path / "split.png")
+    record = read_record(text_moved_after_pixels(split, "record_version", "temperature"))
+    assert record.unrecorded_options == ()
+    assert (record.options["temperature"], record.options["prompt"]) == (0.5, "A cat")
+
+
+def test_text_after_the_pixels_says_what_files_the_request_had(tmp_path):
+    image = png_with_text(
+        tmp_path / "saved.png", prompt="A hat", model="gemini-nano-banana-3", inputs="1"
+    )
+    assert read_record(text_moved_after_pixels(image, "inputs")).lacks == ("inputs",)
+    masked = png_with_text(tmp_path / "masked.png", prompt="A hat", inputs="1", mask_edit="true")
+    assert read_record(text_moved_after_pixels(masked)).lacks == ("inputs", "mask")
+
+
+def test_a_later_version_after_the_pixels_is_not_guessed_at_either(tmp_path):
+    image = png_with_text(tmp_path / "saved.png", record_version="3", prompt="A cat")
+    with pytest.raises(RequestError, match="it is version 3 of that text"):
+        read_record(text_moved_after_pixels(image, "record_version"))
+
+
+def test_what_follows_the_end_of_a_png_is_not_its_text(tmp_path, monkeypatch):
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat")
+    with image.open("ab") as file:
+        file.write(b"\0\0\0\x08tEXtprompt\0B\0\0\0\0")
+    # Pillow's text decodes the pixels, which nothing here calls for.
+    monkeypatch.setattr(PngImageFile, "text", property(lambda _: pytest.fail("decoded")))
+    assert read_record(image).entries == {"prompt": "A cat"}
+
+
+def test_a_png_entry_that_is_not_text_is_not_read_as_text(tmp_path):
+    image = tmp_path / "saved.png"
+    pnginfo = PngInfo()
+    pnginfo.add_text("prompt", "A cat")
+    # A background colour, which Pillow keeps under the key of the transparency marker.
+    Image.new("P", (4, 4)).save(image, pnginfo=pnginfo, background=0)
+    assert read_record(image).entries == {"prompt": "A cat"}
+
+
+@pytest.mark.parametrize(
+    ("text", "fault"),
+    [
+        ({"model": None}, "it names no model"),
+        ({"google_search": "tru"}, "its google_search is 'tru', not 'true'"),
+        ({"svg_preview": "ture"}, "its svg_preview is 'ture'"),
+        ({"background": "clear"}, "its background is 'clear', not 'transparent'"),
+        ({"inputs": "0"}, "its count of inputs is '0'"),
+        ({"inputs": "some"}, "its count of inputs is 'some'"),
+        ({"mask_edit": "true"}, "it has 'mask_edit' and no count of inputs"),
+        ({"upscale": "true"}, "it has 'upscale' and no count of inputs"),
+        ({"prompt": None}, "it has no prompt"),
+    ],
+)
+def test_version_two_text_that_no_request_writes_is_refused(tmp_path, text, fault):
+    whole = {"record_version": "2", "prompt": "A cat", "model": "gemini-nano-banana-3", **text}
+    image = png_with_text(
+        tmp_path / "saved.png", **{key: value for key, value in whole.items() if value is not None}
+    )
+    with pytest.raises(RequestError, match=r"Cannot read what .* records") as refused:
+        read_record(image)
+    assert fault in str(refused.value)
+    assert "which is not what version 2 of that text holds" in str(refused.value)
+
+
+def test_text_with_no_version_is_read_for_what_it_has(tmp_path):
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", google_search="tru", inputs="0")
+    record = read_record(image)
+    assert "google_search" not in record.options
+    assert record.lacks == ("inputs",)
+
+
+def test_an_upscale_of_version_two_has_no_prompt(tmp_path):
+    upscale = ImageRequest(inputs=[tmp_path / "small.png"], upscale=True, image_size="4K")
+    record = read_record(in_a_png(upscale, tmp_path / "saved.png"))
+    assert record.options["upscale"] is True
+    assert record.lacks == ("inputs",)

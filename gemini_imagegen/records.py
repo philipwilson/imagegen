@@ -9,25 +9,30 @@ stood in its response, so that the record of one image is not taken for
 another's.
 
 A PNG this package converts to holds, in its text, what was sent; it says
-how many inputs there were and not which.
+how many inputs there were and not which. From version 2 of that text, what
+it does not say was left at its default; older text does not tell an option
+left alone from one it had no word for.
 """
 
 import hashlib
 import json
+import os
 import re
 import stat
+import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from PIL import Image
+from PIL.PngImagePlugin import PngImageFile
 
 from ._images import UNREADABLE_IMAGE
 from .errors import RequestError
 from .inputs import ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
 from .models import MODEL_SPECS
-from .request import METADATA_KEYS, ImageRequest
+from .request import METADATA_KEYS, METADATA_VERSION, ImageRequest
 
 __all__ = [
     "RECORD_FORMAT",
@@ -77,6 +82,17 @@ _KEYS_OF_VERSION_1 = frozenset(
 _KEYS = {1: _KEYS_OF_VERSION_1, 2: _KEYS_OF_VERSION_1 | {"image"}}
 _READABLE_VERSIONS = tuple(sorted(_KEYS))
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# The options a PNG's text names only when they are set, and what each is
+# when the text, being whole, does not name it.
+_DEFAULTS_IN_TEXT: dict[str, object] = {
+    "temperature": None,
+    "image_size": None,
+    "thinking_level": None,
+    "google_search": False,
+    "transparent": False,
+    "svg": False,
+    "upscale": False,
+}
 # The options a PNG's text states as a word under a key of its own.
 _FLAGS_IN_TEXT = {
     "google_search": ("google_search", "true"),
@@ -84,6 +100,8 @@ _FLAGS_IN_TEXT = {
     "svg": ("svg_preview", "true"),
     "upscale": ("upscale", "true"),
 }
+# Every key of that text whose one value is a word, and the word.
+_MARKERS = {**dict(_FLAGS_IN_TEXT.values()), "mask_edit": "true"}
 
 
 @dataclass(frozen=True)
@@ -129,6 +147,10 @@ class Record:
         lacks: The options the request had that the file does not name:
             'inputs' or 'mask', for a PNG's text, which says only that there
             were some. The request cannot be made again without them.
+        unrecorded_options: The options the file is silent about without that meaning
+            they were left at their defaults: for a PNG's text from before
+            its version 2. Whatever else sets one of them is not
+            contradicted by the record, and is not confirmed by it either.
         image: The file a sidecar was written for; None for a PNG's text,
             a version 1 sidecar and a record of no file in particular.
     """
@@ -137,6 +159,7 @@ class Record:
     options: Mapping[str, object]
     lacks: tuple[str, ...] = ()
     image: RecordedImage | None = None
+    unrecorded_options: tuple[str, ...] = ()
 
 
 def sidecar_of(image: Path) -> Path:
@@ -487,8 +510,8 @@ def _text_record(path: Path) -> Record:
     try:
         with Image.open(path) as image:
             # Other formats have entries of their own under some of the same keys.
-            info = image.info if image.format == "PNG" else {}
-            entries = {key: info[key] for key in METADATA_KEYS if key in info}
+            text = _text_of(image, path) if isinstance(image, PngImageFile) else {}
+            entries = {key: text[key] for key in METADATA_KEYS if key in text}
     except FileNotFoundError as e:
         raise RequestError(f"File not found: {path}") from e
     except UNREADABLE_IMAGE as e:
@@ -496,19 +519,105 @@ def _text_record(path: Path) -> Record:
     lacks: tuple[str, ...] = ("inputs",) if "inputs" in entries or "upscale" in entries else ()
     if "mask_edit" in entries:
         lacks = ("inputs", "mask")
-    return Record(entries, _options_from_text(entries), lacks)
+    options = _options_from_text(entries, path)
+    unrecorded_options = (
+        ()
+        if "record_version" in entries
+        else tuple(name for name in _DEFAULTS_IN_TEXT if name not in options)
+    )
+    return Record(entries, options, lacks, unrecorded_options=unrecorded_options)
 
 
-def _options_from_text(text: Mapping[str, object]) -> dict[str, object]:
-    """The options of the request whose metadata() a PNG holds as text.
+def _text_of(image: PngImageFile, path: Path) -> Mapping[str, str]:
+    """All the text of the PNG open as image, which is the file at path.
 
-    What the text does not say is left out: it names neither the inputs nor
-    the mask, nor the output format. The aspect ratio is the one that was
+    Pillow has read the text that comes before the image data, and reads
+    what comes after it only along with the pixels. Few files have any
+    there, and a large image takes a while to decode, so the file is looked
+    through first for whether this one does. A PNG has other entries under
+    some of the same keys, a background colour for one, which are not text.
+    """
+    if _has_trailing_text(path):
+        return dict(image.text)
+    return {
+        key: value
+        for key, value in image.info.items()
+        if isinstance(key, str) and isinstance(value, str)
+    }
+
+
+def _has_trailing_text(path: Path) -> bool:
+    """Whether the PNG at path has a chunk of text after its image data; no chunk is read."""
+    with path.open("rb") as file:
+        file.seek(len(_PNG_SIGNATURE))
+        past_pixels = False
+        while len(head := file.read(8)) == 8:
+            length, kind = struct.unpack(">I4s", head)
+            if kind == b"IDAT":
+                past_pixels = True
+            elif past_pixels and kind in _TEXT_CHUNKS:
+                return True
+            elif kind == b"IEND":
+                # Whatever follows is not part of the PNG.
+                break
+            # Its data, and the checksum after it.
+            file.seek(length + 4, os.SEEK_CUR)
+    return False
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_TEXT_CHUNKS = (b"tEXt", b"zTXt", b"iTXt")
+
+
+def _metadata_error(text: Mapping[str, object]) -> str | None:
+    """What text has that no request of version 2 writes, or None if it is as one writes it.
+
+    Text of that version is taken at its word about what was left alone, so
+    it has to be all there: with a word missing or misspelt, the request
+    made again would be another one, and nothing would say so.
+    """
+    if "model" not in text:
+        return "it names no model"
+    for key, word in _MARKERS.items():
+        if key in text and text[key] != word:
+            return f"its {key} is '{text[key]}', not '{word}'"
+    if "inputs" in text and not re.fullmatch("[1-9][0-9]*", str(text["inputs"])):
+        return f"its count of inputs is '{text['inputs']}'"
+    for key in ("mask_edit", "upscale"):
+        if key in text and "inputs" not in text:
+            return f"it has '{key}' and no count of inputs"
+    if "prompt" not in text and "upscale" not in text:
+        return "it has no prompt"
+    return None
+
+
+def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, object]:
+    """The options of the request whose metadata() the PNG at path holds as text.
+
+    It names neither the inputs nor the mask, nor the output format, and
+    they are left out. Of the options it can name, text of version 2 is
+    whole: one it does not name was left at its default, and is given here
+    as that default, so that nothing else fills it in. Older text has no
+    version, and what it does not name is left out. The aspect ratio is the one that was
     sent, whether or not it was asked for, and None if none was. The values
     are passed on as they are for ImageRequest to check.
 
-    Raises RequestError if the temperature is not a number.
+    Raises RequestError if the temperature is not a number, if the text is
+    of a version later than this reads, or if it is of version 2 and not as
+    a request writes it.
     """
+    version = text.get("record_version")
+    if version not in (None, METADATA_VERSION):
+        raise RequestError(
+            f"Cannot read what {path} records: it is version {version} of that text, and "
+            f"this gemini-imagegen reads up to version {METADATA_VERSION}"
+        )
+    fault = None if version is None else _metadata_error(text)
+    if fault is not None:
+        raise RequestError(
+            f"Cannot read what {path} records: {fault}, which is not what version {version} "
+            "of that text holds"
+        )
     options = {
         key: text[key]
         for key in ("prompt", "aspect_ratio", "image_size", "thinking_level")
@@ -530,4 +639,6 @@ def _options_from_text(text: Mapping[str, object]) -> dict[str, object]:
     for option, (key, word) in _FLAGS_IN_TEXT.items():
         if text.get(key) == word:
             options[option] = True
+    if version is not None:
+        options = {**_DEFAULTS_IN_TEXT, **options}
     return options

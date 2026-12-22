@@ -1,6 +1,7 @@
 """Fakes and fixtures shared by the test modules."""
 
 import io
+import struct
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from datetime import datetime
@@ -10,6 +11,7 @@ from typing import Any
 
 from google.genai import types
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import ImageRequest, SavedImage, UnsavedImage
 from gemini_imagegen.naming import timed_name
@@ -22,6 +24,37 @@ from gemini_imagegen.output import (
 )
 from gemini_imagegen.records import image_entry, record_of, sidecar_bytes, sidecar_of, with_image
 from gemini_imagegen.reservation import reserved
+
+
+def png_with_text(path: Path, **text: str) -> Path:
+    """A small PNG saved at path with text in it."""
+    pnginfo = PngInfo()
+    for key, value in text.items():
+        pnginfo.add_text(key, value)
+    Image.new("RGB", (4, 4)).save(path, pnginfo=pnginfo)
+    return path
+
+
+def text_moved_after_pixels(image: Path, *only: str) -> Path:
+    """The PNG at image with its text after its image data, where an editor may put it.
+
+    All of its text, or only the text under the keys named.
+    """
+    data = image.read_bytes()
+    chunks, at = [], 8
+    while at < len(data):
+        (length,) = struct.unpack(">I", data[at : at + 4])
+        chunks.append(data[at : at + 12 + length])
+        at += 12 + length
+    moved = [
+        chunk
+        for chunk in chunks
+        if chunk[4:8] in (b"tEXt", b"zTXt", b"iTXt")
+        and (not only or chunk[8:].split(b"\0")[0].decode() in only)
+    ]
+    kept = [chunk for chunk in chunks if chunk not in moved]
+    image.write_bytes(data[:8] + b"".join([*kept[:-1], *moved, kept[-1]]))
+    return image
 
 
 def png_bytes(color="red", mode="RGB", size=(4, 4)):

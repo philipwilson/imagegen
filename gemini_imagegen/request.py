@@ -17,6 +17,7 @@ __all__ = [
     "CUSTOM_DIMENSION_MIN",
     "DEFAULT_ASPECT_RATIO",
     "METADATA_KEYS",
+    "METADATA_VERSION",
     "UPSCALE_IMAGE_SIZES",
     "ImageOptions",
     "ImageRequest",
@@ -38,8 +39,15 @@ CUSTOM_DIMENSION_MAX = 2048
 # Sizes an upscale can target; the Gemini API answered HTTP 400 to 1K (verified
 # December 2026). 8K needs an input of at least 2K (Google's docs).
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
+# Which meaning the text of ImageRequest.metadata() has, under its
+# record_version. From version 2 the text is whole: an option it could say
+# and does not was left at its default. Text with no version is from before
+# that, when an option at its default and one that was not written looked the
+# same. A change an older reader would get wrong takes the next number.
+METADATA_VERSION = "2"
 # The keys ImageRequest.metadata() writes, which gemini-imageinfo shows.
 METADATA_KEYS = (
+    "record_version",
     "prompt",
     "model",
     "aspect_ratio",
@@ -251,6 +259,7 @@ class ImageRequest:
     def metadata(self) -> dict[str, str]:
         """The options as text, under some of METADATA_KEYS, for embedding in the output."""
         optional = {
+            "record_version": METADATA_VERSION,
             "prompt": self.prompt or None,
             "model": self.model_id,
             "aspect_ratio": self.effective_aspect_ratio,

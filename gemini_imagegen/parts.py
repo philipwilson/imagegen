@@ -4,11 +4,12 @@ import io
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 
 from google.genai import types
 from PIL import Image, UnidentifiedImageError
 
-from ._images import UNREADABLE_IMAGE, in_png_mode, upright
+from ._images import UNREADABLE_IMAGE, in_eight_bits, in_png_mode, upright
 from .errors import RequestError
 from .formats import format_holding
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
@@ -43,6 +44,9 @@ _HEIF_MIME_TYPES = {
 # The EXIF orientation tag, and its values that swap width and height.
 _EXIF_ORIENTATION = 0x0112
 _ORIENTATIONS_ON_THE_SIDE = frozenset({5, 6, 7, 8})
+# The brightest value, of 255, that does not count as white in a mask. The API refuses a
+# mask without white, and reads 16-bit masks: it refused one that was 1000 of 65535
+# throughout, and edited only the white part of another (verified December 2026).
 _MASK_WHITE_ABOVE = 127
 # Added to the error for a file that was assumed to be an image but is not one.
 _ACCEPTED_INPUTS = (
@@ -111,7 +115,12 @@ def _base_image_part(path: Path, read: Reader) -> tuple[types.Part, tuple[int, i
     if mime_type not in _HEIF_MIME_TYPES.values():
         with _decoded(data, path, "image") as image:
             has_alpha = "A" in image.getbands() or "transparency" in image.info
-            if has_alpha and _extrema(image.convert("RGBA").getchannel("A"))[0] < 255:
+            # The API refused a 16-bit grey PNG that only marks a colour as transparent
+            # (verified December 2026).
+            if (
+                has_alpha
+                and _extrema(in_eight_bits(image).convert("RGBA").getchannel("A"))[0] < 255
+            ):
                 raise RequestError(
                     "The base image has transparent pixels, which mask editing does not "
                     f"accept: {path}"
@@ -132,11 +141,20 @@ def _mask_part(path: Path, base_size: tuple[int, int] | None, read: Reader) -> t
                 f"The mask is {mask.width}x{mask.height} but the base image is "
                 f"{base_size[0]}x{base_size[1]}; they must match exactly"
             )
-        _, brightest = _extrema(mask.convert("L"))
-        if brightest <= _MASK_WHITE_ABOVE:
+        if _brightest(mask) <= _MASK_WHITE_ABOVE:
             raise RequestError("The mask has no white pixels; white marks the area to edit")
     blob = types.Blob(data=data, mime_type="image/png")
     return _labelled(blob, types.ImageReferenceType.MASK)
+
+
+def _brightest(mask: Image.Image) -> int:
+    """Return the brightest shade in mask, as a value of 255."""
+    if mask.mode == "I;16":
+        # The upper 8 bits. Converting the whole mask first would take several times the
+        # memory.
+        _, highest = cast("tuple[int, int]", mask.getextrema())
+        return highest >> 8
+    return _extrema(mask.convert("L"))[1]
 
 
 def _labelled(blob: types.Blob, role: types.ImageReferenceType) -> types.Part:

@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import ImageRequest, RequestError, formats, generate, parts
 from tests.helpers import fake_client, mask_files, png_bytes
@@ -90,6 +91,13 @@ def test_a_mode_png_cannot_hold_is_converted(tmp_path, mode, sent_mode):
     with Image.open(io.BytesIO(blob(tmp_path, scan).data)) as png:
         assert png.format == "PNG"
         assert png.mode == sent_mode
+
+
+def test_a_scan_in_16_bits_is_sent_with_its_brightness(tmp_path):
+    scan = tmp_path / "scan.tiff"
+    Image.new("I;16B", (8, 8), 1000).save(scan)  # big-endian, as some scanners write it
+    with Image.open(io.BytesIO(blob(tmp_path, scan).data)) as png:
+        assert (png.format, png.getpixel((0, 0))) == ("PNG", 1000)
 
 
 def test_a_converted_image_is_turned_the_way_its_exif_data_says(tmp_path):
@@ -237,6 +245,28 @@ def test_a_mask_pixel_counts_as_white_above_mid_grey(tmp_path, brightest, accept
             sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 
+@pytest.mark.parametrize(
+    ("brightest", "accepted"), [(1000, False), (32767, False), (32768, True), (65535, True)]
+)
+def test_a_mask_in_16_bits_is_checked_for_white_too(tmp_path, brightest, accepted):
+    base, mask = mask_files(tmp_path)
+    Image.new("I;16", (8, 8), brightest).save(mask)
+    if accepted:
+        _, mask_part = sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+        assert mask_part.inline_data.data == mask.read_bytes()
+    else:
+        with pytest.raises(RequestError, match="no white pixels"):
+            sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+
+
+def test_a_text_entry_called_transparency_is_not_taken_for_a_colour(tmp_path):
+    base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
+    text = PngInfo()
+    text.add_text("transparency", "false")
+    Image.new("I;16", (8, 8), 65535).save(base, pnginfo=text)
+    sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+
+
 def test_a_check_on_a_mask_is_not_reported_as_a_file_that_cannot_be_read(tmp_path):
     base, mask = mask_files(tmp_path, mask_format="JPEG")
     with pytest.raises(RequestError) as exc:
@@ -258,6 +288,19 @@ def test_mask_rejects_base_with_transparent_pixels(tmp_path):
     Image.new("L", (8, 8), 255).save(mask)
     with pytest.raises(RequestError, match="transparent pixels"):
         sent(tmp_path, "x", inputs=[base], mask=mask)
+
+
+@pytest.mark.parametrize(("transparent", "accepted"), [(32768, False), (65535, True)])
+def test_mask_checks_a_16_bit_base_for_the_colour_it_marks_transparent(
+    tmp_path, transparent, accepted
+):
+    base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
+    Image.new("I;16", (8, 8), 32768).save(base, transparency=transparent)
+    if accepted:
+        sent(tmp_path, "x", inputs=[base], mask=mask)
+    else:
+        with pytest.raises(RequestError, match="transparent pixels"):
+            sent(tmp_path, "x", inputs=[base], mask=mask)
 
 
 @pytest.mark.parametrize(

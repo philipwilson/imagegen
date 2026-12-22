@@ -108,7 +108,7 @@ def test_a_client_that_is_passed_in_is_used_and_left_open(tmp_path):
 
 def test_a_client_generate_creates_is_closed_even_if_the_run_fails(tmp_path, monkeypatch):
     client, _ = fake_client([response(image_part()), errors.ServerError(500, {})])
-    monkeypatch.setattr(execution, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda _api_key: client)
     generate(ImageRequest("a cat"), tmp_path)
     assert client.closed == 1
     with pytest.raises(GenerationError):
@@ -117,7 +117,7 @@ def test_a_client_generate_creates_is_closed_even_if_the_run_fails(tmp_path, mon
 
 
 def test_input_files_are_read_before_a_client_is_created(tmp_path, monkeypatch):
-    def no_client():
+    def no_client(_api_key):
         raise AssertionError("a client was created")
 
     monkeypatch.setattr(execution, "create_client", no_client)
@@ -612,7 +612,7 @@ def test_several_requests_share_one_client_which_is_closed_once(tmp_path, monkey
     with execution.prepared(requests, tmp_path) as runs:
         files = [run.send().files for run in runs]
         assert client.closed == 0
-    execution.create_client.assert_called_once_with()  # type: ignore[attr-defined]
+    execution.create_client.assert_called_once_with(None)  # type: ignore[attr-defined]
     assert client.closed == 1
     assert [call["config"].temperature for call in calls] == [0.5, 1.5]
     assert files == [(tmp_path / "cat_0.5_1.jpg",), (tmp_path / "cat_1.5_1.jpg",)]
@@ -669,7 +669,7 @@ def test_a_client_that_fails_to_close_does_not_replace_what_the_run_came_to(
 ):
     client, _ = fake_client([response(image_part()), OSError("request failed")])
     client.close = Mock(side_effect=failure)
-    monkeypatch.setattr(execution, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda _api_key: client)
     result = generate(ImageRequest("a cat"), tmp_path, name="cat")
     assert result.files == (tmp_path / "cat_1.png",)
     assert "Could not close the connection to the API" in caplog.text
@@ -680,7 +680,7 @@ def test_a_client_that_fails_to_close_does_not_replace_what_the_run_came_to(
 def test_an_interrupt_survives_a_client_that_fails_to_close(tmp_path, monkeypatch):
     client, _ = fake_client([response(image_part()), KeyboardInterrupt()])
     client.close = Mock(side_effect=OSError("socket gone"))
-    monkeypatch.setattr(execution, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda _api_key: client)
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
     assert stopped.value.result.files == (tmp_path / "cat_1.png",)
@@ -689,7 +689,7 @@ def test_an_interrupt_survives_a_client_that_fails_to_close(tmp_path, monkeypatc
 def test_a_bug_in_closing_the_client_is_not_hidden(tmp_path, monkeypatch):
     client, _ = fake_client()
     client.close = Mock(side_effect=TypeError("a bug"))
-    monkeypatch.setattr(execution, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda _api_key: client)
     with pytest.raises(TypeError, match="a bug"):
         generate(ImageRequest("a cat"), tmp_path)
 
@@ -959,7 +959,7 @@ def test_a_bug_before_anything_was_saved_has_nothing_added(tmp_path, fake_api):
 def test_an_interrupt_while_cleaning_up_keeps_what_the_run_came_to(tmp_path, monkeypatch):
     client, _ = fake_client()
     client.close = Mock(side_effect=KeyboardInterrupt())
-    monkeypatch.setattr(execution, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda _api_key: client)
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("a cat"), tmp_path, name="cat")
     assert stopped.value.result.files == (tmp_path / "cat_1.jpg",)
@@ -1105,7 +1105,7 @@ def test_images_in_hand_are_accounted_for_when_the_run_stops_before_saving(
 def test_an_interrupt_while_cleaning_up_after_a_failure_keeps_what_was_saved(tmp_path, monkeypatch):
     client, _ = fake_client([response(image_part()), OSError("request failed")])
     client.close = Mock(side_effect=KeyboardInterrupt())
-    monkeypatch.setattr(execution, "create_client", lambda: client)
+    monkeypatch.setattr(execution, "create_client", lambda _api_key: client)
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("a cat", number=2), tmp_path, name="cat")
     assert stopped.value.result.files == (tmp_path / "cat_1.png",)

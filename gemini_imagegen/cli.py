@@ -90,33 +90,40 @@ def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -
     return prompt
 
 
-def _load_api_key_file() -> None:
-    """Load an API key from a .env file in the working directory or the nearest one above.
+def _api_key_from_file() -> str | None:
+    """Return the API key in the .env file of the working directory or the nearest above.
 
-    Only sets variables that hold an API key and are not set already. Raises
-    RequestError if the file cannot be read.
+    Returns None if the file holds no key, or if the environment already decides which
+    credentials to use. Raises RequestError if the file or its key cannot be used.
     """
     # Imported here because it loads the SDK, which --help does without.
-    from .client import API_KEY_VARIABLES  # noqa: PLC0415
+    from .client import (  # noqa: PLC0415
+        API_KEY_VARIABLES,
+        api_key_problem,
+        environment_decides,
+    )
 
     variable, on = _DOTENV_DISABLED
-    if os.environ.get(variable, "").strip().lower() in on:
-        return
+    if environment_decides() or os.environ.get(variable, "").strip().lower() in on:
+        return None
     path = find_dotenv(usecwd=True)
     if not path:
-        return
+        return None
     try:
         found = dotenv_values(path, encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise RequestError(f"Cannot read {path}: {e}") from e
-    for name, value in found.items():
-        # Load only API keys. The file may come from someone else's checkout, so it
-        # must not decide where requests are sent or which credentials are used. A
-        # variable that is already set is skipped, even if the file's value is bad.
-        if name in API_KEY_VARIABLES and value and name not in os.environ:
-            if "\0" in value:  # invalid in the environment; do not show the key
-                raise RequestError(f"Cannot use {name} from {path}: it has a null character in it")
-            os.environ[name] = value
+    # Take only an API key. The file may come from someone else's checkout, so it must
+    # not decide where requests are sent or which other credentials are used.
+    for name in API_KEY_VARIABLES:
+        key = (found.get(name) or "").strip()
+        # A variable that the environment sets to nothing stays empty.
+        if key and name not in os.environ:
+            problem = api_key_problem(key)
+            if problem is not None:
+                raise RequestError(f"Cannot use {name} from {path}: {problem}")
+            return key
+    return None
 
 
 def _not_sent(runs: Sequence[Run], reason: str) -> list[RunOutcome]:
@@ -187,7 +194,7 @@ def _run(arguments: Sequence[str]) -> int:
     outcomes: list[RunOutcome] = []
     plan: Plan | None = None
     try:
-        _load_api_key_file()
+        api_key = _api_key_from_file()
         plan = load_plan(given, options)
         for notice in plan.notices:
             print(notice, file=sys.stderr)
@@ -203,6 +210,7 @@ def _run(arguments: Sequence[str]) -> int:
                     [(run.request, run.name) for run in plan.runs],
                     plan.output_dir,
                     sidecar=plan.sidecar,
+                    api_key=api_key,
                     # With --quiet, a path that cannot be printed ends the run,
                     # because prepared() does not catch what on_saved raises.
                     on_saved=_print_path_in(plan.output_dir) if quiet else None,

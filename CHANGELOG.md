@@ -19,6 +19,7 @@
 - `SavedImage.converted`, and `converted` in `--json`, says whether a file was re-encoded here or saved as it came.
 - Python: `OutputError`, the `GenerationError` raised when a file could not be written.
 - `GenerationResult.requests`, and `requests` and `sent` for each run in `--json`, say how many times the API was asked. An interrupted sweep lists the runs it never reached, wherever in the command the interrupt came.
+- Python: `create_client()` takes an `api_key`, to use instead of the environment's.
 - `--name` (`name=` in Python) says what the files are called: `--name sunset` saves `sunset_1.jpg`. A name that is taken gains a suffix, so nothing is overwritten.
 - A prompt of `-` is read from standard input.
 - `--aspect-ratio`, `--thinking-level` and `--google-search` are accepted beside `--aspect`, `--thinking` and `--search`, matching the Python names.
@@ -77,6 +78,11 @@
 - A file whose writing is interrupted (Ctrl-C) is removed, like one whose writing fails, so no partial image is left behind.
 - An unfinished response in `GenerationError.result` keeps what the model said.
 - An empty string as an input is refused; it was taken for the working directory.
+- An API key in the environment is used instead of any key in a `.env` file. A `GOOGLE_GENERATIVE_AI_API_KEY` in the file used to replace a `GEMINI_API_KEY` or `GOOGLE_API_KEY` that was exported, so a run could be billed to the wrong key. The file is not read when the environment holds a key or asks for Vertex AI, and its key is no longer put into the environment.
+- An API key with a line break, an accented letter or any other character that is not printable ASCII is reported as a mistake, without showing the key. A line break in the middle put the whole key into the error message, and an accented letter gave a traceback.
+- A file named by `GOOGLE_APPLICATION_CREDENTIALS` that is missing or cannot be used is reported with the reason. The message was "No credentials found", or a traceback.
+- `GOOGLE_GENAI_USE_ENTERPRISE`, the newer name in Google's SDK for `GOOGLE_GENAI_USE_VERTEXAI`, means the same here: Application Default Credentials are used. With an API key set, it used to send that key to Vertex AI.
+- A service account's credentials ask for the Google Cloud scope that Vertex AI needs. They asked for none.
 
 ## 0.2.0 (2026-12-20)
 

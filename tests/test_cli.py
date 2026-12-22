@@ -14,12 +14,15 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+import google.auth.exceptions
 import pytest
+from google import genai
 from google.genai import types
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import (
+    API_KEY_VARIABLES,
     MODEL_SPECS,
     CredentialsError,
     GenerationError,
@@ -38,6 +41,7 @@ from gemini_imagegen import generate as generate_images
 from gemini_imagegen.inputs import ImageFile, YouTubeVideo
 from gemini_imagegen.records import record_of
 from tests.helpers import (
+    fake_client,
     image_part,
     mask_files,
     png_bytes,
@@ -1111,49 +1115,88 @@ def test_output_that_is_no_longer_read_ends_the_command_quietly(fake_api, tmp_pa
     assert run(["A cat", "--quiet", "-o", str(tmp_path)]) == cli.EXIT_FAILED
 
 
-@pytest.mark.usefixtures("generate")
-def test_an_env_file_gives_credentials_and_nothing_else(tmp_path, monkeypatch):
-    env_file = tmp_path / ".env"
+@pytest.fixture
+def env_file(tmp_path, monkeypatch):
+    """Return the path of the .env file that the CLI finds. The test writes it."""
+    path = tmp_path / ".env"
+    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(path))
+    return path
+
+
+@pytest.fixture
+def key_used(tmp_path, monkeypatch):
+    """Return a function that runs the CLI and returns the API key given to the SDK."""
+
+    def key_used():
+        client = Mock(return_value=fake_client()[0])
+        monkeypatch.setattr(genai, "Client", client)
+        assert run(["A cat", "-o", str(tmp_path / "out")]) == 0
+        client.assert_called_once()
+        return client.call_args.kwargs["api_key"]
+
+    return key_used
+
+
+def test_an_env_file_gives_an_api_key_and_nothing_else(env_file, key_used):
     env_file.write_text(
-        "GEMINI_API_KEY=from-the-file\n"
-        "GOOGLE_API_KEY=from-the-file\n"
+        "GEMINI_API_KEY=third\n"
+        "GOOGLE_API_KEY=second\n"
         "GOOGLE_GEMINI_BASE_URL=https://elsewhere.example\n"
         "GOOGLE_APPLICATION_CREDENTIALS=/somewhere/credentials.json\n"
         "GOOGLE_GENAI_USE_VERTEXAI=true\n"
         "PYTHONPATH=/somewhere\n"
     )
-    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
-    left_out = (
-        "GOOGLE_GEMINI_BASE_URL",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_GENAI_USE_VERTEXAI",
-        "PYTHONPATH",
-    )
-    for name in ("GEMINI_API_KEY", *left_out):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("GOOGLE_API_KEY", "from-the-environment")
-    assert run(["A cat"]) == 0
-    assert os.environ["GEMINI_API_KEY"] == "from-the-file"
-    assert os.environ["GOOGLE_API_KEY"] == "from-the-environment"
-    assert not [name for name in left_out if name in os.environ]
-    monkeypatch.delenv("GEMINI_API_KEY")
+    before = dict(os.environ)
+    assert key_used() == "second"
+    assert dict(os.environ) == before
 
 
-@pytest.mark.usefixtures("generate")
-def test_an_env_file_is_not_read_when_dotenv_is_disabled(tmp_path, monkeypatch):
-    env_file = tmp_path / ".env"
-    env_file.write_text("GEMINI_API_KEY=from-the-file\n")
-    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+@pytest.mark.parametrize("name", API_KEY_VARIABLES)
+def test_a_key_in_the_environment_wins_over_any_in_an_env_file(
+    env_file, key_used, monkeypatch, name
+):
+    env_file.write_text("".join(f"{variable}=from-the-file\n" for variable in API_KEY_VARIABLES))
+    monkeypatch.setenv(name, "from-the-environment")
+    assert key_used() == "from-the-environment"
+
+
+def test_a_variable_the_environment_sets_to_nothing_is_not_taken_from_an_env_file(
+    env_file, key_used, monkeypatch
+):
+    env_file.write_text("GOOGLE_API_KEY=second\nGEMINI_API_KEY=third\n")
+    monkeypatch.setenv("GOOGLE_API_KEY", "")
+    assert key_used() == "third"
+
+
+def test_an_env_file_without_a_key_leaves_the_choice_to_create_client(env_file, tmp_path, capsys):
+    env_file.write_text("GEMINI_API_KEY=\nOTHER=1\n")
+    missing = google.auth.exceptions.DefaultCredentialsError("missing")
+    with patch("google.auth.default", side_effect=missing):
+        assert run(["A cat", "-o", str(tmp_path / "out")]) == cli.EXIT_FAILED
+    assert "No credentials found" in capsys.readouterr().err
+
+
+def test_an_env_file_is_not_read_when_dotenv_is_disabled(env_file, monkeypatch, generate):
+    env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     assert run(["A cat"]) == 0
-    assert "GEMINI_API_KEY" not in os.environ
+    generate.assert_called_once()
 
 
-def test_an_env_file_that_cannot_be_read_is_a_usage_error(tmp_path, monkeypatch, generate, capsys):
-    env_file = tmp_path / ".env"
+@pytest.mark.parametrize(
+    ("name", "value"), [("GEMINI_API_KEY", "a-key"), ("GOOGLE_GENAI_USE_VERTEXAI", "true")]
+)
+def test_an_env_file_is_not_read_when_the_environment_decides(
+    env_file, monkeypatch, generate, name, value
+):
     env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
-    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
+    monkeypatch.setenv(name, value)
+    assert run(["A cat"]) == 0
+    generate.assert_called_once()
+
+
+def test_an_env_file_that_cannot_be_read_is_a_usage_error(env_file, generate, capsys):
+    env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
     assert run(["A cat", "--json"]) == cli.EXIT_USAGE
     out, err = capsys.readouterr()
     assert json.loads(out)["error"].startswith(f"Cannot read {env_file}")
@@ -1161,29 +1204,17 @@ def test_an_env_file_that_cannot_be_read_is_a_usage_error(tmp_path, monkeypatch,
     generate.assert_not_called()
 
 
-def test_an_api_key_the_environment_cannot_hold_is_a_usage_error(
-    tmp_path, monkeypatch, generate, capsys
+@pytest.mark.parametrize("character", ["\0", "\N{LATIN SMALL LETTER E WITH ACUTE}"])
+def test_an_api_key_in_an_env_file_that_cannot_be_sent_is_a_usage_error(
+    env_file, generate, capsys, character
 ):
-    env_file = tmp_path / ".env"
-    env_file.write_bytes(b"GEMINI_API_KEY=secret\0key\n")
-    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    env_file.write_text(f"GEMINI_API_KEY=secret{character}key\n", encoding="utf-8")
     assert run(["A cat", "--json"]) == cli.EXIT_USAGE
     out, err = capsys.readouterr()
-    assert "GEMINI_API_KEY" in json.loads(out)["error"]
-    assert "null character" in err
+    assert f"Cannot use GEMINI_API_KEY from {env_file}" in json.loads(out)["error"]
+    assert "not printable ASCII" in err
     assert "secret" not in out + err
     generate.assert_not_called()
-
-
-@pytest.mark.usefixtures("generate")
-def test_a_key_in_the_file_that_would_not_be_used_is_not_looked_at(tmp_path, monkeypatch):
-    env_file = tmp_path / ".env"
-    env_file.write_bytes(b"GEMINI_API_KEY=broken\0key\n")
-    monkeypatch.setattr(cli, "find_dotenv", lambda *_args, **_kwargs: str(env_file))
-    monkeypatch.setenv("GEMINI_API_KEY", "from-the-environment")
-    assert run(["A cat"]) == 0
-    assert os.environ["GEMINI_API_KEY"] == "from-the-environment"
 
 
 def test_json_prints_a_document_when_reading_the_prompt_is_interrupted(monkeypatch, capsys):
@@ -1505,7 +1536,7 @@ def test_json_says_which_runs_asked_the_api_for_anything(
 
 
 def test_an_interrupt_while_the_runs_are_made_ready_lists_them_all(monkeypatch, tmp_path, capsys):
-    def interrupted() -> None:
+    def interrupted(_api_key: str | None) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(execution, "create_client", interrupted)

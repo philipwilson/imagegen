@@ -29,7 +29,7 @@ GOOGLE_GENERATIVE_AI_API_KEY=your-api-key
 
 `GOOGLE_API_KEY` and `GEMINI_API_KEY`, the names Google's own SDK reads, are used if `GOOGLE_GENERATIVE_AI_API_KEY` is not set, in that order. A key in the environment is used instead of any key in a `.env` file, whichever of the three names each has.
 
-Only the command-line tool reads `.env`, and only if the environment neither holds an API key nor asks for Vertex AI. It takes only an API key from the file, under one of the three names above. Anything else in the file is ignored, the settings for Vertex AI below among them: the file is found in whatever directory the command runs in, so it is not trusted to say which credentials file to load or where requests go. A variable the environment already sets, even to nothing, keeps its value, and `PYTHON_DOTENV_DISABLED=1` keeps the file from being read at all. The Python API reads the environment as it is.
+Only the command-line tool reads `.env`, and only if the environment neither holds an API key nor asks for Vertex AI. It takes only an API key from the file, under one of the three names above, and takes it as it is written: a reference such as `${OTHER}` is not replaced by the value of `OTHER`. Anything else in the file is ignored, the settings for Vertex AI below among them: the file is found in whatever directory the command runs in, so it is not trusted to say which credentials file to load or where requests go. A variable the environment already sets, even to nothing, keeps its value, and `PYTHON_DOTENV_DISABLED=1` keeps the file from being read at all. The Python API reads the environment as it is.
 
 ### Option 2: Application Default Credentials (Vertex AI)
 
@@ -359,8 +359,7 @@ result = generate(request, "output")
 
 # Pass a client to reuse it across requests; otherwise each call creates one and
 # closes it. create_client() is what they use: it reads the environment as
-# described under Setup, or takes a key (create_client(api_key=...)), and sets a
-# ten-minute timeout (REQUEST_TIMEOUT_SECONDS).
+# described under Setup and sets a ten-minute timeout (REQUEST_TIMEOUT_SECONDS).
 # A google.genai.Client of your own works too, with whatever timeout you give it.
 from contextlib import closing
 

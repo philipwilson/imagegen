@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
-import google.auth.exceptions
+import google.auth
 import pytest
 from google import genai
 from google.genai import types
@@ -43,6 +43,7 @@ from gemini_imagegen.records import record_of
 from tests.helpers import (
     fake_client,
     image_part,
+    load_default_credentials,
     mask_files,
     png_bytes,
     png_with_text,
@@ -1168,53 +1169,98 @@ def test_a_variable_the_environment_sets_to_nothing_is_not_taken_from_an_env_fil
     assert key_used() == "third"
 
 
+@pytest.mark.parametrize("source", ["environment", "file"])
+def test_a_reference_in_an_env_file_is_not_expanded(env_file, key_used, monkeypatch, source):
+    # Expanded, it would send any other secret to Google as the API key.
+    other = "" if source == "environment" else "OTHER=marker\n"
+    env_file.write_text(f"{other}GEMINI_API_KEY=${{OTHER}}\n")
+    if source == "environment":
+        monkeypatch.setenv("OTHER", "marker")
+    assert key_used() == "${OTHER}"
+
+
 def test_an_env_file_without_a_key_leaves_the_choice_to_create_client(env_file, tmp_path, capsys):
     env_file.write_text("GEMINI_API_KEY=\nOTHER=1\n")
-    missing = google.auth.exceptions.DefaultCredentialsError("missing")
-    with patch("google.auth.default", side_effect=missing):
+    with patch("google.auth.default", return_value=(object(), None)):
         assert run(["A cat", "-o", str(tmp_path / "out")]) == cli.EXIT_FAILED
-    assert "No credentials found" in capsys.readouterr().err
+    assert "no project is set" in capsys.readouterr().err
 
 
-def test_an_env_file_is_not_read_when_dotenv_is_disabled(env_file, monkeypatch, generate):
+def test_an_env_file_is_not_read_when_dotenv_is_disabled(env_file, tmp_path, monkeypatch, capsys):
     env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
-    assert run(["A cat"]) == 0
-    generate.assert_called_once()
+    with patch("google.auth.default", return_value=(object(), None)):
+        assert run(["A cat", "-o", str(tmp_path / "out")]) == cli.EXIT_FAILED
+    assert "no project is set" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    ("name", "value"), [("GEMINI_API_KEY", "a-key"), ("GOOGLE_GENAI_USE_VERTEXAI", "true")]
-)
-def test_an_env_file_is_not_read_when_the_environment_decides(
-    env_file, monkeypatch, generate, name, value
+def test_an_env_file_is_not_read_when_the_environment_has_a_key(env_file, key_used, monkeypatch):
+    env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
+    monkeypatch.setenv("GEMINI_API_KEY", "from-the-environment")
+    assert key_used() == "from-the-environment"
+
+
+def test_an_env_file_is_not_read_when_vertex_ai_is_selected(
+    env_file, tmp_path, monkeypatch, capsys
 ):
     env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
-    monkeypatch.setenv(name, value)
-    assert run(["A cat"]) == 0
-    generate.assert_called_once()
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    with patch("google.auth.default", return_value=(object(), None)):
+        assert run(["A cat", "-o", str(tmp_path / "out")]) == cli.EXIT_FAILED
+    assert "no project is set" in capsys.readouterr().err
 
 
-def test_an_env_file_that_cannot_be_read_is_a_usage_error(env_file, generate, capsys):
+def test_an_env_file_that_cannot_be_read_is_a_usage_error(env_file, tmp_path, capsys):
     env_file.write_bytes(b"GEMINI_API_KEY=\xff\xfe\n")
-    assert run(["A cat", "--json"]) == cli.EXIT_USAGE
+    output = tmp_path / "out"
+    assert run(["A cat", "--json", "-o", str(output)]) == cli.EXIT_USAGE
     out, err = capsys.readouterr()
     assert json.loads(out)["error"].startswith(f"Cannot read {env_file}")
     assert err.startswith(f"Error: Cannot read {env_file}")
-    generate.assert_not_called()
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("character", ["\0", "\N{LATIN SMALL LETTER E WITH ACUTE}"])
-def test_an_api_key_in_an_env_file_that_cannot_be_sent_is_a_usage_error(
-    env_file, generate, capsys, character
+def test_an_api_key_in_an_env_file_that_cannot_be_sent_is_reported_without_quoting_it(
+    env_file, tmp_path, capsys, character
 ):
     env_file.write_text(f"GEMINI_API_KEY=secret{character}key\n", encoding="utf-8")
-    assert run(["A cat", "--json"]) == cli.EXIT_USAGE
+    output = tmp_path / "out"
+    assert run(["A cat", "--json", "-o", str(output)]) == cli.EXIT_FAILED
     out, err = capsys.readouterr()
     assert f"Cannot use GEMINI_API_KEY from {env_file}" in json.loads(out)["error"]
     assert "not printable ASCII" in err
     assert "secret" not in out + err
-    generate.assert_not_called()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"quota_project_id": 5},
+        {"quota_project_id": "secret\N{LATIN SMALL LETTER E WITH ACUTE}"},
+        {"scopes": 5},
+        {"scopes": [5]},
+        {"token": "secret\N{LATIN SMALL LETTER E WITH ACUTE}"},
+        {"token": "secret\nmore"},
+        {"token": "secret "},
+    ],
+)
+def test_credentials_that_would_fail_in_a_request_are_refused_before_it(
+    tmp_path, monkeypatch, capsys, fields
+):
+    monkeypatch.setattr(google.auth, "default", load_default_credentials)
+    path = tmp_path / "credentials.json"
+    user = {"type": "authorized_user", "client_id": "a", "client_secret": "b", "refresh_token": "c"}
+    path.write_text(json.dumps({**user, "expiry": "2999-01-01T00:00:00Z", **fields}))
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(path))
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "a-project")
+    output = tmp_path / "out"
+    assert run(["A cat", "--json", "-o", str(output)]) == cli.EXIT_FAILED
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"].endswith("names does not hold valid credentials")
+    assert "secret" not in out + err
+    assert not output.exists()
 
 
 def test_json_prints_a_document_when_reading_the_prompt_is_interrupted(monkeypatch, capsys):
@@ -1536,7 +1582,7 @@ def test_json_says_which_runs_asked_the_api_for_anything(
 
 
 def test_an_interrupt_while_the_runs_are_made_ready_lists_them_all(monkeypatch, tmp_path, capsys):
-    def interrupted(_api_key: str | None) -> None:
+    def interrupted(_find_key: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(execution, "create_client", interrupted)

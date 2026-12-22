@@ -1,15 +1,18 @@
 """Chooses the credentials and creates the genai client.
 
-This module reads the environment, but no .env file. The CLI reads that.
+The order of precedence is decided here. The CLI only supplies a function that reads a
+.env file, which this module does not know.
 """
 
 import importlib
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 import google.auth
+import google.auth.credentials
 import google.auth.exceptions
 from google import genai
 from google.auth.credentials import with_scopes_if_required
@@ -22,10 +25,9 @@ __all__ = [
     "API_KEY_VARIABLES",
     "CLIENT_ERRORS",
     "REQUEST_TIMEOUT_SECONDS",
-    "api_key_problem",
+    "ApiKey",
     "closed_afterwards",
     "create_client",
-    "environment_decides",
 ]
 
 log = logging.getLogger(__name__)
@@ -40,6 +42,7 @@ _VERTEX_VARIABLES = ("GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI")
 _YES = ("true", "1")
 # Names a file with Application Default Credentials.
 _ADC_FILE_VARIABLE = "GOOGLE_APPLICATION_CREDENTIALS"
+_QUOTA_PROJECT_VARIABLE = "GOOGLE_CLOUD_QUOTA_PROJECT"
 # The scope that the SDK asks for when it loads the credentials itself. Without it, a
 # service account's token request names no scope (seen against a local server,
 # December 2026).
@@ -85,40 +88,51 @@ _ADC_FAILURES = (
     AttributeError,
     TypeError,
 )
+# How google-auth's message starts if there are no credentials at all (2.63, December
+# 2026). Its error for a bad file has the same type.
+_NO_ADC = "Your default credentials were not found"
+_ADC_LOGIN = "gcloud auth application-default login"
 
 
-def create_client(api_key: str | None = None) -> genai.Client:
-    """Create a client from the first credentials found.
+@dataclass(frozen=True)
+class ApiKey:
+    """An API key that was found, not checked yet.
 
-    1. An API key (Gemini Developer API): api_key if given, or else the first
-       variable in API_KEY_VARIABLES that is not blank. Neither is used if the
-       environment selects Vertex AI.
-    2. Application Default Credentials (Vertex AI), which
+    Attributes:
+        value: The key. It is left out of the repr.
+        source: Where it was found, for messages.
+    """
+
+    value: str = field(repr=False)
+    source: str
+
+
+def create_client(find_key: Callable[[], ApiKey | None] | None = None) -> genai.Client:
+    """Create a client from the first credentials found, in this order:
+
+    1. Application Default Credentials (Vertex AI), if the environment selects
+       Vertex AI.
+    2. The API key (Gemini Developer API) in the first variable in API_KEY_VARIABLES
+       that is not blank.
+    3. The API key that find_key returns. It is called only at this point, and its
+       errors are passed on. The CLI uses it to read a .env file.
+    4. Application Default Credentials, which
        `gcloud auth application-default login` sets up.
 
     Requests time out after REQUEST_TIMEOUT_SECONDS. Raises CredentialsError if
-    there are no credentials, or if those found cannot be used. A bad api_key is
-    never replaced by the environment's key, which could be billed to someone else.
+    there are no credentials, or if the first ones found cannot be used.
     """
-    if api_key is not None and not (isinstance(api_key, str) and api_key.strip()):
-        raise CredentialsError("api_key must be a string that is not blank")
     http_options = types.HttpOptions(timeout=REQUEST_TIMEOUT_SECONDS * 1000)
-    vertex_variable = _vertex_variable()
-    # Always pass vertexai. Otherwise the SDK would decide it from the environment.
-    if vertex_variable is None:
-        key = _key_in_environment() if api_key is None else _checked("api_key", api_key)
+    vertex_variables = _vertex_variables()
+    if not vertex_variables:
+        key = _key_in_environment()
+        if key is None and find_key is not None:
+            key = find_key()
         if key is not None:
-            return genai.Client(vertexai=False, api_key=key, http_options=http_options)
+            # Always pass vertexai, or the SDK decides it from the environment.
+            return genai.Client(vertexai=False, api_key=_checked(key), http_options=http_options)
 
-    try:
-        credentials, adc_project = google.auth.default()
-    except _ADC_FAILURES as e:
-        raise CredentialsError(_adc_message(e, vertex_variable)) from e
-    # Not passed to default(), which would then look some projects up online.
-    credentials = with_scopes_if_required(  # type: ignore[no-untyped-call]
-        credentials, [_VERTEX_SCOPE]
-    )
-
+    credentials, adc_project = _default_credentials(vertex_variables)
     project = os.environ.get("GOOGLE_CLOUD_PROJECT") or adc_project
     if not project:
         raise CredentialsError(
@@ -128,6 +142,14 @@ def create_client(api_key: str | None = None) -> genai.Client:
         )
 
     location = os.environ.get("GOOGLE_CLOUD_LOCATION", "global")
+    for name, value in (("project", project), ("location", location)):
+        # Both become part of the URL, where the HTTP library raises an error that is not
+        # in CLIENT_ERRORS (seen with httpx2 2.18, December 2026).
+        if not _is_printable_ascii(str(value)):
+            raise CredentialsError(
+                f"Cannot use the Google Cloud {name}: it has a character that is not "
+                "printable ASCII"
+            )
     return genai.Client(
         vertexai=True,
         project=project,
@@ -137,93 +159,127 @@ def create_client(api_key: str | None = None) -> genai.Client:
     )
 
 
-def environment_decides() -> bool:
-    """Return whether the environment selects Vertex AI or holds an API key."""
-    return _vertex_variable() is not None or _api_key_variable() is not None
+def _vertex_variables() -> list[str]:
+    """Return the variables that select Vertex AI, or an empty list if it is not selected."""
+    present = [name for name in _VERTEX_VARIABLES if name in os.environ]
+    selecting = [name for name in present if os.environ[name].lower() in _YES]
+    # The first one that is set decides.
+    return selecting if selecting[:1] == present[:1] else []
 
 
-def api_key_problem(key: str) -> str | None:
-    """Return why key cannot be an API key, or None if it can. Never quotes the key.
-
-    The HTTP library cannot send most other characters. Its error for a line break
-    quotes the whole key (seen with httpx2 2.18, December 2026).
-    """
-    if key.isascii() and key.isprintable():
-        return None
-    return "it has a character that is not printable ASCII, so it is not an API key"
-
-
-def _vertex_variable() -> str | None:
-    """Return the variable that selects Vertex AI, or None if it is not selected."""
-    for name in _VERTEX_VARIABLES:
-        value = os.environ.get(name)
-        if value is not None:
-            return name if value.lower() in _YES else None
+def _key_in_environment() -> ApiKey | None:
+    for name in API_KEY_VARIABLES:
+        value = os.environ.get(name, "")
+        if value.strip():
+            return ApiKey(value, name)
     return None
 
 
-def _api_key_variable() -> str | None:
-    """Return the first variable that holds an API key, or None if none does."""
-    return next((name for name in API_KEY_VARIABLES if os.environ.get(name, "").strip()), None)
+def _checked(key: ApiKey) -> str:
+    """Return the value of key without surrounding whitespace.
 
-
-def _key_in_environment() -> str | None:
-    name = _api_key_variable()
-    return None if name is None else _checked(name, os.environ[name])
-
-
-def _checked(source: str, key: str) -> str:
-    """Return key without surrounding whitespace.
-
-    Raises CredentialsError, which names source, if it cannot be an API key.
+    Raises CredentialsError, which does not quote the key, if it cannot be an API key.
+    The HTTP library cannot send most other characters. Its error for a line break
+    quotes the whole key (seen with httpx2 2.18, December 2026).
     """
-    key = key.strip()
-    problem = api_key_problem(key)
-    if problem is not None:
-        raise CredentialsError(f"Cannot use {source}: {problem}")
-    return key
+    value = key.value.strip()
+    if not value:
+        raise CredentialsError(f"Cannot use {key.source}: it is blank")
+    if not _is_printable_ascii(value):
+        raise CredentialsError(
+            f"Cannot use {key.source}: it has a character that is not printable ASCII, so it "
+            "is not an API key"
+        )
+    return value
 
 
-def _adc_message(error: Exception, vertex_variable: str | None) -> str:
-    """Return the message for Application Default Credentials that cannot be loaded."""
-    found = f"{vertex_variable} asks for Vertex AI" if vertex_variable else "No API key is set"
-    path = os.environ.get(_ADC_FILE_VARIABLE)
-    if path:
-        return (
-            f"{found}, and the file that {_ADC_FILE_VARIABLE} names cannot be used: "
-            f"{_reason(path, error)}"
+def _is_printable_ascii(value: str) -> bool:
+    return value.isascii() and value.isprintable()
+
+
+def _is_header_value(value: object) -> bool:
+    """Return whether the HTTP library can send value in a header.
+
+    Its error for a space at the end quotes the header (seen with httpx2 2.18, December
+    2026).
+    """
+    return isinstance(value, str) and _is_printable_ascii(value) and value == value.strip()
+
+
+def _default_credentials(
+    vertex_variables: Sequence[str],
+) -> tuple[google.auth.credentials.Credentials, str | None]:
+    """Return Application Default Credentials, and their project if they name one.
+
+    Raises CredentialsError if there are none, or if they cannot be used.
+    """
+    # default() uses this variable instead of the quota project in the file.
+    if not _is_header_value(os.environ.get(_QUOTA_PROJECT_VARIABLE, "")):
+        raise CredentialsError(
+            f"Cannot use {_QUOTA_PROJECT_VARIABLE}: it has space around it, or a character "
+            "that is not printable ASCII"
         )
-    if isinstance(error, OSError):
-        return (
-            f"{found}, and the file with the Application Default Credentials cannot be "
-            f"read ({error.strerror})"
-        )
-    if vertex_variable:
-        return (
-            f"{found}, but no Application Default Credentials were found. Run "
-            "`gcloud auth application-default login`, or unset "
-            f"{vertex_variable} to use an API key."
-        )
-    return (
-        f"No credentials found. Either set {API_KEY_VARIABLES[0]} "
-        "(get a key at https://aistudio.google.com/apikey) or run "
-        "`gcloud auth application-default login` to use Application "
-        "Default Credentials."
+    try:
+        credentials, project = google.auth.default()
+    except _ADC_FAILURES as e:
+        # Hide e from tracebacks, because it can quote the file, or credentials that were
+        # set in place of the file's name (seen with google-auth 2.63, December 2026). A
+        # debugger still finds it in __context__.
+        raise CredentialsError(_adc_message(e, vertex_variables)) from None
+    if not _can_be_sent(credentials):
+        raise CredentialsError(_adc_message(None, vertex_variables))
+    # Not passed to default(), which would then look some projects up online.
+    scoped = with_scopes_if_required(  # type: ignore[no-untyped-call]
+        credentials, [_VERTEX_SCOPE]
+    )
+    return scoped, project
+
+
+def _can_be_sent(credentials: google.auth.credentials.Credentials) -> bool:
+    """Return whether the fields that google-auth does not check are usable in a request.
+
+    A bad one fails only once a request is built: with a TypeError, a
+    UnicodeEncodeError, or an error that quotes the token (seen with google-auth 2.63,
+    December 2026).
+    """
+    headers = (getattr(credentials, name, None) for name in ("token", "quota_project_id"))
+    scopes = getattr(credentials, "scopes", None)
+    return all(value is None or _is_header_value(value) for value in headers) and (
+        scopes is None
+        or (isinstance(scopes, Sequence) and all(isinstance(scope, str) for scope in scopes))
     )
 
 
-def _reason(path: str, error: Exception) -> str:
-    """Return why the credentials file at path cannot be used.
+def _adc_message(error: Exception | None, vertex_variables: Sequence[str]) -> str:
+    """Return why Application Default Credentials cannot be used, and what to do.
 
-    Leaves out google-auth's own message, which can quote what is in the file (seen
-    with google-auth 2.63, December 2026). Leaves out path too, because the variable
-    could hold the credentials themselves by mistake.
+    error is what loading them raised, or None if they loaded but have a bad field.
+    The message quotes neither error nor the value of a variable, which can hold a
+    secret.
     """
+    selectors = " and ".join(vertex_variables)
+    start = f"Vertex AI is selected by {selectors}" if selectors else "No API key is set"
+    path = os.environ.get(_ADC_FILE_VARIABLE)
+    if not path and str(error).startswith(_NO_ADC):
+        if selectors:
+            return (
+                f"{start}, but no Application Default Credentials were found. Run "
+                f"`{_ADC_LOGIN}`, or unset {selectors} to use an API key."
+            )
+        return (
+            f"No credentials found. Either set {API_KEY_VARIABLES[0]} "
+            "(get a key at https://aistudio.google.com/apikey) or run "
+            f"`{_ADC_LOGIN}` to use Application Default Credentials."
+        )
     if isinstance(error, OSError):
-        return f"it cannot be read ({error.strerror})"
-    if not os.path.exists(path):  # noqa: PTH110 - Path.exists() raises for a long name
-        return "it does not exist"
-    return "it does not hold valid credentials"
+        state = f"cannot be read ({error.strerror})"
+    elif path and not os.path.exists(path):  # noqa: PTH110 - Path.exists() raises for a long name
+        state = "does not exist"
+    else:
+        state = "does not hold valid credentials"
+    if path:
+        return f"{start}, and the file that {_ADC_FILE_VARIABLE} names {state}"
+    return f"{start}, and the file that `{_ADC_LOGIN}` wrote {state}. Run it again to replace it."
 
 
 _CLOSE_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)

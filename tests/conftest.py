@@ -1,6 +1,7 @@
 """Shared fixtures."""
 
 import logging
+import socket
 
 import google.auth
 import pytest
@@ -15,6 +16,7 @@ CREDENTIAL_VARIABLES = (
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_LOCATION",
     "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
     "GOOGLE_GENAI_USE_ENTERPRISE",
     "GOOGLE_GENAI_USE_VERTEXAI",
 )
@@ -39,6 +41,17 @@ def _no_real_credentials(monkeypatch):
     # The developer may have set these. A test that needs one sets it itself.
     for name in (*CREDENTIAL_VARIABLES, "PYTHON_DOTENV_DISABLED"):
         monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """Fail any test that would open a connection, whatever library it uses."""
+
+    def _blocked(*_args, **_kwargs):
+        raise AssertionError("test tried to use the network")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _blocked)
+    monkeypatch.setattr(socket.socket, "connect", _blocked)
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +87,7 @@ def fake_api(monkeypatch):
 
     def install(responses=None, vertexai=False):
         fake, calls = fake_client(responses, vertexai)
-        monkeypatch.setattr(execution, "create_client", lambda _api_key: fake)
+        monkeypatch.setattr(execution, "create_client", lambda _find_key: fake)
         return calls
 
     return install

@@ -236,7 +236,11 @@ def _send(
             received.images.returned = len(groups)
             for text in answer.text:
                 log.info("Model response: %s", text)
-            files.save_groups(groups, received.images)
+            files.save_groups(
+                groups,
+                received.images,
+                each_is_of_its_input=_each_is_of_its_input(request, len(groups)),
+            )
             # In place of its progress, in one assignment: a stop finds the
             # response in the history once, whichever side of this it lands.
             # Reported before it is warned about, too, and the answer's
@@ -297,6 +301,16 @@ def _finalise_outcome(
     return _outcome(request, entry, finished=False)
 
 
+def _each_is_of_its_input(request: ImageRequest, returned: int | None) -> bool:
+    """Whether each of the returned images is known to be of the input in its place.
+
+    An upscale returns an image for each input, in their order (seen
+    December 2026). With as many images as inputs, each is taken to be of
+    the input in its place; with more or fewer, none is.
+    """
+    return request.upscale and returned == len(request.inputs)
+
+
 def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:
     """What a response came to, given what has become of its images.
 
@@ -307,12 +321,9 @@ def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) ->
     """
     answer, images = received.answer, received.images
     saved, unsaved = tuple(images.saved), images.all_unsaved()
-    # An upscale returns an image for each input, in their order (seen
-    # December 2026). With as many images as inputs, each is taken to be of
-    # the input in its place; with more or fewer, none is. Nor is any while
-    # the images are yet to be put in order: how many parts there are says
-    # nothing of which is of which, an SVG's preview being a part too.
-    if request.upscale and images.returned == len(request.inputs):
+    # Not while the images are yet to be put in order: how many parts there
+    # are says nothing of which is of which, an SVG's preview being a part too.
+    if _each_is_of_its_input(request, images.returned):
         sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
         unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)

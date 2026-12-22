@@ -23,7 +23,7 @@ from typing import Any, cast
 
 from .errors import RequestError
 from .formats import OUTPUT_FORMATS, stores_alpha
-from .inputs import location_of
+from .inputs import ImageFile, Input, location_of
 from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
 from .records import read_record
 from .request import ImageOptions, ImageRequest, custom_dimensions_of
@@ -149,12 +149,11 @@ def load_plan(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
     """
     unset = _unset(given, names_of(options, UNSETTABLE))
     config = _config(names_of(options, STANDING))
-    recorded = _recorded(given, unset)
     inherited = [
         Layer(
             {name: value for name, value in layer.values.items() if name not in unset}, layer.origin
         )
-        for layer in (config, recorded)
+        for layer in (config, *_recorded(given, unset))
     ]
     return build_plan(given, inherited, options, sweep_name=timed_name())
 
@@ -369,8 +368,13 @@ def _config(standing: Mapping[str, Option]) -> Layer:
     return Layer(config, f"the config file {path}")
 
 
-def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> Layer:
-    """The prompt and options recorded with the image --like names.
+def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> list[Layer]:
+    """The prompt and options recorded with the image --like names, lowest layer first.
+
+    An image that was one of several an upscale enlarged is asked for
+    again from its own input alone, where the record says which that was:
+    it is that image which was chosen, and not the others of its batch.
+    That is a layer of its own, since it is said differently.
 
     Raises RequestError if nothing was recorded, or if the record says the
     request had files that it does not name and that are neither given nor
@@ -378,7 +382,7 @@ def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> Layer:
     """
     image = given.get("like")
     if not isinstance(image, Path):
-        return Layer({})
+        return []
     record = read_record(image)
     if not record.entries:
         raise RequestError(
@@ -392,7 +396,18 @@ def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> Layer:
             f"{image} was made from files its record does not name: give them again with "
             f"{flags}, or leave them out with --unset"
         )
-    return Layer(record.options, f"the record of {image}")
+    layers = [Layer(record.options, f"the record of {image}")]
+    inputs = cast("tuple[Input, ...]", record.options.get("inputs", ()))
+    source = None if record.image is None else record.image.source
+    if source is not None and len(inputs) > 1:
+        layers.append(
+            Layer(
+                {"inputs": (ImageFile(source),)},
+                f"the record of {image}, as the one of its {len(inputs)} inputs "
+                "this image was enlarged from",
+            )
+        )
+    return layers
 
 
 def _swept_values(

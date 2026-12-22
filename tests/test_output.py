@@ -1,5 +1,6 @@
 """The files of a run: which parts of a response are saved, in what format, under what names."""
 
+import hashlib
 import io
 import json
 import os
@@ -365,9 +366,28 @@ def test_each_image_names_its_preview_and_its_sidecar(tmp_path):
         tmp_path / "tabby_2.png",
         tmp_path / "tabby_2.json",
     )
+    photo_data = (tmp_path / "tabby_1.jpg").read_bytes()
     assert json.loads((tmp_path / "tabby_1.json").read_text(encoding="utf-8")) == {
         "prompt": "a cat",
         "inputs": [],
+        "image": {
+            "file": "tabby_1.jpg",
+            "bytes": len(photo_data),
+            "sha256": hashlib.sha256(photo_data).hexdigest(),
+            "position": 1,
+            "returned": 2,
+            "source": None,
+            "converted": False,
+            "preview": None,
+        },
+    }
+    of_the_drawing = json.loads((tmp_path / "tabby_2.json").read_text(encoding="utf-8"))["image"]
+    preview_data = (tmp_path / "tabby_2.png").read_bytes()
+    assert (of_the_drawing["file"], of_the_drawing["position"]) == ("tabby_2.svg", 2)
+    assert of_the_drawing["preview"] == {
+        "file": "tabby_2.png",
+        "bytes": len(preview_data),
+        "sha256": hashlib.sha256(preview_data).hexdigest(),
     }
 
 
@@ -401,7 +421,8 @@ def test_a_name_is_claimed_before_any_file_is_written_under_it(tmp_path):
         second.save_images(returned_images([image_part()]))
         first.save_images(returned_images([jpeg_part()]))
     assert left_in(tmp_path) == ["pair-2_1.json", "pair-2_1.png", "pair_1.jpg", "pair_1.json"]
-    assert json.loads((tmp_path / "pair-2_1.json").read_text(encoding="utf-8")) == {"prompt": "two"}
+    recorded = json.loads((tmp_path / "pair-2_1.json").read_text(encoding="utf-8"))
+    assert (recorded["prompt"], recorded["image"]["file"]) == ("two", "pair-2_1.png")
 
 
 def test_the_claim_on_a_name_ends_with_the_run(tmp_path):

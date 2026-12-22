@@ -55,10 +55,14 @@ _LONGEST_SUFFIX = max(
 
 @dataclass(frozen=True)
 class ReturnedImage:
-    """An image as the model returned it: its bytes and what the API calls them."""
+    """An image as the model returned it: its bytes and what the API calls them.
+
+    candidate is the place among a response's candidates, from 0, of the one it is in.
+    """
 
     data: bytes
     mime_type: str
+    candidate: int = 0
 
 
 class _Kind(Enum):
@@ -122,13 +126,20 @@ def group_images(returned: Iterable[ReturnedImage]) -> tuple[ReturnedGroup, ...]
     A raster that follows an SVG is its preview, readable or not, and
     shares its position. That order is the only one the API has been seen
     to use (December 2026); a raster that came first is an image of its
-    own. What each part is is decided once, here (see _kind).
+    own, and so is one in another candidate. What each part is is decided
+    once, here (see _kind).
     """
     images: list[ReturnedGroup] = []
     for part in returned:
         kind = _kind(part)
         last = images[-1] if images else None
-        if kind is _Kind.RASTER and last is not None and last.is_svg and last.preview is None:
+        if (
+            kind is _Kind.RASTER
+            and last is not None
+            and last.is_svg
+            and last.preview is None
+            and last.main.candidate == part.candidate
+        ):
             images[-1] = replace(last, preview=part)
         else:
             images.append(ReturnedGroup(len(images) + 1, part, is_svg=kind is _Kind.SVG))

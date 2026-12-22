@@ -209,7 +209,7 @@ def test_a_model_that_has_gone_is_passed_on_by_the_id_recorded(tmp_path):
         request_from(read_record(image).options)
 
 
-def test_a_recorded_temperature_that_is_no_number_is_a_request_error(tmp_path):
+def test_a_recorded_temperature_that_is_no_number_is_kept_to_be_checked_later(tmp_path):
     image = tmp_path / "saved.png"
     pnginfo = PngInfo()
     pnginfo.add_text("temperature", "warm")

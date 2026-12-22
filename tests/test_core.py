@@ -43,6 +43,7 @@ from tests.helpers import (
     png_bytes,
     refuse_to_create,
     response,
+    response_of,
     svg_part,
 )
 
@@ -285,9 +286,9 @@ def test_a_response_without_an_image_saves_nothing_and_warns(tmp_path, fake_api,
     result = generate(ImageRequest("a cat"), tmp_path)
     assert result.files == ()
     assert result.responses == (
-        ResponseOutcome((), (), "the API's answer held nothing", NoImageKind.EMPTY),
+        ResponseOutcome((), (), "the model gave no reason", NoImageKind.UNEXPLAINED),
     )
-    assert "Response held no image: the API's answer held nothing." in caplog.text
+    assert "Response held no image: the model gave no reason." in caplog.text
 
 
 def test_a_blocked_prompt_is_reported_with_the_reason_the_api_gives(tmp_path, fake_api, caplog):
@@ -1264,3 +1265,36 @@ def test_a_name_a_sidecar_cannot_hold_is_refused_before_anything_is_sent(
     with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
         generate(ImageRequest("a cat"), tmp_path, sidecar=True)
     assert calls == []
+
+
+def test_a_raster_in_another_candidate_is_not_an_svgs_preview(tmp_path, fake_api):
+    fake_api([response_of([svg_part()], [image_part()], [svg_part(), image_part()])])
+    (outcome,) = generate(ImageRequest("a logo", svg=True), tmp_path, name="logo").responses
+    assert [
+        (image.path.name, image.preview and image.preview.name) for image in outcome.images
+    ] == [("logo_1.svg", None), ("logo_2.png", None), ("logo_3.svg", "logo_3.png")]
+
+
+def test_an_upscale_answered_in_several_candidates_names_no_inputs(tmp_path, fake_api, caplog):
+    request, _ = _upscale_of(tmp_path, "blue", "green")
+    fake_api([response_of([image_part("blue")], [image_part("green")])])
+    result = generate(request, tmp_path / "out", sidecar=True)
+    assert [image.source for image in result.images] == [None, None]
+    for sidecar in result.sidecars:
+        assert json.loads(sidecar.read_text(encoding="utf-8"))["image"]["source"] is None
+    assert "held 2 images for 2 inputs, in more than one candidate; which is" in caplog.text
+
+
+def test_an_upscale_answered_in_one_candidate_of_several_names_its_inputs(tmp_path, fake_api):
+    request, inputs = _upscale_of(tmp_path, "blue", "green")
+    fake_api([response_of([types.Part(text="Here.")], [image_part("blue"), image_part("green")])])
+    result = generate(request, tmp_path / "out")
+    assert [image.source for image in result.images] == inputs
+
+
+def test_a_candidate_that_stopped_is_why_there_was_no_image(tmp_path, fake_api):
+    words = types.Candidate(content=types.Content(parts=[types.Part(text="No.")]))
+    stopped = types.Candidate(finish_reason=types.FinishReason.IMAGE_SAFETY)
+    fake_api([types.GenerateContentResponse(candidates=[words, stopped])])
+    (outcome,) = generate(ImageRequest("a cat"), tmp_path).responses
+    assert outcome.no_image_kind is NoImageKind.STOPPED

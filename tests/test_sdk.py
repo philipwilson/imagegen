@@ -16,7 +16,7 @@ from google.genai import types
 from google.genai.client import Client
 from pydantic import ValidationError
 
-from gemini_imagegen import GenerationError, ImageRequest, NoImageKind, generate
+from gemini_imagegen import GenerationError, ImageRequest, NoImageKind, cli, execution, generate
 from tests.helpers import mask_files, png_bytes
 
 
@@ -180,13 +180,134 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
     assert result.responses[0].no_image_reason == "the prompt was blocked (SAFETY): Not that"
 
 
-@pytest.mark.parametrize("body", [None, {}, {"error": {"message": "odd"}}])
-def test_an_answer_with_nothing_in_it_is_told_from_a_model_that_gave_no_reason(api, tmp_path, body):
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        {},
+        {"error": {"code": 500, "message": "failure"}},
+        {"candidates": []},
+        {"promptFeedback": {"safetyRatings": []}, "modelVersion": "nb3"},
+        {"promptFeedback": {"blockReasonMessage": " "}},
+        {"promptFeedback": {"blockReason": ""}},
+        {"promptFeedback": {"blockReason": " "}, "candidates": [{}]},
+        {"candidates": [None]},
+        {"candidates": [{}, {}]},
+        {"error": {"code": 500, "message": "failure"}, "candidates": [{}]},
+        {"candidates": [{"index": 0, "content": {"role": "model", "parts": []}}]},
+        {"candidates": [{"content": {"parts": [{}, {"text": ""}]}}]},
+        {"candidates": [{"finishReason": "", "finishMessage": " "}]},
+    ],
+)
+@pytest.mark.filterwarnings("ignore:.* is not a valid (Blocked|Finish)Reason")
+def test_an_answer_with_nothing_in_it_is_a_failure_that_keeps_what_was_saved(api, tmp_path, body):
+    connect, seen = api
+    client = connect((200, answer(IMAGE)), (200, body))
+    with pytest.raises(GenerationError, match="The API's answer held nothing") as exc:
+        generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
+    assert exc.value.result.files == (tmp_path / "cat_1.png",)
+    # It may have been charged for, so it is not asked for again.
+    assert (len(seen), exc.value.result.requests) == (2, 2)
+
+
+def test_a_model_that_stopped_or_was_kept_from_answering_did_answer(api, tmp_path):
     connect, _ = api
-    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, body)))
+    blocked = {"promptFeedback": {"blockReason": "SAFETY"}}
+    stopped = {"candidates": [{"finishReason": "IMAGE_SAFETY"}]}
+    client = connect((200, blocked), (200, stopped), (200, answer(IMAGE)))
+    result = generate(ImageRequest("A cat", number=3), tmp_path, client=client)
+    assert [outcome.no_image_kind for outcome in result.responses] == [
+        NoImageKind.BLOCKED,
+        NoImageKind.STOPPED,
+        None,
+    ]
+
+
+def test_a_block_explained_by_a_message_alone_is_a_block(api, tmp_path):
+    connect, _ = api
+    blocked = {"promptFeedback": {"blockReasonMessage": "Not allowed."}}
+    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, blocked)))
     (outcome,) = result.responses
-    assert outcome.no_image_kind is NoImageKind.EMPTY
-    assert outcome.no_image_reason == "the API's answer held nothing"
+    assert outcome.no_image_kind is NoImageKind.BLOCKED
+    assert outcome.no_image_reason == "the prompt was blocked: Not allowed"
+
+
+def test_an_empty_candidate_ends_the_command_and_keeps_what_was_saved(
+    api, tmp_path, monkeypatch, capsys
+):
+    connect, seen = api
+    client = connect((200, answer(IMAGE)), (200, {"candidates": [{}]}), (200, answer(IMAGE)))
+    monkeypatch.setattr(execution, "create_client", lambda: client)
+    argv = ["A cat", "-n", "3", "--name", "cat", "--json", "-o", str(tmp_path)]
+    assert cli.main(argv) == cli.EXIT_FAILED
+    document = json.loads(capsys.readouterr().out)
+    assert document["error"].startswith("The API's answer held nothing")
+    assert document["files"] == [str(tmp_path / "cat_1.png")]
+    assert (len(seen), document["runs"][0]["requests"]) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    ("body", "kind", "reason"),
+    [
+        (
+            {"promptFeedback": {"blockReason": "BLOCKED_REASON_UNSPECIFIED"}},
+            NoImageKind.BLOCKED,
+            "the prompt was blocked (BLOCKED_REASON_UNSPECIFIED)",
+        ),
+        (
+            {"candidates": [{"finishMessage": "Not that."}]},
+            NoImageKind.STOPPED,
+            "the model stopped: Not that",
+        ),
+        (
+            {"candidates": [{}, {"finishReason": "STOP"}]},
+            NoImageKind.UNEXPLAINED,
+            "the model gave no reason",
+        ),
+        (
+            {"candidates": [{"content": {"parts": [{"text": "Hm.", "thought": True}]}}]},
+            NoImageKind.UNEXPLAINED,
+            "the model gave no reason",
+        ),
+        (
+            {"candidates": [{"content": {"parts": [{"inlineData": {}}]}}]},
+            NoImageKind.UNREADABLE,
+            "what the model returned could not be read as an image",
+        ),
+        (
+            {"candidates": [{"finishReason": "", "content": {"parts": [{"text": "No."}]}}]},
+            NoImageKind.TEXT_ONLY,
+            "the model answered in words alone",
+        ),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:.* is not a valid FinishReason")
+def test_an_answer_that_says_anything_is_reported_with_what_it_says(
+    api, tmp_path, body, kind, reason
+):
+    connect, _ = api
+    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=connect((200, body))).responses
+    assert (outcome.no_image_kind, outcome.no_image_reason) == (kind, reason)
+
+
+def test_an_empty_candidate_does_not_hide_a_good_one(api, tmp_path):
+    connect, _ = api
+    body = {"candidates": [{}, answer(IMAGE)["candidates"][0]]}
+    result = generate(ImageRequest("A cat"), tmp_path, name="cat", client=connect((200, body)))
+    assert result.files == (tmp_path / "cat_1.png",)
+
+
+def test_what_every_candidate_holds_is_kept(api, tmp_path):
+    connect, _ = api
+    words, first, second = (answer(part) for part in ({"text": "Here."}, IMAGE, IMAGE))
+    body = {"candidates": [one["candidates"][0] for one in (words, first, second)]}
+    result = generate(ImageRequest("A cat"), tmp_path, name="cat", client=connect((200, body)))
+    (outcome,) = result.responses
+    assert outcome.text == ("Here.",)
+    assert [(image.path.name, image.position) for image in outcome.images] == [
+        ("cat_1.png", 1),
+        ("cat_2.png", 2),
+    ]
 
 
 @pytest.mark.parametrize(

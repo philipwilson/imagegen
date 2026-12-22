@@ -14,7 +14,6 @@ class NoImageKind(Enum):
     STOPPED = "stopped"  # the model stopped early, for safety or another reason it names
     TEXT_ONLY = "text_only"  # the model answered in words alone
     UNREADABLE = "unreadable"  # it returned something that could not be saved as an image
-    EMPTY = "empty"  # the answer held no candidate at all
     UNEXPLAINED = "unexplained"  # the model finished normally and returned nothing
 
 

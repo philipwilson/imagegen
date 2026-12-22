@@ -16,7 +16,6 @@ from PIL.JpegImagePlugin import JpegImageFile
 from gemini_imagegen import ImageRequest, UnsavedImage, formats, reservation
 from gemini_imagegen.output import WriteError
 from gemini_imagegen.records import read_record, record_of
-from gemini_imagegen.translation import returned_images
 from tests.helpers import (
     RunFiles,
     blob_part,
@@ -24,6 +23,7 @@ from tests.helpers import (
     jpeg_part,
     numbered,
     png_bytes,
+    returned_images,
     svg_part,
 )
 

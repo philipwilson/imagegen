@@ -176,7 +176,9 @@ def build_plan(
     *,
     sweep_name: str,
 ) -> Plan:
-    """Build and check every run before any is sent; nothing is read here.
+    """Resolve and check every run before any is sent.
+
+    What the config file and the record hold is given; neither is read here.
 
     given holds the explicit values, which win over the inherited layers,
     lowest first. sweep_name names a sweep's files when given has no name.
@@ -305,7 +307,10 @@ def _output_dir(chosen: Mapping[str, _Chosen], shown: Mapping[str, str]) -> Path
         return value
     # Text is from a file, where no shell has been at it.
     problem = f"it must be a path, not {type(value).__name__}"
-    if isinstance(value, str):
+    if isinstance(value, str) and "\0" in value:
+        # Looking up a ~user with one in the name would fail as a bug does.
+        problem = "its name cannot hold a null character"
+    elif isinstance(value, str):
         try:
             return Path(value).expanduser()
         except RuntimeError as e:  # a ~user that is nobody

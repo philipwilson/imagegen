@@ -23,6 +23,7 @@ from tests.helpers import (
     jpeg_part,
     numbered,
     png_bytes,
+    refuse_to_create,
     returned_images,
     svg_part,
 )
@@ -287,6 +288,30 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
     assert numbered(saved(files)) == ["1.svg", "2.svg", "2.png"]
     assert "Skipped the preview of an SVG: it is not an image that can be read" in caplog.text
     # A preview is part of its image, so no image is missing.
+    assert files.unsaved == ()
+    assert [image.no_preview_reason for image in files.images] == [
+        "it is not an image that can be read",
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ending", "error", "reason"),
+    [
+        (".png", OSError(28, "No space left on device"), "it could not be written (No space left"),
+        (".png", KeyboardInterrupt(), "the run stopped before it was saved"),
+        (".json", OSError(28, "No space left on device"), "the run stopped before it was saved"),
+    ],
+)
+def test_an_svg_says_why_its_preview_was_not_saved(tmp_path, monkeypatch, ending, error, reason):
+    files = RunFiles(tmp_path, "png", {}, record=record_of(ImageRequest("A logo", svg=True)))
+    refuse_to_create(monkeypatch, ending, error)
+    with pytest.raises(type(error)):
+        files.save_images(returned_images([svg_part(), image_part()]))
+    (drawing,) = files.images
+    assert drawing.preview is None
+    assert drawing.no_preview_reason is not None
+    assert drawing.no_preview_reason.startswith(reason)
     assert files.unsaved == ()
 
 

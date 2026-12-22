@@ -322,7 +322,9 @@ def _sidecar(chosen: Mapping[str, _Chosen], shown: Mapping[str, str]) -> bool:
     value = chosen["sidecar"].value
     if not isinstance(value, bool):
         origins = _origins(("sidecar",), chosen, shown)
-        raise RequestError(f"sidecar must be true or false, not {value!r}{origins}", ("sidecar",))
+        # The value itself could be too deeply nested to print.
+        found = type(value).__name__
+        raise RequestError(f"sidecar must be true or false, not {found}{origins}", ("sidecar",))
     return value
 
 
@@ -413,7 +415,8 @@ def _config(standing: Mapping[str, Option]) -> Layer:
         return Layer({})
     try:
         written = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:  # ValueError: not UTF-8, or not TOML
+    except (OSError, ValueError, RecursionError) as e:
+        # ValueError: not UTF-8, or not TOML. RecursionError: nested too deeply.
         raise RequestError(f"Cannot read the config file {path}: {e}") from e
     config: dict[str, object] = {}
     for key, value in written.items():

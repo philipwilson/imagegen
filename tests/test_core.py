@@ -5,7 +5,7 @@ import json
 import logging
 import weakref
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -267,8 +267,9 @@ def test_each_request_of_a_run_has_its_own_three_attempts(tmp_path, fake_api, wa
 
 def test_any_other_refusal_is_not_sent_again(tmp_path, fake_api, waits):
     calls = fake_api([errors.ClientError(400, {"error": {"message": "bad request"}})])
-    with pytest.raises(GenerationError, match="bad request"):
+    with pytest.raises(GenerationError) as exc:
         generate(ImageRequest("a cat"), tmp_path)
+    assert str(exc.value) == "The API answered HTTP 400: bad request"
     assert len(calls) == 1
     assert waits == []
 
@@ -1254,14 +1255,13 @@ def test_a_name_a_sidecar_cannot_hold_is_refused_before_anything_is_sent(
 ):
     calls = fake_api()
 
-    @contextmanager
-    def reserved_with_a_name_that_is_not_text(
-        directory: Path, _name: str, _suffix: str
-    ) -> Iterator[reservation.Reservation]:
+    def reserve_a_name_that_is_not_text(
+        _names: ExitStack, directory: Path, _name: str, _suffix: str
+    ) -> reservation.Reservation:
         # The form in which Python returns a file name that is not valid Unicode.
-        yield reservation.Reservation(directory, directory, "caf\udce9")
+        return reservation.Reservation(directory, directory, "caf\udce9")
 
-    monkeypatch.setattr(execution, "reserved", reserved_with_a_name_that_is_not_text)
+    monkeypatch.setattr(execution, "reserve", reserve_a_name_that_is_not_text)
     with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
         generate(ImageRequest("a cat"), tmp_path, sidecar=True)
     assert calls == []

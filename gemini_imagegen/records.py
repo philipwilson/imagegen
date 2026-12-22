@@ -80,6 +80,13 @@ _KEYS_OF_VERSION_1 = frozenset(
 _KEYS = {1: _KEYS_OF_VERSION_1, 2: _KEYS_OF_VERSION_1 | {"image"}}
 _READABLE_VERSIONS = tuple(sorted(_KEYS))
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# How deeply the lists and objects of a sidecar may be nested. Version 2 uses 3 levels.
+# Python can parse JSON that is nested too deeply for it to print.
+_DEEPEST_NESTING = 10
+# How the model starts in the PNG text of every version of this package. The first ones
+# also had Imagen models. Text from before version 2 has nothing else that tells it from
+# another program's.
+_MODEL_ID_PREFIXES = ("gemini-", "imagen-")
 # The defaults of the options that a PNG's text only names if they are set.
 _DEFAULTS_IN_TEXT: dict[str, object] = {
     "temperature": None,
@@ -421,11 +428,25 @@ def _sidecar_entries(path: Path) -> dict[str, object] | None:
         raise
     except OSError as e:
         raise RequestError(f"Cannot read the record {path}: {e.strerror or e}") from e
+    except RecursionError as e:
+        raise RequestError(f"Cannot read the record {path}: it is nested too deeply") from e
     except ValueError:  # not UTF-8, or not JSON
         return None
     if not isinstance(entries, dict) or entries.get("format") != RECORD_FORMAT:
         return None
+    if _is_nested_deeper_than(_DEEPEST_NESTING, entries):
+        raise RequestError(f"Cannot read the record {path}: it is nested too deeply")
     return entries
+
+
+def _is_nested_deeper_than(levels: int, value: object) -> bool:
+    """Return whether value, from JSON, has more than this many levels of lists and objects."""
+    if not isinstance(value, dict | list):
+        return False
+    if levels == 0:
+        return True
+    inside = value.values() if isinstance(value, dict) else value
+    return any(_is_nested_deeper_than(levels - 1, item) for item in inside)
 
 
 def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
@@ -484,12 +505,17 @@ _ALIASES = {spec.model_id: alias for alias, spec in MODEL_SPECS.items()}
 
 
 def _text_record(path: Path) -> Record:
-    """Read the record in a PNG's text. For any other image, the record is empty."""
+    """Read the record in a PNG's text.
+
+    The record is empty for any other image, and for a PNG from another program. Some
+    programs store a prompt under the same key.
+    """
     try:
         with Image.open(path) as image:
             # Other formats use some of the same keys for their own entries.
             text = _text_of(image, path) if isinstance(image, PngImageFile) else {}
-            entries = {key: text[key] for key in METADATA_KEYS if key in text}
+            ours = "record_version" in text or text.get("model", "").startswith(_MODEL_ID_PREFIXES)
+            entries = {key: text[key] for key in METADATA_KEYS if key in text} if ours else {}
     except FileNotFoundError as e:
         raise RequestError(f"File not found: {path}") from e
     except UNREADABLE_IMAGE as e:

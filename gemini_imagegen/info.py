@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .errors import RequestError
 from .records import RecordedImage, read_record
+from .reporting import write_stderr
 
 __all__ = ["main"]
 
@@ -35,7 +36,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _unusable(str(e))
 
     if not record.entries:
-        print("No recorded options found.")
+        _print_line("No recorded options found.")
     for key, value in record.entries.items():
         # Skip options that are not in use. Compare with False by identity, because a
         # temperature of 0.0 is equal to it.
@@ -45,7 +46,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             and value is not False
             and value != []
         ):
-            print(f"{key}: {_format_value(value)}")
+            _print_line(f"{key}: {_format_value(value)}")
     if record.image is not None:
         _print_image(record.image)
     return 0
@@ -61,7 +62,14 @@ def _print_image(image: RecordedImage) -> None:
     }
     for key, value in shown.items():
         if value is not None:
-            print(f"image {key}: {_format_value(value)}")
+            _print_line(f"image {key}: {_format_value(value)}")
+
+
+def _print_line(line: str) -> None:
+    """Print line, with escapes for the characters that the output's encoding lacks."""
+    # There is no encoding if there is no standard output. print() then does nothing.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    print(line.encode(encoding, "backslashreplace").decode(encoding))
 
 
 def _format_value(value: object) -> str:
@@ -75,5 +83,5 @@ def _format_value(value: object) -> str:
 
 def _unusable(message: str) -> int:
     """Print the error for a file that cannot be shown, and return the exit status."""
-    print(f"Error: {message}", file=sys.stderr)
+    write_stderr(f"Error: {message}")
     return 2

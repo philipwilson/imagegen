@@ -30,6 +30,7 @@ __all__ = [
     "choose_client",
     "closed_afterwards",
     "create_client",
+    "message_of",
 ]
 
 log = logging.getLogger(__name__)
@@ -46,6 +47,7 @@ _YES = ("true", "1")
 _ADC_FILE_VARIABLE = "GOOGLE_APPLICATION_CREDENTIALS"
 _QUOTA_PROJECT_VARIABLE = "GOOGLE_CLOUD_QUOTA_PROJECT"
 _LOCATION = re.compile(r"[A-Za-z0-9-]+")
+_LONGEST_API_MESSAGE = 1000
 # The scope that the SDK asks for when it loads the credentials itself. Without it, a
 # service account's token request names no scope (seen against a local server,
 # December 2026).
@@ -325,6 +327,43 @@ def _adc_message(error: Exception | None, vertex_variables: Sequence[str]) -> st
     return f"{start}, and the file that `{_ADC_LOGIN}` wrote {state}. Run it again to replace it."
 
 
+def message_of(error: BaseException) -> str:
+    """Return an error's message for display, or its type's name if it has none.
+
+    The text of an API error holds the whole answer as a Python dict, and that of a
+    google-auth error can be a tuple (google-genai 3.9 and google-auth 2.63, December
+    2026). Only the message in them is returned, on one line.
+    """
+    if isinstance(error, genai_errors.APIError):
+        answered = _one_line(f"The API answered HTTP {error.code} {error.status or ''}")
+        message = _one_line(str(error.message or ""))
+        if not message and not _is_googles(error.details):
+            # Such as a proxy's answer, which has nothing else to show.
+            message = _one_line(str(error.details or ""))
+        if len(message) > _LONGEST_API_MESSAGE:  # a proxy's whole error page, for one
+            message = f"{message[:_LONGEST_API_MESSAGE]}..."
+        return f"{answered}: {message}" if message else answered
+    if isinstance(error, google.auth.exceptions.GoogleAuthError) and error.args:
+        return _one_line(str(error.args[0])) or type(error).__name__
+    return str(error) or type(error).__name__
+
+
+def _is_googles(answer: object) -> bool:
+    """Return whether an error's answer has the layout of Google's APIs."""
+    return isinstance(answer, dict) and isinstance(answer.get("error"), dict)
+
+
+def _one_line(text: str) -> str:
+    """Return text from an answer on one line, with its control characters escaped.
+
+    They could change what a terminal shows.
+    """
+    return "".join(
+        letter if letter.isprintable() else letter.encode("unicode_escape").decode()
+        for letter in " ".join(text.split())
+    )
+
+
 _CLOSE_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
 
 
@@ -340,6 +379,4 @@ def closed_afterwards(client: genai.Client) -> Iterator[genai.Client]:
         try:
             client.close()
         except _CLOSE_FAILURES as e:
-            log.warning(
-                "Could not close the connection to the API: %s.", str(e) or type(e).__name__
-            )
+            log.warning("Could not close the connection to the API: %s.", message_of(e))

@@ -18,6 +18,7 @@ Modules that do the work:
     output.py       saving images
     records.py      sidecars and PNG text
     _images.py      shared Pillow helpers
+    _signals.py     interrupts, and the steps that they must not separate
 
 The command line:
     cli.py          entry point and exit status

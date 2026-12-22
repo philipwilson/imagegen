@@ -7,6 +7,8 @@ import google.auth
 import pytest
 from google import genai
 
+# core uses genai.Client in annotations, so import it before a fixture replaces that.
+import gemini_imagegen.core  # noqa: F401
 from gemini_imagegen import API_KEY_VARIABLES, cli, execution, settings
 from tests.helpers import fake_client
 

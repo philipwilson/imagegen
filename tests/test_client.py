@@ -13,7 +13,7 @@ from google.genai import errors, types
 from google.oauth2 import service_account
 
 from gemini_imagegen import CredentialsError, client
-from gemini_imagegen.client import API_KEY_VARIABLES, CLIENT_ERRORS, ApiKey
+from gemini_imagegen.client import API_KEY_VARIABLES, CLIENT_ERRORS, ApiKey, message_of
 from tests.helpers import load_default_credentials
 
 # What google.auth.default() raises if there are no credentials at all.
@@ -38,6 +38,58 @@ def test_client_errors_cover_whichever_transport_the_sdk_has():
     assert names
     for name in names:
         assert issubclass(importlib.import_module(name).ConnectError, CLIENT_ERRORS)
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (
+            errors.ClientError(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "message": "API key not valid.\nPlease pass a valid API key.",
+                        "status": "INVALID_ARGUMENT",
+                        "details": [{"reason": "API_KEY_INVALID"}],
+                    }
+                },
+            ),
+            "The API answered HTTP 400 INVALID_ARGUMENT: "
+            "API key not valid. Please pass a valid API key.",
+        ),
+        # The SDK stores an answer that is not JSON in this form.
+        (
+            errors.ServerError(502, {"message": "<html>\n" * 500, "status": "Bad Gateway"}),
+            "The API answered HTTP 502 Bad Gateway: " + ("<html> " * 143)[:1000] + "...",
+        ),
+        (errors.ClientError(404, {"detail": "no such path"}), "{'detail': 'no such path'}"),
+        (
+            errors.ClientError(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT"}}),
+            "The API answered HTTP 400 INVALID_ARGUMENT",
+        ),
+        (
+            errors.ClientError(
+                400, {"error": {"message": "\x1b[2Jcaf\N{COMBINING ACUTE ACCENT}\0"}}
+            ),
+            "The API answered HTTP 400: \\x1b[2Jcaf\N{COMBINING ACUTE ACCENT}\\x00",
+        ),
+        (errors.ServerError(500, {}), "The API answered HTTP 500"),
+        (
+            google.auth.exceptions.RefreshError(
+                "invalid_client: The client was not found.", {"error": "invalid_client"}
+            ),
+            "invalid_client: The client was not found.",
+        ),
+        (google.auth.exceptions.RefreshError("bad\n\x1b[2J", {}), "bad \\x1b[2J"),
+        (google.auth.exceptions.TransportError(OSError("no route")), "no route"),
+        (google.auth.exceptions.TransportError(""), "TransportError"),
+        (TimeoutError(), "TimeoutError"),
+        (OSError(28, "No space left on device"), "[Errno 28] No space left on device"),
+    ],
+)
+def test_a_message_leaves_out_the_raw_answer(error, message):
+    assert message_of(error).removeprefix("The API answered HTTP 404: ") == message
 
 
 def test_create_client_prefers_api_key(monkeypatch):

@@ -314,8 +314,9 @@ def _each_is_of_its_input(
     they come from more than one candidate: each would be a whole answer of
     its own, and the images of two do not make up one.
     """
-    in_one_answer = len({image.candidate for image in answer.images}) == 1
-    return request.upscale and returned == len(request.inputs) and in_one_answer
+    if not request.upscale or returned != len(request.inputs):
+        return False
+    return len({image.candidate for image in answer.images}) == 1
 
 
 def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:

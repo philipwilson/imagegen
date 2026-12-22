@@ -591,6 +591,14 @@ def _metadata_error(text: Mapping[str, object]) -> str | None:
     return None
 
 
+def _number_or_text(text: str) -> float | str:
+    """text as a number; as it is if it is none, which matters only if it comes to be used."""
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
 def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, object]:
     """The options of the request whose metadata() the PNG at path holds as text.
 
@@ -602,9 +610,8 @@ def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, obje
     sent, whether or not it was asked for, and None if none was. The values
     are passed on as they are for ImageRequest to check.
 
-    Raises RequestError if the temperature is not a number, if the text is
-    of a version later than this reads, or if it is of version 2 and not as
-    a request writes it.
+    Raises RequestError if the text is of a version later than this reads,
+    or if it is of version 2 and not as a request writes it.
     """
     version = text.get("record_version")
     if version not in (None, METADATA_VERSION):
@@ -629,13 +636,7 @@ def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, obje
         # it sent none, which is a choice and not a gap for a config file to fill.
         options.setdefault("aspect_ratio", None)
     if "temperature" in text:
-        try:
-            options["temperature"] = float(str(text["temperature"]))
-        except ValueError as e:
-            raise RequestError(
-                f"The recorded temperature is not a number: '{text['temperature']}'",
-                ("temperature",),
-            ) from e
+        options["temperature"] = _number_or_text(str(text["temperature"]))
     for option, (key, word) in _FLAGS_IN_TEXT.items():
         if text.get(key) == word:
             options[option] = True

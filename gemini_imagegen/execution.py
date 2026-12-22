@@ -221,12 +221,12 @@ def _send(
             files.save_groups(
                 groups,
                 received.images,
-                each_is_of_its_input=_each_is_of_its_input(request, answer, len(groups)),
+                images_match_inputs=_images_match_inputs(request, answer, len(groups)),
             )
             # A single assignment, so that an interrupt at any point finds the
             # response in the history exactly once.
             history[-1] = outcome = _outcome(request, received, finished=True)
-            matched = _each_is_of_its_input(request, answer, len(groups))
+            matched = _images_match_inputs(request, answer, len(groups))
             del answer, groups, received  # frees the image data
             saved = outcome.images
             if request.svg and saved and all(image.path.suffix != SVG_SUFFIX for image in saved):
@@ -281,7 +281,7 @@ def _finalise_outcome(
     return _outcome(request, entry, finished=False)
 
 
-def _each_is_of_its_input(
+def _images_match_inputs(
     request: ImageRequest, answer: ModelResponse, returned: int | None
 ) -> bool:
     """Return whether the images of an upscale can be matched to its inputs by position.
@@ -305,7 +305,7 @@ def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) ->
     saved, unsaved = tuple(images.saved), images.all_unsaved()
     # images.returned is None until the parts are grouped. The number of parts is no
     # substitute, because an SVG and its preview are two parts of one image.
-    if _each_is_of_its_input(request, answer, images.returned):
+    if _images_match_inputs(request, answer, images.returned):
         sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
         unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)

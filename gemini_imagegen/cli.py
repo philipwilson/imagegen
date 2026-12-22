@@ -119,9 +119,9 @@ def _load_api_key_file() -> None:
             os.environ[name] = value
 
 
-def _not_sent(runs: Sequence[Run], why: str) -> list[RunOutcome]:
+def _not_sent(runs: Sequence[Run], reason: str) -> list[RunOutcome]:
     """Return the outcomes of runs that were never started, with the reason."""
-    return [RunOutcome(run, GenerationResult(), why, given_up=True) for run in runs]
+    return [RunOutcome(run, GenerationResult(), reason, given_up=True) for run in runs]
 
 
 def _print_path_in(output_dir: Path | str) -> Callable[[Path], None]:

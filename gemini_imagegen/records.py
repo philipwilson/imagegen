@@ -246,20 +246,20 @@ def _image_from(
     """
     if entry is None:
         return None
-    wrong = RequestError(f"Cannot read the record {record}: its image is not described")
+    invalid = RequestError(f"Cannot read the record {record}: its image is not described")
     keys = {"file", "bytes", "sha256", "position", "returned", "source", "converted", "preview"}
     if not isinstance(entry, dict) or entry.keys() != keys:
-        raise wrong
+        raise invalid
     file = _recorded_file(entry)
     preview = entry["preview"]
     if preview is not None:
         if not isinstance(preview, dict) or preview.keys() != {"file", "bytes", "sha256"}:
-            raise wrong
+            raise invalid
         preview = _recorded_file(preview)
         # Only an SVG has a preview. For any other image, it would be a second
         # file that matches the record.
         if preview is None or file is None or not file.name.lower().endswith(SVG_SUFFIX):
-            raise wrong
+            raise invalid
     position, returned, converted = entry["position"], entry["returned"], entry["converted"]
     if (
         file is None
@@ -269,7 +269,7 @@ def _image_from(
         or not isinstance(converted, bool)
         or not isinstance(entry["source"], str | None)
     ):
-        raise wrong
+        raise invalid
     if entry["source"] is None:
         return RecordedImage(file, preview, position, returned, None, converted)
     source = _absolute_path(entry["source"], record)

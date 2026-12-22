@@ -310,8 +310,8 @@ class OutputFiles:
         if record is not None:
             # Check that the record can be stored as JSON before anything is paid for.
             # A sidecar contains its image's file name, so include the run's name.
-            a_file = image_entry(name=reservation.name, data=b"", position=1, returned=1)
-            sidecar_bytes(with_image(record, a_file))
+            sample = image_entry(name=reservation.name, data=b"", position=1, returned=1)
+            sidecar_bytes(with_image(record, sample))
         self._on_saved = on_saved
         self._count = 0
 
@@ -320,7 +320,7 @@ class OutputFiles:
         images: tuple[ReturnedGroup, ...],
         progress: ResponseImages,
         *,
-        each_is_of_its_input: bool = False,
+        images_match_inputs: bool = False,
     ) -> None:
         """Save the images of a response, and record the outcome of each in progress.
 
@@ -328,25 +328,25 @@ class OutputFiles:
         raises, the images after the failed one are not recorded (see
         ResponseImages.all_unsaved).
 
-        each_is_of_its_input says that each image was enlarged from the input at the
+        images_match_inputs says that each image was enlarged from the input at the
         same position, which its sidecar then names.
 
         Raises WriteError if a file cannot be written.
         """
         for image in images:
             try:
-                self._save(image, progress, len(images), has_source=each_is_of_its_input)
+                self._save(image, progress, len(images), has_source=images_match_inputs)
             except BaseException as e:  # including interrupts; raised again
                 # Record the image as unsaved, unless it was recorded before the failure.
-                last = [known.position for known in progress.saved[-1:]]
-                last += [known.position for known in progress.unsaved[-1:]]
-                if image.position not in last:
-                    why = (
+                just_recorded = [known.position for known in progress.saved[-1:]]
+                just_recorded += [known.position for known in progress.unsaved[-1:]]
+                if image.position not in just_recorded:
+                    reason = (
                         f"it could not be written ({e.strerror})"
                         if isinstance(e, WriteError)
                         else _STOPPED_BEFORE_SAVED
                     )
-                    progress.unsaved.append(UnsavedImage(image.position, why))
+                    progress.unsaved.append(UnsavedImage(image.position, reason))
                 raise
 
     def _save(

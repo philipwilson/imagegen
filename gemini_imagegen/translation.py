@@ -130,11 +130,13 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
 
 
 def _parts_of(candidate: types.Candidate) -> list[types.Part]:
-    return (candidate.content and candidate.content.parts) or []
+    """Return candidate's parts, without any that have no field filled in."""
+    parts = (candidate.content and candidate.content.parts) or []
+    return [part for part in parts if any(value for _, value in part)]
 
 
 def _is_empty(candidate: types.Candidate) -> bool:
-    """Return whether candidate has no parts and does not say how the model finished."""
+    """Return whether candidate holds nothing and does not say how the model finished."""
     finished = candidate.finish_reason is types.FinishReason.STOP
     return not finished and not _parts_of(candidate) and _stopped(candidate) is None
 

@@ -195,6 +195,7 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
         {"candidates": [{}, {}]},
         {"error": {"code": 500, "message": "failure"}, "candidates": [{}]},
         {"candidates": [{"index": 0, "content": {"role": "model", "parts": []}}]},
+        {"candidates": [{"content": {"parts": [{}, {"text": ""}]}}]},
         {"candidates": [{"finishReason": "", "finishMessage": " "}]},
     ],
 )
@@ -262,6 +263,16 @@ def test_an_empty_candidate_ends_the_command_and_keeps_what_was_saved(
             {"candidates": [{}, {"finishReason": "STOP"}]},
             NoImageKind.UNEXPLAINED,
             "the model gave no reason",
+        ),
+        (
+            {"candidates": [{"content": {"parts": [{"text": "Hm.", "thought": True}]}}]},
+            NoImageKind.UNEXPLAINED,
+            "the model gave no reason",
+        ),
+        (
+            {"candidates": [{"content": {"parts": [{"inlineData": {}}]}}]},
+            NoImageKind.UNREADABLE,
+            "what the model returned could not be read as an image",
         ),
         (
             {"candidates": [{"finishReason": "", "content": {"parts": [{"text": "No."}]}}]},

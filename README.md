@@ -282,7 +282,7 @@ gemini-imagegen --like output/gemini_20261219_123456_1.jpg
 gemini-imagegen --like output/gemini_20261219_123456_1.jpg --model pro -n 4
 ```
 
-A sidecar names the inputs and the mask by their full paths, so `--like` finds them from any directory. Those files are read and sent again, so the command says which they are before it sends anything: use `--like` on a record you trust, as you would run a script. A PNG says only how many inputs there were, and whether there was a mask, so a request that had some needs them given again with `-i` and `--mask`, or left out with `--unset input` and `--unset mask`; it does not record `--format`, and its aspect ratio is the one that was sent, asked for or not. Neither records `--number`. `--unset` leaves out something recorded: `--like IMAGE --unset search` asks again without Google Search. A `.json` file that has a sidecar's name but does not say it is one is passed over; one that says so but cannot be read as this version writes them is an error.
+A sidecar names the inputs and the mask by their full paths, so `--like` finds them from any directory. Those files are read and sent again, so the command says which they are before it sends anything: use `--like` on a record you trust, as you would run a script. A PNG says only how many inputs there were, and whether there was a mask, so a request that had some needs them given again with `-i` and `--mask`, or left out with `--unset input` and `--unset mask`; it does not record `--format`, and its aspect ratio is the one that was sent, asked for or not. What a PNG leaves unsaid of the temperature, the image size and the thinking level was left to the model, and is again, whatever the config file sets. A PNG saved by an earlier version cannot say so: there the config file's value is used, and the command says which values it took from it before sending anything; `--unset temperature` leaves one out. Neither records `--number`. `--unset` leaves out something recorded: `--like IMAGE --unset search` asks again without Google Search. A `.json` file that has a sidecar's name but does not say it is one is passed over; one that says so but cannot be read as this version writes them is an error.
 
 ## PNG Metadata
 
@@ -290,6 +290,7 @@ Files saved with `--format png` record the options that produced them, as text e
 
 | Key | Present |
 |-----|---------|
+| `record_version` | always: `2`. What the text can say and does not was left at its default. A PNG saved before this has no version |
 | `prompt` | always, except for an upscale |
 | `model` | always (the model ID) |
 | `aspect_ratio` | unless the size was a custom `WIDTHxHEIGHT`, or a mask edit or upscale kept the input's shape |

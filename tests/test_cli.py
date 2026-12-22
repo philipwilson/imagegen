@@ -1696,3 +1696,65 @@ def test_like_sends_the_input_an_image_was_made_from_wherever_the_run_went_since
     )
     (part,) = calls[0]["contents"]
     assert part.inline_data.data == png_bytes("blue")
+
+
+def _png_recording(path: Path, **text: str) -> Path:
+    pnginfo = PngInfo()
+    for key, value in text.items():
+        pnginfo.add_text(key, value)
+    Image.new("RGB", (4, 4)).save(path, pnginfo=pnginfo)
+    return path
+
+
+def _standing(config_home: Path, text: str) -> None:
+    config_home.parent.mkdir(parents=True)
+    config_home.write_text(text, encoding="utf-8")
+
+
+def test_like_a_png_asks_for_no_more_than_it_recorded_whatever_the_config_says(
+    generate, tmp_path, config_home, capsys
+):
+    _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\n')
+    image = _png_recording(tmp_path / "saved.png", **ImageRequest("A cat").metadata())
+    assert run(["--like", str(image)]) == 0
+    again = sent(generate)
+    # Left to the model then, and so now.
+    assert (again.temperature, again.image_size) == (None, None)
+    assert "does not say whether" not in capsys.readouterr().err
+    # Unless it is asked for.
+    generate.reset_mock()
+    assert run(["--like", str(image), "--temperature", "0.3"]) == 0
+    assert sent(generate).temperature == 0.3
+
+
+def test_like_an_older_png_says_what_it_takes_from_the_config_file(
+    generate, tmp_path, config_home, capsys
+):
+    _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\nthinking = "high"\n')
+    image = _png_recording(
+        tmp_path / "saved.png",
+        prompt="A cat",
+        model="gemini-nano-banana-3",
+        thinking_level="medium",
+    )
+    assert run(["--like", str(image), "--unset", "image-size"]) == 0
+    again = sent(generate)
+    assert (again.temperature, again.image_size, again.thinking_level) == (1.5, None, "medium")
+    err = capsys.readouterr().err
+    assert (
+        f"The record of {image} does not say whether --temperature was set: "
+        f"using 1.5 from the config file {config_home}"
+    ) in err
+    # Not of what was unset, nor of what the record does say.
+    assert "--image-size" not in err
+    assert "--thinking" not in err
+
+
+def test_like_an_older_png_says_nothing_of_an_option_that_is_swept(
+    generate, tmp_path, config_home, capsys
+):
+    _standing(config_home, "temperature = 1.5\n")
+    image = _png_recording(tmp_path / "saved.png", prompt="A cat")
+    assert run(["--like", str(image), "--sweep", "temperature=0.1,0.9"]) == 0
+    assert generate.call_count == 2
+    assert "does not say whether" not in capsys.readouterr().err

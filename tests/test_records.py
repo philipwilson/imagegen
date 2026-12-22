@@ -556,3 +556,45 @@ def test_an_image_of_the_same_size_and_other_contents_is_refused(tmp_path):
     image.write_bytes(b"THE IMAGE")
     with pytest.raises(RequestError, match="is not the record of"):
         read_record(image)
+
+
+def png_with_text(path: Path, **text: str) -> Path:
+    pnginfo = PngInfo()
+    for key, value in text.items():
+        pnginfo.add_text(key, value)
+    Image.new("RGB", (4, 4)).save(path, pnginfo=pnginfo)
+    return path
+
+
+def test_a_png_says_that_what_it_does_not_name_was_left_alone(tmp_path):
+    record = read_record(in_a_png(ImageRequest("A cat", temperature=0.5), tmp_path / "saved.png"))
+    assert record.entries["record_version"] == "2"
+    # Named as their defaults, so that nothing else fills them in.
+    assert (record.options["image_size"], record.options["thinking_level"]) == (None, None)
+    assert record.options["google_search"] is False
+    assert record.options["temperature"] == 0.5
+    assert record.unsaid == ()
+
+
+def test_an_older_png_cannot_say_what_was_left_alone(tmp_path):
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
+    record = read_record(image)
+    assert record.options.keys() == {"prompt", "model", "aspect_ratio"}
+    assert set(record.unsaid) == {
+        "temperature",
+        "image_size",
+        "thinking_level",
+        "google_search",
+        "transparent",
+        "svg",
+        "upscale",
+    }
+    named = png_with_text(tmp_path / "named.png", prompt="A cat", temperature="0.5")
+    assert "temperature" not in read_record(named).unsaid
+
+
+def test_a_png_of_a_later_version_is_not_guessed_at(tmp_path):
+    image = png_with_text(tmp_path / "saved.png", record_version="3", prompt="A cat")
+    with pytest.raises(RequestError, match="it is version 3 of that text") as refused:
+        read_record(image)
+    assert "reads up to version 2" in str(refused.value)

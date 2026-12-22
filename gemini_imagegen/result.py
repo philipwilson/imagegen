@@ -28,7 +28,9 @@ class SavedImage:
         position: Position among the images in the response, from 1. Missing
             positions belong to images in ResponseOutcome.unsaved.
         source: The input an upscaled image was enlarged from. None if this is
-            not an upscale, or if the images could not be matched to the inputs.
+            not an upscale, or if the images could not be matched to the inputs:
+            the response held more or fewer images than there were inputs, or
+            they came in more than one candidate, even if the numbers agree.
         converted: Whether the image was re-encoded locally. If not, the file
             holds the bytes as received. They were not decoded, so the image could
             be damaged.

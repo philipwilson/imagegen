@@ -21,7 +21,7 @@ from .formats import (
     format_named,
     media_type,
 )
-from .records import SIDECAR_SUFFIX, image_entry, sidecar_bytes, source_at, with_image
+from .records import SIDECAR_SUFFIX, SVG_SUFFIX, image_entry, sidecar_bytes, source_at, with_image
 from .reservation import Reservation
 from .result import SavedImage, UnsavedImage
 
@@ -46,7 +46,6 @@ _XML_CHUNK_BYTES = 64 * 1024
 _STOPPED_BEFORE_SAVED = "the run stopped before it was saved"
 _STOPPED_BEFORE_REACHED = "the run stopped before it was reached"
 # What an SVG is saved under, by which a saved file is known to be one.
-SVG_SUFFIX = ".svg"
 # The longest ending a run's file can have: the room a name must leave.
 _LONGEST_SUFFIX = max(
     (SVG_SUFFIX, SIDECAR_SUFFIX, *(f".{format_named(name).extension}" for name in OUTPUT_FORMATS)),

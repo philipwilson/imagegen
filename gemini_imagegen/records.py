@@ -33,6 +33,7 @@ __all__ = [
     "RECORD_FORMAT",
     "RECORD_VERSION",
     "SIDECAR_SUFFIX",
+    "SVG_SUFFIX",
     "Record",
     "RecordedFile",
     "RecordedImage",
@@ -53,6 +54,8 @@ RECORD_FORMAT = "gemini-imagegen-record"
 # sidecar was written for, or null in a record of no file in particular.
 RECORD_VERSION = 2
 SIDECAR_SUFFIX = ".json"
+# What an SVG is saved as: the one kind of image a sidecar names a preview of.
+SVG_SUFFIX = ".svg"
 # The options a sidecar holds as they are given to ImageRequest. It also
 # holds the model, the inputs and the mask, each in a form of its own, and
 # not the number, which is about the run and not about any one image of it.
@@ -245,7 +248,9 @@ def _image_from(
         if not isinstance(preview, dict) or preview.keys() != {"file", "bytes", "sha256"}:
             raise wrong
         preview = _recorded_file(preview)
-        if preview is None:
+        # Only an SVG is saved with a preview. One named for any other image
+        # would be a second file the record could be taken for.
+        if preview is None or file is None or not file.name.lower().endswith(SVG_SUFFIX):
             raise wrong
     position, returned, converted = entry["position"], entry["returned"], entry["converted"]
     if (
@@ -314,12 +319,18 @@ def read_record(path: Path) -> Record:
 
     The image has to be there: it is what was chosen, and a sidecar that
     has lost its image is not taken for it. path can also be the sidecar
-    itself, which is read whether its image is there or not. That a
-    sidecar beside an image is that image's is taken from the name alone:
-    a version 1 sidecar says nothing of the file it was written for.
+    itself, which is read whether its image is there or not.
 
-    Raises RequestError if the file is missing or cannot be read, or is a
-    sidecar that does not have the layout this version writes.
+    A sidecar beside an image is checked to be that image's: it gives the
+    size and SHA-256 of the file it was written for, and of an SVG's
+    preview, and the image has to be one of those, whatever it is called
+    now. A sidecar that names no file is not taken for any image's. A
+    version 1 sidecar says nothing of its file, and is taken for the
+    image's by its name alone.
+
+    Raises RequestError if the file is missing or cannot be read, is a
+    sidecar in a layout that is not read here, or is an image whose sidecar
+    is not its own.
     """
     if not path.name:
         raise RequestError(f"Cannot read {path}: it is not a file")

@@ -64,6 +64,9 @@ REQUESTS = [
 AN_IMAGE = image_entry(name="saved.jpg", data=b"an image", position=1, returned=1)
 
 
+A_PREVIEW = {"file": "saved.png", "bytes": 3, "sha256": hashlib.sha256(b"png").hexdigest()}
+
+
 def marked(**entries: object) -> bytes:
     """A sidecar's contents: a whole record, with entries in place of its own."""
     return json.dumps({**record_of(ImageRequest("A cat")), **entries}).encode()
@@ -268,6 +271,8 @@ def test_a_file_that_only_has_the_sidecars_name_is_passed_over(tmp_path, written
             "which the rest of it does not bear out",
         ),
         (marked(image={**AN_IMAGE, "position": 0}), "its image is not described"),
+        # A preview of something that is no SVG: a second file to be taken for.
+        (marked(image={**AN_IMAGE, "preview": A_PREVIEW}), "its image is not described"),
         (marked(image={**AN_IMAGE, "position": 2}), "its image is not described"),
         (marked(image={**AN_IMAGE, "returned": -1}), "its image is not described"),
         (marked(image={**AN_IMAGE, "bytes": -1}), "its image is not described"),

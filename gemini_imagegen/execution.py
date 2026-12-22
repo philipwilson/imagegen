@@ -239,7 +239,7 @@ def _send(
             files.save_groups(
                 groups,
                 received.images,
-                each_is_of_its_input=_sources(request, len(groups)) is not None,
+                each_is_of_its_input=_each_is_of_its_input(request, len(groups)),
             )
             # In place of its progress, in one assignment: a stop finds the
             # response in the history once, whichever side of this it lands.
@@ -301,16 +301,14 @@ def _finalise_outcome(
     return _outcome(request, entry, finished=False)
 
 
-def _sources(request: ImageRequest, returned: int | None) -> list[Path] | None:
-    """The input each of the returned images of an upscale is of, in order; None if not known.
+def _each_is_of_its_input(request: ImageRequest, returned: int | None) -> bool:
+    """Whether each of the returned images is known to be of the input in its place.
 
     An upscale returns an image for each input, in their order (seen
     December 2026). With as many images as inputs, each is taken to be of
     the input in its place; with more or fewer, none is.
     """
-    if not request.upscale or returned != len(request.inputs):
-        return None
-    return [item.path for item in request.inputs if isinstance(item, ImageFile)]
+    return request.upscale and returned == len(request.inputs)
 
 
 def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:
@@ -325,8 +323,8 @@ def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) ->
     saved, unsaved = tuple(images.saved), images.all_unsaved()
     # Not while the images are yet to be put in order: how many parts there
     # are says nothing of which is of which, an SVG's preview being a part too.
-    sources = _sources(request, images.returned)
-    if sources is not None:
+    if _each_is_of_its_input(request, images.returned):
+        sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
         saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
         unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)
     explained = finished or not any(image.data for image in answer.images)

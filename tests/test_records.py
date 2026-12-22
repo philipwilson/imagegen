@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 from PIL import Image
-from PIL.PngImagePlugin import PngInfo
+from PIL.PngImagePlugin import PngImageFile, PngInfo
 
 from gemini_imagegen import ImageOptions, ImageRequest, RequestError
 from gemini_imagegen.inputs import VideoFile
@@ -23,7 +23,7 @@ from gemini_imagegen.records import (
     sidecar_of,
     with_image,
 )
-from tests.helpers import text_moved_after_pixels
+from tests.helpers import png_with_text, text_moved_after_pixels
 
 
 def request_from(options: Any) -> ImageRequest:
@@ -559,14 +559,6 @@ def test_an_image_of_the_same_size_and_other_contents_is_refused(tmp_path):
         read_record(image)
 
 
-def png_with_text(path: Path, **text: str) -> Path:
-    pnginfo = PngInfo()
-    for key, value in text.items():
-        pnginfo.add_text(key, value)
-    Image.new("RGB", (4, 4)).save(path, pnginfo=pnginfo)
-    return path
-
-
 def test_a_png_says_that_what_it_does_not_name_was_left_alone(tmp_path):
     record = read_record(in_a_png(ImageRequest("A cat", temperature=0.5), tmp_path / "saved.png"))
     assert record.entries["record_version"] == "2"
@@ -574,14 +566,14 @@ def test_a_png_says_that_what_it_does_not_name_was_left_alone(tmp_path):
     assert (record.options["image_size"], record.options["thinking_level"]) == (None, None)
     assert record.options["google_search"] is False
     assert record.options["temperature"] == 0.5
-    assert record.unsaid == ()
+    assert record.unrecorded_options == ()
 
 
 def test_an_older_png_cannot_say_what_was_left_alone(tmp_path):
     image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
     record = read_record(image)
     assert record.options.keys() == {"prompt", "model", "aspect_ratio"}
-    assert set(record.unsaid) == {
+    assert set(record.unrecorded_options) == {
         "temperature",
         "image_size",
         "thinking_level",
@@ -591,7 +583,7 @@ def test_an_older_png_cannot_say_what_was_left_alone(tmp_path):
         "upscale",
     }
     named = png_with_text(tmp_path / "named.png", prompt="A cat", temperature="0.5")
-    assert "temperature" not in read_record(named).unsaid
+    assert "temperature" not in read_record(named).unrecorded_options
 
 
 def test_a_png_of_a_later_version_is_not_guessed_at(tmp_path):
@@ -605,12 +597,12 @@ def test_a_png_is_read_whole_wherever_its_text_lies(tmp_path):
     request_ = ImageRequest("A cat", temperature=0.5, google_search=True)
     image = text_moved_after_pixels(in_a_png(request_, tmp_path / "saved.png"))
     record = read_record(image)
-    assert record.unsaid == ()
+    assert record.unrecorded_options == ()
     assert (record.options["temperature"], record.options["google_search"]) == (0.5, True)
     # Some of it before the pixels and some after.
     split = in_a_png(request_, tmp_path / "split.png")
     record = read_record(text_moved_after_pixels(split, "record_version", "temperature"))
-    assert record.unsaid == ()
+    assert record.unrecorded_options == ()
     assert (record.options["temperature"], record.options["prompt"]) == (0.5, "A cat")
 
 
@@ -627,6 +619,15 @@ def test_a_later_version_after_the_pixels_is_not_guessed_at_either(tmp_path):
     image = png_with_text(tmp_path / "saved.png", record_version="3", prompt="A cat")
     with pytest.raises(RequestError, match="it is version 3 of that text"):
         read_record(text_moved_after_pixels(image, "record_version"))
+
+
+def test_what_follows_the_end_of_a_png_is_not_its_text(tmp_path, monkeypatch):
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat")
+    with image.open("ab") as file:
+        file.write(b"\0\0\0\x08tEXtprompt\0B\0\0\0\0")
+    # Pillow's text decodes the pixels, which nothing here calls for.
+    monkeypatch.setattr(PngImageFile, "text", property(lambda _: pytest.fail("decoded")))
+    assert read_record(image).entries == {"prompt": "A cat"}
 
 
 def test_a_png_entry_that_is_not_text_is_not_read_as_text(tmp_path):

@@ -41,6 +41,7 @@ from tests.helpers import (
     image_part,
     mask_files,
     png_bytes,
+    png_with_text,
     refuse_to_create,
     response,
     save_with_sidecar,
@@ -1699,14 +1700,6 @@ def test_like_sends_the_input_an_image_was_made_from_wherever_the_run_went_since
     assert part.inline_data.data == png_bytes("blue")
 
 
-def _png_recording(path: Path, **text: str) -> Path:
-    pnginfo = PngInfo()
-    for key, value in text.items():
-        pnginfo.add_text(key, value)
-    Image.new("RGB", (4, 4)).save(path, pnginfo=pnginfo)
-    return path
-
-
 def _standing(config_home: Path, text: str) -> None:
     config_home.parent.mkdir(parents=True)
     config_home.write_text(text, encoding="utf-8")
@@ -1716,7 +1709,7 @@ def test_like_a_png_asks_for_no_more_than_it_recorded_whatever_the_config_says(
     generate, tmp_path, config_home, capsys
 ):
     _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\n')
-    image = _png_recording(tmp_path / "saved.png", **ImageRequest("A cat").metadata())
+    image = png_with_text(tmp_path / "saved.png", **ImageRequest("A cat").metadata())
     assert run(["--like", str(image)]) == 0
     again = sent(generate)
     # Left to the model then, and so now.
@@ -1732,7 +1725,7 @@ def test_like_an_older_png_says_what_it_takes_from_the_config_file(
     generate, tmp_path, config_home, capsys
 ):
     _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\nthinking = "high"\n')
-    image = _png_recording(
+    image = png_with_text(
         tmp_path / "saved.png",
         prompt="A cat",
         model="gemini-nano-banana-3",
@@ -1755,7 +1748,7 @@ def test_like_an_older_png_says_nothing_of_an_option_that_is_swept(
     generate, tmp_path, config_home, capsys
 ):
     _standing(config_home, "temperature = 1.5\n")
-    image = _png_recording(tmp_path / "saved.png", prompt="A cat")
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat")
     assert run(["--like", str(image), "--sweep", "temperature=0.1,0.9"]) == 0
     assert generate.call_count == 2
     assert "does not say whether" not in capsys.readouterr().err
@@ -1764,7 +1757,7 @@ def test_like_an_older_png_says_nothing_of_an_option_that_is_swept(
 def test_like_a_png_of_a_later_version_sends_nothing_wherever_its_text_lies(
     generate, tmp_path, capsys
 ):
-    image = _png_recording(tmp_path / "saved.png", record_version="3", prompt="A cat")
+    image = png_with_text(tmp_path / "saved.png", record_version="3", prompt="A cat")
     assert run(["--like", str(text_moved_after_pixels(image))]) == 2
     generate.assert_not_called()
     assert "it is version 3 of that text" in capsys.readouterr().err
@@ -1775,7 +1768,7 @@ def test_like_a_png_whose_text_is_after_its_pixels_asks_for_what_it_recorded(
 ):
     _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\n')
     metadata = ImageRequest("A cat", temperature=0.5).metadata()
-    image = text_moved_after_pixels(_png_recording(tmp_path / "saved.png", **metadata))
+    image = text_moved_after_pixels(png_with_text(tmp_path / "saved.png", **metadata))
     assert run(["--like", str(image)]) == 0
     again = sent(generate)
     assert (again.temperature, again.image_size) == (0.5, None)
@@ -1794,7 +1787,7 @@ def test_like_a_png_of_version_two_that_is_not_whole_sends_nothing(
     generate, tmp_path, config_home, capsys, text
 ):
     _standing(config_home, 'model = "pro"\naspect = "16:9"\n')
-    image = _png_recording(tmp_path / "saved.png", **text)
+    image = png_with_text(tmp_path / "saved.png", **text)
     assert run(["--like", str(image)]) == 2
     generate.assert_not_called()
     assert "which is not what version 2 of that text holds" in capsys.readouterr().err
@@ -1804,7 +1797,7 @@ def test_like_an_older_png_says_nothing_of_a_value_no_run_of_a_sweep_uses(
     generate, tmp_path, config_home, capsys
 ):
     _standing(config_home, 'image-size = "1024x1024"\ntemperature = 1.5\n')
-    image = _png_recording(tmp_path / "saved.png", prompt="A cat")
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat")
     assert run(["--like", str(image), "--sweep", "aspect=1:1,16:9"]) == 0
     assert [call.args[0].image_size for call in generate.call_args_list] == [None, None]
     err = capsys.readouterr().err

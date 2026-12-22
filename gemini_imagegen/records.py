@@ -147,7 +147,7 @@ class Record:
         lacks: The options the request had that the file does not name:
             'inputs' or 'mask', for a PNG's text, which says only that there
             were some. The request cannot be made again without them.
-        unsaid: The options the file is silent about without that meaning
+        unrecorded_options: The options the file is silent about without that meaning
             they were left at their defaults: for a PNG's text from before
             its version 2. Whatever else sets one of them is not
             contradicted by the record, and is not confirmed by it either.
@@ -159,7 +159,7 @@ class Record:
     options: Mapping[str, object]
     lacks: tuple[str, ...] = ()
     image: RecordedImage | None = None
-    unsaid: tuple[str, ...] = ()
+    unrecorded_options: tuple[str, ...] = ()
 
 
 def sidecar_of(image: Path) -> Path:
@@ -520,12 +520,12 @@ def _text_record(path: Path) -> Record:
     if "mask_edit" in entries:
         lacks = ("inputs", "mask")
     options = _options_from_text(entries, path)
-    unsaid = (
+    unrecorded_options = (
         ()
         if "record_version" in entries
         else tuple(name for name in _DEFAULTS_IN_TEXT if name not in options)
     )
-    return Record(entries, options, lacks, unsaid=unsaid)
+    return Record(entries, options, lacks, unrecorded_options=unrecorded_options)
 
 
 def _text_of(image: PngImageFile, path: Path) -> Mapping[str, str]:
@@ -537,7 +537,7 @@ def _text_of(image: PngImageFile, path: Path) -> Mapping[str, str]:
     through first for whether this one does. A PNG has other entries under
     some of the same keys, a background colour for one, which are not text.
     """
-    if _has_text_after_its_pixels(path):
+    if _has_trailing_text(path):
         return dict(image.text)
     return {
         key: value
@@ -546,7 +546,7 @@ def _text_of(image: PngImageFile, path: Path) -> Mapping[str, str]:
     }
 
 
-def _has_text_after_its_pixels(path: Path) -> bool:
+def _has_trailing_text(path: Path) -> bool:
     """Whether the PNG at path has a chunk of text after its image data; no chunk is read."""
     with path.open("rb") as file:
         file.seek(len(_PNG_SIGNATURE))
@@ -557,6 +557,9 @@ def _has_text_after_its_pixels(path: Path) -> bool:
                 past_pixels = True
             elif past_pixels and kind in _TEXT_CHUNKS:
                 return True
+            elif kind == b"IEND":
+                # Whatever follows is not part of the PNG.
+                break
             # Its data, and the checksum after it.
             file.seek(length + 4, os.SEEK_CUR)
     return False
@@ -566,7 +569,7 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _TEXT_CHUNKS = (b"tEXt", b"zTXt", b"iTXt")
 
 
-def _fault_in(text: Mapping[str, object]) -> str | None:
+def _metadata_error(text: Mapping[str, object]) -> str | None:
     """What text has that no request of version 2 writes, or None if it is as one writes it.
 
     Text of that version is taken at its word about what was left alone, so
@@ -609,7 +612,7 @@ def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, obje
             f"Cannot read what {path} records: it is version {version} of that text, and "
             f"this gemini-imagegen reads up to version {METADATA_VERSION}"
         )
-    fault = None if version is None else _fault_in(text)
+    fault = None if version is None else _metadata_error(text)
     if fault is not None:
         raise RequestError(
             f"Cannot read what {path} records: {fault}, which is not what version {version} "

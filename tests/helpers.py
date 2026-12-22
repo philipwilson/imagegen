@@ -11,6 +11,7 @@ from typing import Any
 
 from google.genai import types
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import ImageRequest, SavedImage, UnsavedImage
 from gemini_imagegen.naming import timed_name
@@ -23,6 +24,15 @@ from gemini_imagegen.output import (
 )
 from gemini_imagegen.records import image_entry, record_of, sidecar_bytes, sidecar_of, with_image
 from gemini_imagegen.reservation import reserved
+
+
+def png_with_text(path: Path, **text: str) -> Path:
+    """A small PNG saved at path with text in it."""
+    pnginfo = PngInfo()
+    for key, value in text.items():
+        pnginfo.add_text(key, value)
+    Image.new("RGB", (4, 4)).save(path, pnginfo=pnginfo)
+    return path
 
 
 def text_moved_after_pixels(image: Path, *only: str) -> Path:

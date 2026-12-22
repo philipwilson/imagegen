@@ -82,14 +82,15 @@ class Layer:
 
     origin is said in an error about one of the values; it is empty for
     values the user gave explicitly, who knows where those came from.
-    unsaid names the fields the layer's source is silent about without that
-    meaning they were left alone (see Record.unsaid): a value a lower layer
-    gives one of them is used, and the user is told.
+    unrecorded_options names the fields the layer's source is silent about
+    without that meaning they were left alone (see the same field of
+    Record): a value a lower layer gives one of them is used, and the user
+    is told.
     """
 
     values: Mapping[str, object]
     origin: str = ""
-    unsaid: tuple[str, ...] = ()
+    unrecorded_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -157,7 +158,7 @@ def load_plan(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
         Layer(
             {name: value for name, value in layer.values.items() if name not in unset},
             layer.origin,
-            layer.unsaid,
+            layer.unrecorded_options,
         )
         for layer in (config, *_recorded(given, unset))
     ]
@@ -201,7 +202,7 @@ def build_plan(
         chosen = _resolved([*layers, Layer({**explicit, **varied})])
         where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
         request = _request(chosen, shown, where)
-        notices += _notices_of_the_unsaid(chosen, inherited, shown)
+        notices += _inherited_option_notices(chosen, inherited, shown)
         if request in seen:
             raise RequestError(
                 f"--sweep asks for the same request twice: {_sweep_text(combination)}"
@@ -308,7 +309,7 @@ def _file_notices(chosen: Mapping[str, _Chosen]) -> tuple[str, ...]:
     return tuple(notices)
 
 
-def _notices_of_the_unsaid(
+def _inherited_option_notices(
     chosen: Mapping[str, _Chosen],
     inherited: Sequence[Layer],
     shown: Mapping[str, str],
@@ -322,7 +323,7 @@ def _notices_of_the_unsaid(
     """
     notices = []
     for layer in inherited:
-        for name in layer.unsaid:
+        for name in layer.unrecorded_options:
             choice = chosen.get(name)
             if choice is None or not choice.origin:
                 continue
@@ -430,7 +431,7 @@ def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> list[Layer]:
             f"{image} was made from files its record does not name: give them again with "
             f"{flags}, or leave them out with --unset"
         )
-    layers = [Layer(record.options, f"the record of {image}", record.unsaid)]
+    layers = [Layer(record.options, f"the record of {image}", record.unrecorded_options)]
     inputs = cast("tuple[Input, ...]", record.options.get("inputs", ()))
     source = None if record.image is None else record.image.source
     if source is not None and len(inputs) > 1:

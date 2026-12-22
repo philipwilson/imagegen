@@ -1,6 +1,6 @@
-"""Authentication: build the genai client from the environment.
+"""Creates the genai client from environment variables.
 
-Only the environment is read; the CLI is what loads a .env file into it.
+This module does not read .env files. The CLI does.
 """
 
 import importlib
@@ -27,22 +27,20 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
-# Where an API key is looked for; the first that is set wins. The first name
-# is this package's own, the other two are the ones the SDK reads, in its order.
+# Environment variables that can hold an API key, in order of precedence. The
+# first is this package's own. The SDK reads the other two, in the same order.
 API_KEY_VARIABLES = ("GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY")
-# How long one request may take. The SDK sets no limit of its own, so a
-# stalled connection would wait for ever. It also sends the limit to the
-# server as the request's deadline, which the Gemini API accepted at this
-# length (verified December 2026); a 4K image took under a minute.
+# The limit for one request. The SDK sets none by default, so a stalled connection
+# would hang. The SDK also sends it to the server as a deadline, which the Gemini
+# API accepted at this length (verified December 2026). A 4K image took under a
+# minute.
 REQUEST_TIMEOUT_SECONDS = 600
 
 
 def _transport_errors() -> tuple[type[Exception], ...]:
-    """Base error of each HTTP library the SDK can use (httpx2, or httpx as an extra).
+    """Return the base error of each installed HTTP library that the SDK can use.
 
-    The SDK lets connection failures and timeouts from its transport through
-    unwrapped, so they are not APIError. Which library is installed is the
-    SDK's business, hence the lookup by name.
+    The SDK does not wrap connection failures and timeouts in its own errors.
     """
     found = []
     for name in ("httpx2", "httpx"):
@@ -53,9 +51,8 @@ def _transport_errors() -> tuple[type[Exception], ...]:
     return tuple(found)
 
 
-# What a call through the client can raise for reasons outside this program:
-# the API refusing or failing a request (two of the SDK's errors do not derive
-# from APIError), authentication, and the network.
+# What a call through the client can raise for reasons outside this program. The
+# second and third are SDK errors that do not derive from APIError.
 CLIENT_ERRORS: tuple[type[Exception], ...] = (
     genai_errors.APIError,
     genai_errors.UnknownApiResponseError,
@@ -66,19 +63,17 @@ CLIENT_ERRORS: tuple[type[Exception], ...] = (
 
 
 def create_client() -> genai.Client:
-    """Create a Gemini client using the first available auth method.
+    """Create a client from the first credentials found.
 
-    1. API key from the first of API_KEY_VARIABLES that is set (Gemini
-       Developer API), unless GOOGLE_GENAI_USE_VERTEXAI is 'true' or '1',
-       which forces Vertex AI.
-    2. Application Default Credentials via the Vertex AI backend
-       (set up with `gcloud auth application-default login`).
+    1. An API key from API_KEY_VARIABLES (Gemini Developer API), unless
+       GOOGLE_GENAI_USE_VERTEXAI is 'true' or '1'.
+    2. Application Default Credentials (Vertex AI), which
+       `gcloud auth application-default login` sets up.
 
-    A request through the client fails after REQUEST_TIMEOUT_SECONDS.
-
-    Raises CredentialsError if neither is available.
+    Requests time out after REQUEST_TIMEOUT_SECONDS. Raises CredentialsError if
+    there are no credentials.
     """
-    # The values the SDK itself takes for yes.
+    # The values that the SDK treats as true.
     use_vertex = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1")
     api_key = next(filter(None, map(os.environ.get, API_KEY_VARIABLES)), None)
     http_options = types.HttpOptions(timeout=REQUEST_TIMEOUT_SECONDS * 1000)
@@ -125,10 +120,9 @@ _CLOSE_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
 
 @contextmanager
 def closed_afterwards(client: genai.Client) -> Iterator[genai.Client]:
-    """client for the block, and closed after it.
+    """Yield client and close it afterwards.
 
-    A close that fails is warned about and no more: by then the block has
-    returned or raised what it came to, which the failure must not replace.
+    A failure to close is only logged, so that it cannot hide the block's outcome.
     """
     try:
         yield client

@@ -1,4 +1,4 @@
-"""The files of a run: which parts of a response are saved, in what format, under what names."""
+"""Tests of how images are saved: which parts, in what format, under what names."""
 
 import hashlib
 import io
@@ -27,17 +27,17 @@ from tests.helpers import (
     svg_part,
 )
 
-# The second in which the runs of the naming tests all start.
+# The time at which every run in the naming tests starts.
 SAME_SECOND = datetime(2026, 12, 19, 21, 35, 50)
 
 
 def saved(files):
-    """Every image file a run has written, previews included, in order."""
+    """Return every image file that a run saved, including previews, in order."""
     return tuple(path for image in files.images for path in image.files)
 
 
 def left_in(directory):
-    """The names of the files a run leaves in directory once it has ended."""
+    """Return the names of the files in directory, except hidden ones such as claims."""
     return sorted(path.name for path in directory.iterdir() if not path.name.startswith("."))
 
 
@@ -66,7 +66,7 @@ def test_only_png_records_the_options():
     ],
 )
 def test_with_no_format_asked_for_an_image_is_saved_as_the_model_returned_it(tmp_path, part, name):
-    # Byte for byte: Google's Content Credentials do not survive a conversion.
+    # The bytes are unchanged, because a conversion would lose the Content Credentials.
     returned = part()
     files = RunFiles(tmp_path, None, {"prompt": "a cat"})
     files.save_images(returned_images([returned]))
@@ -135,7 +135,7 @@ def test_webp_falls_back_to_png_when_the_image_exceeds_webps_limit(tmp_path, cap
     assert numbered(saved(files)) == ["1.png"]
     with Image.open(saved(files)[0]) as img:
         assert img.format == "PNG"
-        # WebP was asked for, which records nothing: the fallback does not either.
+        # The prompt is only recorded in a PNG that was requested, not in a fallback.
         assert "prompt" not in img.info
     assert "saving as PNG instead" in caplog.text
 
@@ -167,7 +167,7 @@ def test_an_image_of_exactly_webps_limit_is_saved_as_webp(tmp_path):
 def test_a_returned_image_is_kept_however_pillow_reports_that_it_cannot_convert_it(
     tmp_path, monkeypatch, caplog
 ):
-    # Pillow reports a broken PNG chunk as a SyntaxError, not an OSError.
+    # For a broken PNG chunk, Pillow raises SyntaxError and not OSError.
     def broken(*_args, **_kwargs):
         raise SyntaxError("broken PNG file")
 
@@ -205,7 +205,7 @@ def test_jpeg_shows_what_is_transparent_on_white(tmp_path):
 
 
 def test_jpeg_shows_a_colour_marked_transparent_on_white(tmp_path):
-    # An RGB PNG has no alpha channel, but can name one colour as transparent.
+    # An RGB PNG has no alpha channel, but can mark one colour as transparent.
     buffer = io.BytesIO()
     Image.new("RGB", (4, 4), (0, 255, 0)).save(buffer, format="PNG", transparency=(0, 255, 0))
     files = RunFiles(tmp_path, "jpeg", {})
@@ -250,7 +250,7 @@ def test_png_from_the_model_is_rewritten_to_carry_the_metadata(tmp_path):
 
 def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
     files = RunFiles(tmp_path, "png", {"svg_preview": "true"})
-    # Real responses lead with signature-only parts that carry neither text nor data.
+    # Real responses start with parts that hold only a signature.
     files.save_images(returned_images([types.Part(), svg_part(), image_part()]))
     files.save_images(returned_images([svg_part(), image_part()]))
     assert numbered(saved(files)) == ["1.svg", "1.png", "2.svg", "2.png"]
@@ -286,7 +286,7 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
     files.save_images(returned_images([svg_part(), image_part()]))
     assert numbered(saved(files)) == ["1.svg", "2.svg", "2.png"]
     assert "Skipped the preview of an SVG: it is not an image that can be read" in caplog.text
-    # A preview is part of its image, not an image that went missing.
+    # A preview is part of its image, so no image is missing.
     assert files.unsaved == ()
 
 
@@ -305,7 +305,7 @@ def test_images_are_every_image_saved_so_far(tmp_path):
     files.save_images(returned_images([types.Part(text="No.")]))
     files.save_images(returned_images([]))
     files.save_images(returned_images([image_part()]))
-    # Asking does not use them up.
+    # Responses without an image do not use up a file number.
     assert numbered(image.path for image in files.images) == ["1.png", "2.png", "3.png"]
     assert [image.position for image in files.images] == [1, 2, 1]
 
@@ -412,8 +412,8 @@ def test_a_name_that_is_taken_gains_a_suffix(tmp_path):
 
 
 def test_a_name_is_claimed_before_any_file_is_written_under_it(tmp_path):
-    # Two runs at once, one saving a JPEG and one a PNG: neither file would
-    # stop the other being created, so the name itself has to be one run's.
+    # Two simultaneous runs, one saving a JPEG and the other a PNG. These files would not
+    # collide, but their sidecars would, so the name itself has to be claimed.
     with (
         RunFiles(tmp_path, None, {}, name="pair", record={"prompt": "one"}) as first,
         RunFiles(tmp_path, None, {}, name="pair", record={"prompt": "two"}) as second,
@@ -429,14 +429,14 @@ def test_the_claim_on_a_name_ends_with_the_run(tmp_path):
     with RunFiles(tmp_path, None, {}, name="tabby"):
         assert [path.name for path in tmp_path.iterdir()] == [".tabby.claimed"]
     assert list(tmp_path.iterdir()) == []
-    # Nothing was written under it, so it is free again.
+    # Nothing was saved under the name, so it is free again.
     with RunFiles(tmp_path, None, {}, name="tabby") as again:
         again.save_images(returned_images([jpeg_part()]))
     assert left_in(tmp_path) == ["tabby_1.jpg"]
 
 
 def test_a_name_is_taken_literally_when_looking_for_earlier_files(tmp_path):
-    # As a pattern, [ab] would match the file a_1.png and never its own.
+    # As a glob pattern, [ab] would match a_1.png and not its own files.
     (tmp_path / "a_1.png").write_bytes(b"another run's")
     for _ in range(2):
         RunFiles(tmp_path, "png", {}, name="[ab]").save_images(returned_images([image_part()]))
@@ -444,8 +444,8 @@ def test_a_name_is_taken_literally_when_looking_for_earlier_files(tmp_path):
 
 
 def test_a_run_keeps_one_name_for_all_its_files(tmp_path):
-    # The second run's .svg would not collide with the first run's .png, but
-    # its preview would: the pair must not be split across two names.
+    # Only the second run's preview would collide with the first run's file, but the
+    # SVG and its preview must have the same name.
     first = RunFiles(tmp_path, "png", {}, started=SAME_SECOND)
     second = RunFiles(tmp_path, "png", {}, started=SAME_SECOND)
     first.save_images(returned_images([image_part()]))
@@ -466,8 +466,8 @@ def test_a_file_that_appears_under_the_runs_name_is_not_overwritten(tmp_path):
     files.save_images(returned_images([image_part()]))
     intruder = tmp_path / "gemini_20261219_213550_2.png"
     intruder.write_bytes(b"someone else's")
-    # The name is the run's own, so the file is not its doing: the run fails
-    # sooner than write over it or go on under another name.
+    # The run owns the name, so something else wrote this file. The run fails instead of
+    # overwriting the file or changing its own name.
     with pytest.raises(WriteError, match="File exists"):
         files.save_images(returned_images([image_part()]))
     assert intruder.read_bytes() == b"someone else's"
@@ -510,7 +510,7 @@ def test_a_file_that_is_not_written_in_full_is_not_left_behind(tmp_path, monkeyp
 
 
 class _FailsOnClose:
-    """A file that takes what is written to it and fails when it is closed, as a full disk can."""
+    """A file that can be written to but fails when it is closed, as on a full disk."""
 
     def __init__(self, opened):
         self._opened = opened
@@ -550,7 +550,7 @@ def test_a_file_in_the_way_is_not_removed(tmp_path):
 
 
 def test_names_that_differ_only_in_case_are_one_name(tmp_path):
-    # On a disk that ignores case, sun_1.png would otherwise have Sun_1.json for its sidecar.
+    # On a case-insensitive disk, Sun_1.json would also be the sidecar of sun_1.png.
     with RunFiles(tmp_path, None, {}, name="Sun", record={"prompt": "red"}) as first:
         first.save_images(returned_images([jpeg_part()]))
     with RunFiles(tmp_path, None, {}, name="sun") as second:
@@ -579,7 +579,7 @@ def test_an_empty_preview_is_still_the_svgs_preview(tmp_path, caplog):
 
 
 def test_two_spellings_of_one_name_do_not_share_a_sidecar(tmp_path):
-    # The e with its accent as one code point and as two: one name to the disk of a Mac.
+    # An é as one code point and as two. To macOS, both are the same name.
     composed = "Caf\N{LATIN SMALL LETTER E WITH ACUTE}"
     decomposed = "Cafe\N{COMBINING ACUTE ACCENT}"
     record = record_of(ImageRequest("first"))
@@ -589,14 +589,14 @@ def test_two_spellings_of_one_name_do_not_share_a_sidecar(tmp_path):
     with RunFiles(tmp_path, "png", second_request.metadata(), name=decomposed) as second:
         second.save_images(returned_images([image_part()]))
     (image,) = second.images
-    # Its own spelling, and its own name.
+    # The second run keeps its spelling, and gets a suffix.
     assert image.path.name == f"{decomposed}-2_1.png"
     assert read_record(image.path).options["prompt"] == "second"
     assert read_record(first.images[0].path).options["prompt"] == "first"
 
 
 def test_names_that_differ_only_in_case_cannot_both_be_claimed(tmp_path):
-    # Also where the disk tells them apart: the claim is made under one spelling.
+    # This also holds on a case-sensitive disk, because the claim's name is normalised.
     with (
         RunFiles(tmp_path, None, {}, name="Sun") as first,
         RunFiles(tmp_path, None, {}, name="sun") as second,
@@ -626,7 +626,7 @@ def test_webp_keeps_a_colour_marked_transparent_as_transparent(
 
 
 def on_its_side_jpeg() -> bytes:
-    """A JPEG stored 2 wide and 4 high whose EXIF data says to show it turned, 4 wide."""
+    """Return a JPEG stored as 2x4, whose EXIF orientation displays it as 4x2."""
     image = Image.new("RGB", (2, 4), "red")
     exif = Image.Exif()
     exif[0x0112] = 6
@@ -682,7 +682,7 @@ def test_a_claim_is_given_up_if_the_directory_cannot_be_looked_through(tmp_path,
     with pytest.raises(PermissionError):
         RunFiles(tmp_path, None, {}, name="tabby")
     monkeypatch.undo()
-    # The name was claimed when the directory was looked through, and is not any more.
+    # The claim existed while the directory was listed, and is gone now.
     assert claimed == [".tabby.claimed"]
     assert list(tmp_path.iterdir()) == []
 
@@ -696,7 +696,7 @@ def test_closing_twice_does_not_give_up_another_runs_claim(tmp_path):
 
 
 def test_a_name_must_leave_room_for_the_last_image_expected(tmp_path):
-    # NAME_999.json is as long as a file name gets on most disks; NAME_1000.json is not.
+    # NAME_999.json has the maximum length on most disks, so NAME_1000.json is too long.
     name = "a" * 246
     with pytest.raises(OSError, match="too long"):
         RunFiles(tmp_path, None, {}, name=name, expected=1000)
@@ -728,7 +728,7 @@ def test_names_that_are_taken_cost_no_listing_of_the_directory_each(tmp_path, mo
     with RunFiles(tmp_path, None, {}, name="tabby") as files:
         files.save_images(returned_images([jpeg_part()]))
     assert saved(files) == (tmp_path / "tabby-40_1.jpg",)
-    # Under the first claim, for every name with files, and under the claim that holds.
+    # One listing under the first claim, one of all names, and one under the last claim.
     assert len(listings) == 3
 
 
@@ -748,7 +748,7 @@ def test_a_free_name_costs_one_listing_of_the_directory(tmp_path, monkeypatch):
 
 def test_a_file_that_appears_as_a_name_is_claimed_still_costs_the_name(tmp_path, monkeypatch):
     (tmp_path / "tabby_1.jpg").touch()
-    # As if the file had been written after the directory was first looked through.
+    # Simulate a file that was written after the directory was first listed.
     monkeypatch.setattr(reservation, "_names_with_files", lambda _directory: set())
     with RunFiles(tmp_path, None, {}, name="tabby") as files:
         files.save_images(returned_images([jpeg_part()]))
@@ -774,7 +774,7 @@ def test_an_image_says_whether_it_was_converted(tmp_path):
 def test_what_is_called_an_svg_and_is_not_one_is_not_saved(tmp_path, caplog, text):
     files = RunFiles(tmp_path, None, {})
     files.save_images(returned_images([blob_part(text, "image/svg+xml"), jpeg_part()]))
-    # The raster is then an image of its own: there is no SVG for it to preview.
+    # Without an SVG, the raster is an image of its own and not a preview.
     assert numbered(saved(files)) == ["1.jpg"]
     assert [image.position for image in files.unsaved] == [1]
     assert "(SVG preview)" not in caplog.text
@@ -804,7 +804,7 @@ def test_an_image_in_another_colour_space_is_converted_whatever_the_format(
     assert numbered(saved(files)) == [f"1.{suffix}"]
     with Image.open(saved(files)[0]) as image:
         assert image.mode == "RGB"
-        # The profile was of the colours it had, not of the ones it has.
+        # The profile described the original colours, not the converted ones.
         assert "icc_profile" not in image.info
         red, green, blue = image.tobytes()[:3]
     assert red > 200

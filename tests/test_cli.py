@@ -1,4 +1,4 @@
-"""The gemini-imagegen and gemini-imageinfo command lines."""
+"""Tests of the gemini-imagegen and gemini-imageinfo commands."""
 
 import io
 import json
@@ -50,7 +50,7 @@ from tests.helpers import (
 
 
 def run(argv):
-    """The exit status of gemini-imagegen argv, however it exits."""
+    """Return the exit status of gemini-imagegen argv, however it exits."""
     try:
         return cli.main(argv)
     except SystemExit as exit_:
@@ -59,10 +59,10 @@ def run(argv):
 
 @pytest.fixture
 def generate(tmp_path):
-    """A mock called as generate() is, once for each run the CLI sends.
+    """Replace execution.prepared(), and return a mock that is called for each run sent.
 
-    It stands where the CLI makes its runs ready (execution.prepared), and
-    reports one saved file.
+    The mock is called with the arguments of generate(), and returns a result with
+    one saved file.
     """
     result = GenerationResult((ResponseOutcome((SavedImage(tmp_path / "gemini_1.png"),)),))
     mock = Mock(name="generate", return_value=result)
@@ -82,7 +82,7 @@ def generate(tmp_path):
 
 
 def sent(generate):
-    """The request the CLI passed to generate()."""
+    """Return the request that the CLI sent."""
     generate.assert_called_once()
     return generate.call_args.args[0]
 
@@ -308,7 +308,7 @@ def test_a_named_value_is_taken_in_any_case(generate, option, given, stored):
 
 @pytest.fixture
 def recorded_image(tmp_path, monkeypatch):
-    """The image the examples of --like name, with a sidecar, in the working directory."""
+    """Create the image, with a sidecar, that the --like examples name."""
     monkeypatch.chdir(tmp_path)
     Path("output").mkdir()
     request = ImageRequest("A fox in fresh snow", model="pro", temperature=0.7)
@@ -383,7 +383,7 @@ def test_bugs_keep_their_traceback(generate, bug):
 
 
 def _examples(text, command):
-    """The arguments of each line of text that runs command."""
+    """Return the arguments of each line of text that runs command."""
     lines = (line.strip() for line in text.splitlines())
     return [shlex.split(line)[1:] for line in lines if line.startswith(f"{command} ")]
 
@@ -679,7 +679,7 @@ def test_the_command_line_wins_over_the_config_file(generate, config_home):
     assert run(["A cat", "--model", "nb3", "--no-sidecar", "--image-size", "1280x720"]) == 0
     request = sent(generate)
     assert (request.model, request.image_size) == ("nb3", "1280x720")
-    # The size given says the shape, so the file's aspect ratio gives way.
+    # Both set the shape, so the file's aspect ratio is dropped.
     assert request.aspect_ratio is None
     assert generate.call_args.kwargs["sidecar"] is False
 
@@ -745,7 +745,7 @@ def test_an_error_says_which_value_came_from_the_config_file(generate, config_ho
     assert run(["A cat"]) == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert err.startswith("Error: Image size '8K' is not supported by 'pro'")
-    # Either would do: leaving the other as it is.
+    # Changing either one would fix the request, so both are named.
     assert f"\n  --model comes from the config file {config_home}\n" in err
     assert f"\n  --image-size comes from the config file {config_home}\n" in err
     assert "--temperature" not in err
@@ -922,7 +922,7 @@ def test_like_will_not_take_a_record_of_no_file_for_the_image_beside_it(generate
     assert run(["--like", str(tmp_path / "snow_1.jpg")]) == cli.EXIT_USAGE
     assert "does not say which file it is the record of" in capsys.readouterr().err
     generate.assert_not_called()
-    # Chosen as itself, it is a request to make again.
+    # Named directly, a sidecar is always usable.
     assert run(["--like", str(sidecar)]) == 0
     assert sent(generate) == original
 
@@ -936,7 +936,7 @@ def test_like_will_not_take_a_sidecar_for_an_image_that_is_gone(generate, tmp_pa
     assert f"File not found: {tmp_path / 'snow_1.jpg'}" in err
     assert f"If {sidecar} is its generation record, you can select it directly" in err
     generate.assert_not_called()
-    # The record is still there to be chosen, as itself.
+    # The sidecar can still be used by naming it directly.
     assert run(["--like", str(sidecar)]) == 0
     assert sent(generate) == original
 
@@ -976,7 +976,7 @@ def test_like_reads_the_options_a_png_holds(generate, tmp_path):
         pnginfo.add_text(key, value)
     Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
     assert run(["--like", str(image)]) == 0
-    # The ratio is the one that was sent, asked for or not.
+    # The text records the ratio that was sent, even if it was the default.
     assert sent(generate) == ImageRequest(
         "A logo", transparent=True, temperature=1.5, aspect_ratio="1:1"
     )
@@ -1039,7 +1039,7 @@ def test_an_error_says_which_value_came_from_the_record(generate, tmp_path, caps
     generate.assert_not_called()
 
 
-# --- defects two reviews found, December 2026 ---
+# --- regression tests for defects found in reviews, December 2026 ---
 
 
 def test_json_prints_a_document_for_a_command_line_that_cannot_be_parsed(capsys):
@@ -1202,7 +1202,7 @@ def test_imageinfo_shows_a_temperature_of_zero(tmp_path, capsys):
     assert info.main([str(sidecar)]) == 0
     shown = capsys.readouterr().out
     assert "temperature: 0.0\n" in shown
-    # What is not in use still says nothing.
+    # Options that are not in use are still left out.
     assert "google_search" not in shown
     assert "mask" not in shown
 
@@ -1297,7 +1297,7 @@ def test_a_failed_run_is_kept_when_reporting_it_is_interrupted(
     assert run([*argv, "--name", "cat", "-o", str(tmp_path)]) == cli.EXIT_INTERRUPTED
     document = json.loads(capsys.readouterr().out)
     failed, never = document["runs"]
-    # The run after it was planned, and is there to say that it asked for nothing.
+    # The run that was not sent is still listed.
     assert (never["sent"], never["requests"], never["files"]) == (False, 0, [])
     assert never["error"] == "the command was interrupted before it"
     image, sidecar = tmp_path / "cat_0.5_1.png", tmp_path / "cat_0.5_1.json"
@@ -1346,7 +1346,7 @@ def test_an_output_directory_from_the_config_file_with_a_null_in_it_is_a_usage_e
 ):
     calls = fake_api()
     config_home.parent.mkdir(parents=True)
-    # TOML's own spelling of a null character, which a path cannot hold.
+    # TOML's escape for a null character, which a path cannot contain.
     null = chr(92) + "u0000"
     directory = written.format(null=null)
     config_home.write_text(f'output-dir = "{directory}"\n', encoding="utf-8")
@@ -1387,7 +1387,7 @@ def test_a_sweep_stops_when_a_file_cannot_be_written(fake_api, tmp_path, capsys,
     argv = ["A cat", "--sweep", "temperature=0.1,0.5,1.0", "--name", "cat", "-o", str(tmp_path)]
     assert run([*argv, "--json"]) == cli.EXIT_FAILED
     out, err = capsys.readouterr()
-    # The other two would have been paid for, and had nowhere to go either.
+    # The other two runs would be charged for, and could not be saved either.
     assert len(calls) == 1
     document = json.loads(out)
     assert [run_["sent"] for run_ in document["runs"]] == [True, False, False]
@@ -1445,7 +1445,7 @@ def test_quiet_output_that_cannot_be_written_stops_the_command(
     calls = fake_api()
     _stdout_that_fails(monkeypatch, OSError(28, "No space left on device"))
     assert run(["A cat", "--quiet", "-n", "3", "-o", str(tmp_path)]) == cli.EXIT_FAILED
-    # The paths are what was asked for: with nowhere to print them, no more is paid for.
+    # If the paths cannot be printed, no more requests are sent.
     assert len(calls) == 1
     assert "Error: Cannot write to standard output: [Errno 28] No space left on device" in (
         capsys.readouterr().err
@@ -1588,7 +1588,7 @@ def test_json_lists_a_whole_response_once_when_the_run_stops_right_after(
 
 
 def _unreachable_images(tmp_path: Path) -> dict[str, Path]:
-    """Image paths the disk refuses to look at, by what is wrong with each."""
+    """Return image paths that cannot be accessed, by the reason."""
     locked = tmp_path / "locked"
     locked.mkdir()
     locked.chmod(0)
@@ -1632,7 +1632,7 @@ def test_like_reports_a_missing_image_whose_sidecar_name_would_not_fit(generate,
 
 
 def _upscaled(tmp_path: Path, fake_api: Any) -> tuple[list[Path], list[Path]]:
-    """Two photos and the enlarged copy of each, saved with sidecars by one request."""
+    """Upscale two photos in one request. Returns the inputs and the saved images."""
     inputs = [tmp_path / "blue.png", tmp_path / "green.png"]
     for path, color in zip(inputs, ("blue", "green"), strict=True):
         path.write_bytes(png_bytes(color))
@@ -1687,8 +1687,8 @@ def test_imageinfo_shows_what_a_sidecar_says_of_its_image(fake_api, tmp_path, ca
 def test_like_sends_the_input_an_image_was_made_from_wherever_the_run_went_since(
     fake_api, tmp_path, monkeypatch
 ):
-    # Two inputs of one name. The run moves into the directory of the first
-    # as it saves the first image, where "x.png" is the wrong file.
+    # Two inputs with the same name. The run changes to the first one's directory
+    # while saving, where the relative path "x.png" is the wrong file.
     (tmp_path / "other").mkdir()
     (tmp_path / "other" / "x.png").write_bytes(png_bytes("green"))
     (tmp_path / "x.png").write_bytes(png_bytes("blue"))
@@ -1722,10 +1722,10 @@ def test_like_a_png_asks_for_no_more_than_it_recorded_whatever_the_config_says(
     image = png_with_text(tmp_path / "saved.png", **ImageRequest("A cat").metadata())
     assert run(["--like", str(image)]) == 0
     again = sent(generate)
-    # Left to the model then, and so now.
+    # The record says that these had their defaults, so the config file is not used.
     assert (again.temperature, again.image_size) == (None, None)
     assert "does not say whether" not in capsys.readouterr().err
-    # Unless it is asked for.
+    # An explicit value still counts.
     generate.reset_mock()
     assert run(["--like", str(image), "--temperature", "0.3"]) == 0
     assert sent(generate).temperature == 0.3
@@ -1749,7 +1749,7 @@ def test_like_an_older_png_says_what_it_takes_from_the_config_file(
         f"The record of {image} does not say whether --temperature was set: "
         f"using 1.5 from the config file {config_home}"
     ) in err
-    # Not of what was unset, nor of what the record does say.
+    # No notice for an option that was unset, or that the record does name.
     assert "--image-size" not in err
     assert "--thinking" not in err
 
@@ -1811,9 +1811,9 @@ def test_like_an_older_png_says_nothing_of_a_value_no_run_of_a_sweep_uses(
     assert run(["--like", str(image), "--sweep", "aspect=1:1,16:9"]) == 0
     assert [call.args[0].image_size for call in generate.call_args_list] == [None, None]
     err = capsys.readouterr().err
-    # The swept ratios displaced the size, in every run.
+    # The size was dropped in every run, because of the swept ratios.
     assert "--image-size" not in err
-    # And what both runs do use is said once.
+    # A notice that applies to both runs is shown once.
     assert err.count("does not say whether --temperature was set: using 1.5") == 1
 
 
@@ -1829,7 +1829,7 @@ def test_like_an_older_png_says_nothing_of_a_value_no_run_of_a_sweep_uses(
         ('temperature = "warm"', ["--sweep", "temperature=0.1,0.9"]),
         ("model = 3", ["--model", "nb3"]),
         ("number = 0", ["-n", "2"]),
-        # It gives way to an upscale, and so is not used either.
+        # Dropped for an upscale, so this is not used either.
         ('number = "many"', ["--upscale", "-i", "a.jpg", "--image-size", "4K"]),
     ],
 )

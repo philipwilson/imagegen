@@ -1,4 +1,4 @@
-"""ImageRequest: validation against the model table."""
+"""Tests of ImageRequest and its validation."""
 
 import dataclasses
 import inspect
@@ -117,7 +117,7 @@ def test_invalid_image_size_rejected():
 
 
 def test_the_number_of_inputs_is_left_to_the_api(tmp_path):
-    # Google's docs say 14 at most; the API took 15 (December 2026).
+    # Google's docs say 14 at most, but the API accepted 15 (December 2026).
     refs = [tmp_path / f"img_{i}.png" for i in range(15)]
     assert len(ImageRequest("a cat", inputs=refs).inputs) == 15
 
@@ -133,8 +133,8 @@ def test_an_absurdly_long_size_is_a_request_error():
 
 
 def test_the_options_are_the_requests_fields_other_than_its_prompt():
-    # ImageOptions says what each option may be given as, the field what it
-    # is stored as; only for inputs and mask do the two differ.
+    # ImageOptions has the types that are accepted, and the fields those that are stored.
+    # They differ only for inputs and mask.
     stored = get_type_hints(ImageRequest)
     del stored["prompt"]
     accepted = get_type_hints(ImageOptions)
@@ -143,7 +143,7 @@ def test_the_options_are_the_requests_fields_other_than_its_prompt():
 
 
 def test_the_options_are_the_keywords_the_request_takes():
-    # Written twice, as a signature and as a type: this keeps the two the same.
+    # The signature repeats ImageOptions, so check that they agree.
     taken = get_type_hints(ImageRequest.__init__)
     del taken["prompt"], taken["return"]
     assert taken == get_type_hints(ImageOptions)
@@ -404,7 +404,7 @@ def test_inputs_and_mask_are_stored_in_one_form_however_they_were_given():
 
 @pytest.mark.parametrize("field", dataclasses.fields(ImageRequest), ids=lambda field: field.name)
 def test_every_field_is_checked_for_its_type(field):
-    # A field added without a check where it is stored would fail here.
+    # This fails for a new field whose type is not checked.
     options: dict[str, Any] = {"prompt": "a cat", field.name: object()}
     with pytest.raises(RequestError):
         ImageRequest(**options)
@@ -503,7 +503,7 @@ def test_metadata_is_written_under_the_listed_keys(tmp_path):
     assert set(written) == set(METADATA_KEYS)
 
 
-# --- standing choices under a request ---
+# --- the options that an error names ---
 
 
 @pytest.mark.parametrize(

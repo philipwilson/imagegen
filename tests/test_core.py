@@ -1,4 +1,4 @@
-"""generate() against a fake client: what is sent, what comes back, and how a run fails."""
+"""Tests of generate() with a fake client: requests, results and failures."""
 
 import gc
 import json
@@ -366,7 +366,7 @@ def test_each_response_without_an_image_is_warned_about(tmp_path, fake_api, capl
 
 
 def test_generate_image_rejects_an_option_that_is_not_a_field():
-    # Untyped callers get at run time the answer that mypy gives typed ones.
+    # At run time, untyped callers get the error that mypy reports to typed ones.
     with pytest.raises(TypeError, match="unexpected keyword argument 'aspect'"):
         generate_image("a cat", aspect="16:9")  # type: ignore[call-arg]
 
@@ -410,7 +410,7 @@ def test_write_failure_mid_response_keeps_the_earlier_files(tmp_path, fake_api, 
     refuse_to_create(monkeypatch, "_2.png", PermissionError("disk is read-only"))
     with pytest.raises(GenerationError, match="read-only") as exc:
         generate(ImageRequest("two squares"), tmp_path)
-    # The one file is an outcome of its own: the response it came from was not finished.
+    # The file is reported even though its response was not saved completely.
     assert [numbered(outcome.files) for outcome in exc.value.result.responses] == [["1.png"]]
 
 
@@ -459,7 +459,7 @@ def test_a_sidecar_records_the_request_beside_each_image(tmp_path, fake_api):
         record = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
         image = record.pop("image")
         assert {**record, "image": None} == record_of(request)
-        # Each says which file it was written for.
+        # Each sidecar identifies its own file.
         assert (image["file"], image["bytes"]) == (path.name, path.stat().st_size)
         assert (image["position"], image["returned"], image["source"]) == (1, 1, None)
     assert generate_image("a cat", output_dir=tmp_path / "b", sidecar=True).files
@@ -520,7 +520,7 @@ def test_an_interrupt_anywhere_in_the_run_keeps_the_responses_before_it(
         generate(ImageRequest("two cats", number=2), tmp_path)
     responses = exc.value.result.responses
     assert numbered(responses[0].files) == ["1.png"]
-    # The second is there once if it had arrived, and not at all if it had not.
+    # The second response is listed once if it had arrived, and otherwise not at all.
     assert [outcome.text for outcome in responses[1:]] == (
         [("No.",)] if words.startswith("Response") else []
     )
@@ -573,7 +573,7 @@ def test_a_stop_after_a_response_is_saved_still_reports_its_files(
     with pytest.raises(raised) as exc:
         generate(request, tmp_path, name="icon", sidecar=True)
     result = exc.value.result
-    # Both responses, and each of the five files, once.
+    # Both responses and all five files are listed, each once.
     assert [[path.name for path in outcome.files] for outcome in result.responses] == [
         ["icon_1.svg", "icon_1.png"],
         ["icon_2.png"],
@@ -651,7 +651,7 @@ def test_a_file_several_requests_name_is_read_once(tmp_path, fake_api, monkeypat
 
 def test_a_name_that_cannot_be_claimed_stops_every_request_before_any_is_sent(tmp_path, fake_api):
     calls = fake_api()
-    # Too long for a file name once the second request's part is added to it.
+    # Only the second name is too long for a claim file.
     requests = [
         (ImageRequest("a cat"), "a" * 238 + "_pro"),
         (ImageRequest("a cat", temperature=1.0), "a" * 238 + "_flash-lite"),
@@ -659,7 +659,7 @@ def test_a_name_that_cannot_be_claimed_stops_every_request_before_any_is_sent(tm
     with pytest.raises(RequestError, match="Cannot write to the output directory"):
         execution.prepared(requests, tmp_path).__enter__()
     assert calls == []
-    # The first request's claim went with the second's failure.
+    # The first request's claim was released when the second one failed.
     assert list(tmp_path.iterdir()) == []
 
 
@@ -712,7 +712,7 @@ def test_a_record_that_cannot_be_written_as_text_is_a_request_error(
     tmp_path, fake_api, monkeypatch
 ):
     calls = fake_api()
-    # A path the disk holds as bytes that are not text comes out of Python like this.
+    # Python represents a file name that is not valid Unicode like this.
     unwritable = {"mask": f"/tmp/{chr(0xDC80)}.png"}
     monkeypatch.setattr(execution, "record_of", lambda _request: unwritable)
     with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
@@ -731,7 +731,7 @@ def test_a_file_used_twice_in_one_request_is_read_once(tmp_path, fake_api, monke
         return read_bytes(self)
 
     monkeypatch.setattr(Path, "read_bytes", format_count)
-    # The image the mask edit changes, and the same file again as a reference.
+    # The same file is both the base image and a reference.
     request = ImageRequest("Add a balloon", inputs=[base, base], mask=mask)
     generate(request, tmp_path / "out")
     assert reads == [base, mask]
@@ -743,7 +743,7 @@ def test_an_upscale_needs_room_for_an_image_of_each_input(tmp_path, fake_api):
     calls = fake_api()
     photo = tmp_path / "photo.png"
     photo.write_bytes(png_bytes())
-    # One request, but an image and a sidecar for every input: NAME_1000.json is too long.
+    # An upscale saves an image for each input, and NAME_1000.json is too long.
     request = ImageRequest(inputs=[photo] * 1000, upscale=True, image_size="4K")
     with pytest.raises(RequestError, match="Cannot write to the output directory"):
         generate(request, tmp_path / "out", name="a" * 246, sidecar=True)
@@ -811,7 +811,7 @@ def test_a_stop_while_the_models_words_are_logged_keeps_why_there_was_no_image(
     with pytest.raises(GenerationInterrupted) as exc:
         generate(ImageRequest("a cat"), tmp_path)
     (outcome,) = exc.value.result.responses
-    # An image that was returned and not yet saved is not a response without one.
+    # A response whose image was not saved yet is not reported as having none.
     assert (outcome.images, outcome.no_image_kind) == ((), kind)
     assert (outcome.no_image_reason is None) == (kind is None)
 
@@ -883,9 +883,9 @@ def test_the_files_go_where_the_directory_was_when_the_run_was_made_ready(
         on_saved=lambda _: monkeypatch.chdir(elsewhere),
     )
     assert sorted(path.name for path in (here / "output").iterdir()) == ["demo_1.jpg", "demo_2.jpg"]
-    # Another run's claim, in a directory this one never wrote to.
+    # Another run's claim, in a directory that this run must not touch.
     assert [path.name for path in theirs.parent.iterdir()] == [".demo.claimed"]
-    # As the directory was given: relative to where the run started.
+    # Relative to the directory where the run started.
     assert result.files == (Path("output/demo_1.jpg"), Path("output/demo_2.jpg"))
 
 
@@ -1065,7 +1065,7 @@ def test_an_svg_and_its_preview_are_one_image_when_inputs_are_matched(tmp_path, 
     request, _ = _upscale_of(tmp_path, "blue", "green", "red")
     fake_api([response(svg_part(), image_part(), image_part())])
     (outcome,) = generate(request, tmp_path / "out").responses
-    # Three parts, and two images: not one for each of the three inputs.
+    # Three parts but only two images, so they do not match the three inputs.
     assert [(image.position, image.source) for image in outcome.images] == [(1, None), (2, None)]
     assert "held 2 images for 3 inputs" in caplog.text
 
@@ -1126,7 +1126,7 @@ def test_a_response_gives_up_its_images_once_they_are_saved(tmp_path, fake_api, 
     with execution.prepared(requests, tmp_path) as (first, second):
         assert len(first.send().files) == 2
         gc.collect()
-        # With both runs still ready: a sweep must not keep every image it has saved.
+        # Saved images are freed during a sweep, before the later runs are sent.
         assert [image() for image in held] == [None, None]
         second.send()
 
@@ -1149,7 +1149,7 @@ def test_a_stop_while_images_are_put_in_order_leaves_each_response_its_own(
     first, second = stopped.value.result.responses
     assert first.files == (tmp_path / "cat_1.png",)
     assert (second.files, second.text) == ((), ("Two.",))
-    # Not yet told apart, so each part is taken for an image that was not reached.
+    # The parts are not grouped yet, so each one counts as an image.
     assert [image.position for image in second.unsaved] == [1, 2]
     assert stopped.value.result.files == (tmp_path / "cat_1.png",)
 
@@ -1170,7 +1170,7 @@ def test_a_response_that_is_whole_is_reported_once_when_the_run_stops_right_afte
     tmp_path, fake_api, interrupted_at
 ):
     fake_api([response(image_part())])
-    # The first thing a run does once a response is among its outcomes.
+    # This warning is the first thing logged after the outcome is recorded.
     interrupted_at("Response held no SVG")
     with pytest.raises(GenerationInterrupted) as stopped:
         generate(ImageRequest("An icon", svg=True), tmp_path, name="icon", sidecar=True)
@@ -1184,7 +1184,7 @@ def test_no_image_is_taken_to_be_of_an_input_before_the_images_are_put_in_order(
     tmp_path, fake_api, monkeypatch
 ):
     request, _inputs = _upscale_of(tmp_path, "blue", "green", "red")
-    # Three parts for three inputs, but two images: an SVG, its preview and a PNG.
+    # As many parts as inputs, but only two images: an SVG with a preview, and a PNG.
     fake_api([response(svg_part(), image_part(), image_part())])
     monkeypatch.setattr(execution, "group_images", Mock(side_effect=KeyboardInterrupt()))
     with pytest.raises(GenerationInterrupted) as stopped:
@@ -1219,7 +1219,7 @@ def test_a_sidecar_that_fails_part_way_through_an_upscale_loses_nothing_known(
     assert [(image.position, image.reason, image.source) for image in outcome.unsaved] == [
         (3, "the run stopped before it was reached", inputs[2])
     ]
-    # Told of the one that is whole, and not of the one without its sidecar.
+    # on_saved was called for the complete image, but not for the one without its sidecar.
     assert told == ["big_1.png"]
 
 
@@ -1258,7 +1258,7 @@ def test_a_name_a_sidecar_cannot_hold_is_refused_before_anything_is_sent(
     def reserved_with_a_name_that_is_not_text(
         directory: Path, _name: str, _suffix: str
     ) -> Iterator[reservation.Reservation]:
-        # As a disk that takes any bytes for a name hands one back.
+        # The form in which Python returns a file name that is not valid Unicode.
         yield reservation.Reservation(directory, directory, "caf\udce9")
 
     monkeypatch.setattr(execution, "reserved", reserved_with_a_name_that_is_not_text)

@@ -1,17 +1,13 @@
-"""The record kept with an image of the request that made it.
+"""Reads and writes the record of the request that made an image.
 
-A sidecar, the JSON file beside an image saved with one, holds every option
-of the request, so that the request can be made again. Its layout is written
-out here, field by field: it is a file format, and outlives the code.
+There are two kinds of record:
 
-A sidecar also says which file it was written for and where that image
-stood in its response, so that the record of one image is not taken for
-another's.
-
-A PNG this package converts to holds, in its text, what was sent; it says
-how many inputs there were and not which. From version 2 of that text, what
-it does not say was left at its default; older text does not tell an option
-left alone from one it had no word for.
+- A sidecar is a JSON file beside the image. It holds every option, so that the
+  request can be repeated, and identifies the image that it belongs to. Its
+  layout is a file format, so it is written out here field by field.
+- The text of a PNG converted by this package holds the options that were sent,
+  but only the number of inputs. Since version 2, an option that the text can
+  name but does not had its default value. In older text, its value is unknown.
 """
 
 import hashlib
@@ -51,19 +47,18 @@ __all__ = [
     "with_image",
 ]
 
-# What marks a JSON file as a sidecar, and which layout it has. A change to
-# the layout that an older reader would get wrong takes the next number.
+# These identify a JSON file as a sidecar, and its layout. Increase the version for
+# any change that an older reader would misread.
 RECORD_FORMAT = "gemini-imagegen-record"
-#
-# Version 1 holds the request alone. Version 2 adds "image": the file the
-# sidecar was written for, or null in a record of no file in particular.
+# Version 1 holds only the request. Version 2 adds "image", which describes the file
+# that the sidecar was written for. It is null in a record for no particular file.
 RECORD_VERSION = 2
 SIDECAR_SUFFIX = ".json"
-# What an SVG is saved as: the one kind of image a sidecar names a preview of.
+# An SVG is the only kind of image that is saved with a preview.
 SVG_SUFFIX = ".svg"
-# The options a sidecar holds as they are given to ImageRequest. It also
-# holds the model, the inputs and the mask, each in a form of its own, and
-# not the number, which is about the run and not about any one image of it.
+# The options that are stored as ImageRequest takes them. The model, inputs and mask
+# are stored in other forms. The number is left out, because it describes the run
+# and not a single image.
 _PLAIN_OPTIONS = (
     "prompt",
     "aspect_ratio",
@@ -82,8 +77,7 @@ _KEYS_OF_VERSION_1 = frozenset(
 _KEYS = {1: _KEYS_OF_VERSION_1, 2: _KEYS_OF_VERSION_1 | {"image"}}
 _READABLE_VERSIONS = tuple(sorted(_KEYS))
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-# The options a PNG's text names only when they are set, and what each is
-# when the text, being whole, does not name it.
+# The defaults of the options that a PNG's text only names if they are set.
 _DEFAULTS_IN_TEXT: dict[str, object] = {
     "temperature": None,
     "image_size": None,
@@ -93,20 +87,20 @@ _DEFAULTS_IN_TEXT: dict[str, object] = {
     "svg": False,
     "upscale": False,
 }
-# The options a PNG's text states as a word under a key of its own.
+# The flags in a PNG's text, with the key and value that mean True.
 _FLAGS_IN_TEXT = {
     "google_search": ("google_search", "true"),
     "transparent": ("background", "transparent"),
     "svg": ("svg_preview", "true"),
     "upscale": ("upscale", "true"),
 }
-# Every key of that text whose one value is a word, and the word.
+# Every key of the text that can only have one value, and that value.
 _MARKERS = {**dict(_FLAGS_IN_TEXT.values()), "mask_edit": "true"}
 
 
 @dataclass(frozen=True)
 class RecordedFile:
-    """A file as a sidecar knows it: by its name when written, its size and its SHA-256."""
+    """A file as a sidecar identifies it: its original name, its size and its SHA-256."""
 
     name: str
     size: int
@@ -115,16 +109,16 @@ class RecordedFile:
 
 @dataclass(frozen=True)
 class RecordedImage:
-    """What a sidecar says of the image it was written for.
+    """The image that a sidecar was written for.
 
     Attributes:
         file: The image file.
         preview: The raster preview of an SVG, which shares the sidecar.
-        position: Where the image stood among those its response returned,
-            from 1, and returned: how many there were.
-        source: The input an upscaled image is the enlarged copy of; None
-            if it is not an upscale, or which input it came from was not known.
-        converted: Whether the file was re-encoded here.
+        position: The image's position in its response, from 1.
+        returned: The number of images in that response.
+        source: The input that an upscaled image was enlarged from. None if this
+            is not an upscale, or if the input is unknown.
+        converted: Whether the file was re-encoded locally.
     """
 
     file: RecordedFile
@@ -137,22 +131,17 @@ class RecordedImage:
 
 @dataclass(frozen=True)
 class Record:
-    """What a file says of the request that made an image.
+    """What is recorded about the request that made an image.
 
     Attributes:
-        entries: What the file holds, as it holds it, for showing; empty if it
-            records nothing.
-        options: The prompt and options that ImageRequest takes to make the
-            request again, as far as the file names them.
-        lacks: The options the request had that the file does not name:
-            'inputs' or 'mask', for a PNG's text, which says only that there
-            were some. The request cannot be made again without them.
-        unrecorded_options: The options the file is silent about without that meaning
-            they were left at their defaults: for a PNG's text from before
-            its version 2. Whatever else sets one of them is not
-            contradicted by the record, and is not confirmed by it either.
-        image: The file a sidecar was written for; None for a PNG's text,
-            a version 1 sidecar and a record of no file in particular.
+        entries: The entries as stored, for display. Empty if nothing is recorded.
+        options: The recorded prompt and options, as arguments for ImageRequest.
+        lacks: The options that the request had but the record cannot supply:
+            'inputs' or 'mask'. A PNG's text only says that there were some.
+        image: The image that a sidecar was written for. None for a PNG's text,
+            a version 1 sidecar and a sidecar for no particular file.
+        unrecorded_options: The options that may or may not have been set. PNG
+            text from before version 2 does not say.
     """
 
     entries: Mapping[str, object]
@@ -163,17 +152,15 @@ class Record:
 
 
 def sidecar_of(image: Path) -> Path:
-    """Where the sidecar of the image at this path is: beside it, under its name."""
+    """Return the path of an image's sidecar: the same name, ending in .json."""
     return image.with_suffix(SIDECAR_SUFFIX)
 
 
 def record_of(request: ImageRequest) -> dict[str, object]:
-    """What a sidecar holds of request; with_image() adds the file it is written for.
+    """Return the contents of a sidecar for request. with_image() adds the image.
 
-    Every option is named, at its default or not, so that reading the record
-    does not depend on what the defaults are by then. The model is named by
-    its alias and its id. A file is named by its whole path, so that the
-    record still finds it from another directory.
+    Options at their defaults are included, because the defaults can change. Paths
+    are absolute, so that the record works from any directory.
     """
     return {
         "format": RECORD_FORMAT,
@@ -206,14 +193,13 @@ def image_entry(
     converted: bool = False,
     preview: tuple[str, bytes] | None = None,
 ) -> dict[str, object]:
-    """What a sidecar says of the image it is written for: the "image" of a record.
+    """Return the "image" entry of a sidecar.
 
-    name and data are the file's; preview is the name and data of an SVG's
-    raster preview. source is the path of the input an upscaled image is
-    of, as the record names it (see source_at): a path worked out now
-    could be another file's, the working directory having moved. A file is
-    known again by its size and SHA-256, so the record still fits an image
-    that has been renamed, and no longer fits one that has been edited.
+    name and data are the image file's, and preview holds those of an SVG's
+    preview. source is the path of the input that an upscaled image came from, as
+    recorded (see source_at). Resolving it again could give another path, if the
+    working directory has changed. The file is identified by its size and SHA-256,
+    so a renamed image still matches its record, but an edited one does not.
     """
     return {
         **_file_entry(name, data),
@@ -226,7 +212,7 @@ def image_entry(
 
 
 def source_at(record: Mapping[str, object], position: int) -> str:
-    """The path record gives the input in this place, from 1: what an upscale's image is of."""
+    """Return the recorded path of the input at position, from 1."""
     inputs = cast("list[dict[str, str]]", record["inputs"])
     return inputs[position - 1]["path"]
 
@@ -251,13 +237,12 @@ def _recorded_file(entry: Mapping[str, object]) -> RecordedFile | None:
 def _image_from(
     entry: object, inputs: tuple[Input, ...], *, upscale: object, record: Path
 ) -> RecordedImage | None:
-    """The image a sidecar's "image" describes; None if it says it is of no file.
+    """Read the "image" entry of a sidecar. None means that it is for no particular file.
 
-    Raises RequestError unless it is what image_entry() writes: a place
-    among the images returned, and a source only where one is known, which
-    is the input in that place of an upscale that returned an image for
-    each. The source decides which file is sent again, so one that the
-    rest of the record does not bear out is not believed.
+    Raises RequestError unless the entry is as image_entry() writes it. If it has
+    a source, that must be the input at the image's position, in an upscale that
+    returned an image for each input. The source decides which file is sent again,
+    so it must agree with the rest of the record.
     """
     if entry is None:
         return None
@@ -271,8 +256,8 @@ def _image_from(
         if not isinstance(preview, dict) or preview.keys() != {"file", "bytes", "sha256"}:
             raise wrong
         preview = _recorded_file(preview)
-        # Only an SVG is saved with a preview. One named for any other image
-        # would be a second file the record could be taken for.
+        # Only an SVG has a preview. For any other image, it would be a second
+        # file that matches the record.
         if preview is None or file is None or not file.name.lower().endswith(SVG_SUFFIX):
             raise wrong
     position, returned, converted = entry["position"], entry["returned"], entry["converted"]
@@ -309,7 +294,7 @@ def _input_entry(item: Input) -> dict[str, str]:
 
 
 def _input_from(entry: object, record: Path) -> Input:
-    """The input a sidecar's entry describes. Raises RequestError if it describes none."""
+    """Read an input from a sidecar. Raises RequestError if the entry is invalid."""
     match entry:
         case {"kind": "youtube", "url": str(url), **rest} if not rest:
             return YouTubeVideo(url)
@@ -323,37 +308,28 @@ def _input_from(entry: object, record: Path) -> Input:
 
 
 def with_image(record: Mapping[str, object], image: Mapping[str, object]) -> dict[str, object]:
-    """record as it is written beside the file that image, an image_entry(), describes."""
+    """Return record with image, from image_entry(), as its "image" entry."""
     return {**record, "image": dict(image)}
 
 
 def sidecar_bytes(record: Mapping[str, object]) -> bytes:
-    """record as the contents of a sidecar file."""
     return (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def read_record(path: Path) -> Record:
-    """What was recorded about the image at path.
+    """Read what was recorded about the image at path.
 
-    Its sidecar is read if it has one, since that holds the most; otherwise
-    the image's own text is, if it is a PNG. A file beside the image that
-    has the sidecar's name but is not one (it does not say it is a
-    RECORD_FORMAT) is passed over.
+    The image must exist. Its sidecar is used if there is one, because it holds
+    more than the text of a PNG does. A file that has the sidecar's name but is not
+    a sidecar is ignored. path can also be a sidecar itself, which does not
+    need its image.
 
-    The image has to be there: it is what was chosen, and a sidecar that
-    has lost its image is not taken for it. path can also be the sidecar
-    itself, which is read whether its image is there or not.
+    An image's sidecar must have been written for it, or for the SVG that it is a
+    preview of. This is checked by size and SHA-256, so the image can have been
+    renamed. Version 1 sidecars do not identify their image and are not checked.
 
-    A sidecar beside an image is checked to be that image's: it gives the
-    size and SHA-256 of the file it was written for, and of an SVG's
-    preview, and the image has to be one of those, whatever it is called
-    now. A sidecar that names no file is not taken for any image's. A
-    version 1 sidecar says nothing of its file, and is taken for the
-    image's by its name alone.
-
-    Raises RequestError if the file is missing or cannot be read, is a
-    sidecar in a layout that is not read here, or is an image whose sidecar
-    is not its own.
+    Raises RequestError if the file is missing or unreadable, if the sidecar's
+    layout is not supported, or if the sidecar does not belong to the image.
     """
     if not path.name:
         raise RequestError(f"Cannot read {path}: it is not a file")
@@ -370,7 +346,7 @@ def read_record(path: Path) -> Record:
         status = path.stat()
     except (FileNotFoundError, NotADirectoryError) as e:
         raise RequestError(f"File not found: {path}{_hint_of_a_record_at(sidecar)}") from e
-    except (OSError, ValueError) as e:  # ValueError: a name no disk can hold
+    except (OSError, ValueError) as e:  # ValueError: an impossible name
         raise RequestError(f"Cannot read {path}: {getattr(e, 'strerror', None) or e}") from e
     if not stat.S_ISREG(status.st_mode):
         raise RequestError(f"Cannot read {path}: it is not a file")
@@ -384,9 +360,8 @@ def read_record(path: Path) -> Record:
     if record.image is not None:
         _check_is_of(record.image, path, status.st_size, sidecar)
     elif record.entries["version"] != 1:
-        # Version 1 never said which file it was written for, and is read as
-        # the record of the image beside it. Later ones can say, and one that
-        # does not is the record of no file in particular.
+        # Version 1 cannot say which file it was written for, so it is accepted
+        # because of its name. Later versions can, and this one names no file.
         raise RequestError(
             f"{sidecar} does not say which file it is the record of, so it is not taken for "
             f"the record of {path}. If it is the record you mean, select it directly"
@@ -395,10 +370,10 @@ def read_record(path: Path) -> Record:
 
 
 def _check_is_of(image: RecordedImage, path: Path, size: int, sidecar: Path) -> None:
-    """Raise RequestError unless the file at path is the one the sidecar was written for.
+    """Raise RequestError unless the file at path is the recorded image or its preview.
 
-    The image or, for an SVG, its preview, whatever the file is called now.
-    size is the file's: it is read, to be compared, only if that fits.
+    This compares sizes and SHA-256. size is that of the file at path, which is only
+    read if its size matches.
     """
     candidates = [file for file in (image.file, image.preview) if file and file.size == size]
     if candidates:
@@ -417,24 +392,25 @@ def _check_is_of(image: RecordedImage, path: Path, size: int, sidecar: Path) -> 
 
 
 def _hint_of_a_record_at(sidecar: Path) -> str:
-    """What to add about the file at sidecar when its image is missing; nothing if none is there.
+    """Return a hint about the file at sidecar, for the error that its image is missing.
 
-    Whether the file is a record is not looked into, and is not claimed.
+    The hint is empty if there is no such file. The file is not read, so the hint
+    does not claim that it is a sidecar.
     """
     try:
         there = stat.S_ISREG(sidecar.stat().st_mode)
     except (OSError, ValueError):
-        return ""  # the image is what is missing, whatever is wrong here
+        return ""  # only report the missing image
     if not there:
         return ""
     return f". If {sidecar} is its generation record, you can select it directly"
 
 
 def _sidecar_entries(path: Path) -> dict[str, object] | None:
-    """What the sidecar at path holds; None if the file there is something else.
+    """Return the contents of the sidecar at path, or None if the file is not a sidecar.
 
-    Raises FileNotFoundError if there is no file, and RequestError if there
-    is one that cannot be read: it may be the record.
+    Raises FileNotFoundError if there is no file. Raises RequestError if the file
+    cannot be read, because it may be a sidecar.
     """
     try:
         entries = json.loads(path.read_text(encoding="utf-8"))
@@ -450,9 +426,9 @@ def _sidecar_entries(path: Path) -> dict[str, object] | None:
 
 
 def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
-    """The record a sidecar's entries make. Raises RequestError unless they have its layout."""
+    """Convert a sidecar's contents to a Record. Raises RequestError for an invalid layout."""
     version = entries.get("version")
-    # An integer and nothing like one: True and 1.0 are both 1 to ==.
+    # Check the type too, because True and 1.0 are equal to 1.
     if type(version) is not int or version not in _READABLE_VERSIONS:
         raise RequestError(
             f"Cannot read the record {path}: its layout is version {version!r}, and this "
@@ -472,14 +448,14 @@ def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
     model, model_id = entries["model"], entries["model_id"]
     if not isinstance(model, str) or not isinstance(model_id, str):
         raise RequestError(f"Cannot read the record {path}: its model is not a name")
-    # The other options are as ImageRequest takes them, and it checks their types.
+    # ImageRequest checks the types of these options.
     options: dict[str, object] = {name: entries[name] for name in _PLAIN_OPTIONS}
-    # By the id: an alias can come to mean another model.
+    # Use the id, because the alias may refer to another model by now.
     options["model"] = _alias_of(model_id)
     recorded_inputs = tuple(_input_from(entry, path) for entry in inputs)
     options["inputs"] = recorded_inputs
     options["mask"] = None if mask is None else _absolute_path(mask, path)
-    # Version 1 says nothing of the file it was written for.
+    # Version 1 has no image entry.
     image = _image_from(
         entries.get("image"), recorded_inputs, upscale=entries["upscale"], record=path
     )
@@ -487,10 +463,9 @@ def _sidecar_record(entries: dict[str, object], path: Path) -> Record:
 
 
 def _absolute_path(written: str, record: Path) -> Path:
-    """A path a sidecar names. Raises RequestError unless it is whole.
+    """Return a path from a sidecar. Raises RequestError if it is relative.
 
-    A sidecar is read from wherever its image has got to, so a path that
-    started from the directory of the day would name some other file.
+    The directory that it would be relative to is unknown.
     """
     if not Path(written).is_absolute():
         raise RequestError(f"Cannot read the record {record}: '{written}' is not a path in full")
@@ -498,7 +473,7 @@ def _absolute_path(written: str, record: Path) -> Path:
 
 
 def _alias_of(model_id: object) -> object:
-    """The alias the model with this id has now; the id itself if it has none any more."""
+    """Return the current alias of a model id, or the id itself if there is none."""
     return _ALIASES.get(model_id, model_id) if isinstance(model_id, str) else model_id
 
 
@@ -506,10 +481,10 @@ _ALIASES = {spec.model_id: alias for alias, spec in MODEL_SPECS.items()}
 
 
 def _text_record(path: Path) -> Record:
-    """The record in the text of the PNG at path; an empty one for any other image."""
+    """Read the record in a PNG's text. For any other image, the record is empty."""
     try:
         with Image.open(path) as image:
-            # Other formats have entries of their own under some of the same keys.
+            # Other formats use some of the same keys for their own entries.
             text = _text_of(image, path) if isinstance(image, PngImageFile) else {}
             entries = {key: text[key] for key in METADATA_KEYS if key in text}
     except FileNotFoundError as e:
@@ -529,13 +504,12 @@ def _text_record(path: Path) -> Record:
 
 
 def _text_of(image: PngImageFile, path: Path) -> Mapping[str, str]:
-    """All the text of the PNG open as image, which is the file at path.
+    """Return all the text in a PNG. path is the file that image was opened from.
 
-    Pillow has read the text that comes before the image data, and reads
-    what comes after it only along with the pixels. Few files have any
-    there, and a large image takes a while to decode, so the file is looked
-    through first for whether this one does. A PNG has other entries under
-    some of the same keys, a background colour for one, which are not text.
+    Pillow only reads text after the image data when it decodes the pixels, which
+    is slow for a large image. Few files have any, so check for it first. Only
+    strings are returned, because image.info also holds other entries, such as a
+    background colour.
     """
     if _has_trailing_text(path):
         return dict(image.text)
@@ -547,7 +521,7 @@ def _text_of(image: PngImageFile, path: Path) -> Mapping[str, str]:
 
 
 def _has_trailing_text(path: Path) -> bool:
-    """Whether the PNG at path has a chunk of text after its image data; no chunk is read."""
+    """Return whether a PNG has text after its image data. Only reads the chunk headers."""
     with path.open("rb") as file:
         file.seek(len(_PNG_SIGNATURE))
         past_pixels = False
@@ -558,9 +532,9 @@ def _has_trailing_text(path: Path) -> bool:
             elif past_pixels and kind in _TEXT_CHUNKS:
                 return True
             elif kind == b"IEND":
-                # Whatever follows is not part of the PNG.
+                # Anything after this is not part of the PNG.
                 break
-            # Its data, and the checksum after it.
+            # Skip the chunk's data and checksum.
             file.seek(length + 4, os.SEEK_CUR)
     return False
 
@@ -570,11 +544,10 @@ _TEXT_CHUNKS = (b"tEXt", b"zTXt", b"iTXt")
 
 
 def _metadata_error(text: Mapping[str, object]) -> str | None:
-    """What text has that no request of version 2 writes, or None if it is as one writes it.
+    """Return what is wrong with version 2 text, or None if it is valid.
 
-    Text of that version is taken at its word about what was left alone, so
-    it has to be all there: with a word missing or misspelt, the request
-    made again would be another one, and nothing would say so.
+    A missing entry means that the option had its default value. Damaged text
+    could therefore lead to a different request without any warning.
     """
     if "model" not in text:
         return "it names no model"
@@ -592,7 +565,10 @@ def _metadata_error(text: Mapping[str, object]) -> str | None:
 
 
 def _number_or_text(text: str) -> float | str:
-    """text as a number, or as it is if it is none: kept to be checked if it comes to be used."""
+    """Return text as a number, or unchanged if it is not one.
+
+    ImageRequest rejects unchanged text, but only if the value is used.
+    """
     try:
         return float(text)
     except ValueError:
@@ -600,18 +576,17 @@ def _number_or_text(text: str) -> float | str:
 
 
 def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, object]:
-    """The options of the request whose metadata() the PNG at path holds as text.
+    """Convert the text of the PNG at path to options for ImageRequest.
 
-    It names neither the inputs nor the mask, nor the output format, and
-    they are left out. Of the options it can name, text of version 2 is
-    whole: one it does not name was left at its default, and is given here
-    as that default, so that nothing else fills it in. Older text has no
-    version, and what it does not name is left out. The aspect ratio is the one that was
-    sent, whether or not it was asked for, and None if none was. The values
-    are passed on as they are for ImageRequest to check.
+    The text never names the inputs, the mask, the number or the output format, so
+    they are left out. In version 2, any other option that is missing had its
+    default value. That default is returned, so that no other source sets the
+    option. In older text the value is unknown, so the option is left out. The
+    aspect ratio is the one that was sent, or None. ImageRequest validates the
+    values.
 
-    Raises RequestError if the text is of a version later than this reads,
-    or if it is of version 2 and not as a request writes it.
+    Raises RequestError if the version is newer than this code supports, or if
+    version 2 text is invalid.
     """
     version = text.get("record_version")
     if version not in (None, METADATA_VERSION):
@@ -632,8 +607,8 @@ def _options_from_text(text: Mapping[str, object], path: Path) -> dict[str, obje
     }
     if "model" in text:
         options["model"] = _alias_of(text["model"])
-        # A request's text always says the ratio that was sent. Saying none,
-        # it sent none, which is a choice and not a gap for a config file to fill.
+        # The text names the ratio if one was sent. If it does not, set None, so that
+        # the config file does not supply one.
         options.setdefault("aspect_ratio", None)
     if "temperature" in text:
         options["temperature"] = _number_or_text(str(text["temperature"]))

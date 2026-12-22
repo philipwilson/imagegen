@@ -1,7 +1,7 @@
-"""generate() through the real SDK, over a transport that answers from here.
+"""Tests of generate() with the real SDK, over a transport that answers locally.
 
-The fake client of the other tests stands in for the SDK. These go through
-it: what the SDK makes of a config, and what it makes of an answer.
+They cover what the SDK does with a config and with an answer. The other tests use a
+fake client instead.
 """
 
 import base64
@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from google.genai import types
 
-# The class itself: conftest.py blocks the name the package looks it up by.
+# Imported from its own module, because conftest.py blocks genai.Client.
 from google.genai.client import Client
 from pydantic import ValidationError
 
@@ -21,7 +21,7 @@ from tests.helpers import mask_files, png_bytes
 
 
 def _http_library() -> Any:
-    """The HTTP library the SDK uses: httpx2, or httpx with older releases."""
+    """Return the HTTP library that the SDK uses: httpx2, or httpx in older releases."""
     for name in ("httpx2", "httpx"):
         try:
             return importlib.import_module(name)
@@ -35,7 +35,7 @@ IMAGE = {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png_by
 
 
 def _spelt_one_way(sent: Any) -> Any:
-    """sent with every key in camelCase: the SDK sends some in snake_case, which the API takes."""
+    """Return sent with camelCase keys. The SDK also sends snake_case, which the API takes."""
     if isinstance(sent, list):
         return [_spelt_one_way(item) for item in sent]
     if not isinstance(sent, dict):
@@ -49,21 +49,21 @@ def _spelt_one_way(sent: Any) -> Any:
 
 
 def answer(*parts: dict[str, Any], **rest: Any) -> dict[str, Any]:
-    """The JSON of a response holding parts."""
+    """Return the JSON of a response with these parts."""
     candidate = {"content": {"role": "model", "parts": list(parts)}, "finishReason": "STOP"}
     return {"candidates": [candidate], **rest}
 
 
 @pytest.fixture
 def api(monkeypatch):
-    """A client whose requests are answered here; returns (connect, requests seen).
+    """Return (connect, requests seen). connect(*answers) returns a client.
 
-    connect(*answers) gives the client. Each answer is a status and a JSON
-    body, bytes for a body that is not JSON, or an exception to raise.
+    Each answer is a status and a JSON body (or bytes, for a body that is not JSON), or
+    an exception to raise.
     """
     seen: list[tuple[str, dict[str, Any]]] = []
     clients: list[Client] = []
-    # Where the SDK would send instead, if the environment named a place.
+    # This variable would make the SDK send requests elsewhere.
     monkeypatch.delenv("GOOGLE_GEMINI_BASE_URL", raising=False)
 
     def connect(*answers: Any) -> Client:
@@ -80,7 +80,7 @@ def api(monkeypatch):
             return httpx.Response(status, json=body)
 
         options = types.HttpOptions(client_args={"transport": httpx.MockTransport(handler)})
-        # vertexai is said outright: the SDK would otherwise take it from the environment.
+        # Set vertexai explicitly, or the SDK reads it from the environment.
         clients.append(Client(api_key="not-a-key", vertexai=False, http_options=options))
         return clients[-1]
 
@@ -119,7 +119,7 @@ def test_a_mask_edit_goes_to_the_preview_version_with_its_files_inline(api, tmp_
     text, *files = body["contents"][0]["parts"]
     assert text == {"text": "Add a balloon"}
     assert [part["inlineData"]["mimeType"] for part in files] == ["image/jpeg", "image/png"]
-    # The SDK sends bytes in the URL-safe alphabet, without padding.
+    # The SDK encodes bytes in the URL-safe alphabet, without padding.
     sent = files[0]["inlineData"]["data"]
     assert base64.urlsafe_b64decode(sent + "=" * (-len(sent) % 4)) == base.read_bytes()
 
@@ -197,7 +197,7 @@ def test_an_answer_with_nothing_in_it_is_a_failure_that_keeps_what_was_saved(api
     with pytest.raises(GenerationError, match="The API's answer held nothing") as exc:
         generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
     assert exc.value.result.files == (tmp_path / "cat_1.png",)
-    # It may have been charged for, so it is not asked for again.
+    # The request is not repeated, because it may have been charged for.
     assert (len(seen), exc.value.result.requests) == (2, 2)
 
 
@@ -275,7 +275,7 @@ def test_an_svg_preview_that_came_without_its_data_keeps_its_place(api, tmp_path
     result = generate(
         request, tmp_path, name="logo", sidecar=True, client=connect((200, answer(*parts)))
     )
-    # The image after the preview is one of its own, not the preview.
+    # The empty preview still counts, so the next image is not taken for it.
     assert [(image.path.name, image.preview) for image in result.images] == [
         ("logo_1.svg", None),
         ("logo_2.png", None),

@@ -1,4 +1,4 @@
-"""The README keeps up with the model table and the command line."""
+"""Tests that the README matches the model table and the command line."""
 
 import re
 import tomllib
@@ -17,7 +17,7 @@ PYTHON_EXAMPLES = re.findall(r"^```python\n(.*?)^```", README, re.DOTALL | re.MU
 
 
 def _capability_row(alias):
-    """The model's row of the README's capability table, as MODEL_SPECS has it."""
+    """Return the model's expected row in the README's capability table."""
     spec = models.MODEL_SPECS[alias]
     flags = [
         spec.supports_panoramic,
@@ -71,7 +71,7 @@ def test_the_changelog_has_a_section_for_the_version():
 
 @pytest.mark.parametrize("example", PYTHON_EXAMPLES, ids=lambda example: example.splitlines()[0])
 def test_the_readmes_python_examples_run(example, tmp_path, monkeypatch, fake_api):
-    """Each example runs as written, against a fake client and files of the names it uses."""
+    """Run each example as written, with a fake client and the files that it names."""
     monkeypatch.chdir(tmp_path)
     fake_api()
     monkeypatch.setattr(gemini_imagegen, "create_client", lambda: fake_client()[0])

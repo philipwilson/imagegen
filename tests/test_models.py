@@ -1,4 +1,4 @@
-"""The model table: what must hold for every entry."""
+"""Tests that hold for every entry of the model table."""
 
 import pytest
 from google.genai import types
@@ -12,7 +12,7 @@ def test_default_model_is_in_the_table():
 
 @pytest.mark.parametrize("alias", models.MODEL_SPECS)
 def test_every_thinking_level_is_one_the_sdk_knows(alias):
-    # core looks each level up by name in the SDK's enum.
+    # translation.py looks up each level by name in the SDK's enum.
     for level in models.MODEL_SPECS[alias].thinking_levels:
         assert level.upper() in types.ThinkingLevel.__members__
 

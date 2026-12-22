@@ -1,7 +1,6 @@
-"""Between an ImageRequest and the SDK: what is sent for one, and what a response says.
+"""Converts requests and responses to and from SDK types.
 
-Nothing here sends anything or writes a file: execution.py sends what these
-functions build, and nothing past them sees the SDK's response.
+No other module reads the SDK's response.
 """
 
 from collections.abc import Callable
@@ -19,17 +18,15 @@ from .result import NoImageKind
 
 __all__ = ["ModelResponse", "build_config", "build_contents", "read_response"]
 
-# The Gemini Developer API (API key) only accepts ImageConfig.background,
-# ImageConfig.task and Part.image_metadata (mask editing) on this API version;
-# the default version answers HTTP 400 "Unknown name" (verified December
-# 2026). Vertex AI accepted background and task without an override when
-# transparent and SVG output were added; mask editing and upscaling have not
-# been tried on Vertex AI.
+# With an API key, ImageConfig.background, ImageConfig.task and Part.image_metadata
+# (mask editing) need this API version. The default version answers HTTP 400
+# "Unknown name" (verified December 2026). Vertex AI accepted background and task
+# without it; mask editing and upscaling have not been tried there.
 _PREVIEW_API_VERSION = "v1alpha"
 
 
 def build_config(request: ImageRequest, *, vertexai: bool) -> types.GenerateContentConfig:
-    """Translate a request into the SDK's generation config."""
+    """Return the SDK's generation config for request."""
     task = None
     if request.svg:
         task = types.ImageTask.SVG_LAYERING
@@ -64,11 +61,10 @@ def build_contents(
     read_input: Callable[[Input], types.Part] = input_part,
     read_mask_edit: Callable[[Path, Path], tuple[types.Part, types.Part]] = mask_edit_parts,
 ) -> list[types.PartUnionDict]:
-    """The prompt (none when upscaling) followed by the inputs, read from their files.
+    """Return the prompt, unless upscaling, followed by the inputs as parts.
 
-    read_input and read_mask_edit do the reading; a caller with several
-    requests over the same files passes ones that remember what they read.
-    Raises RequestError for an input file that is missing or cannot be used.
+    read_input and read_mask_edit read the files. A caller with several requests
+    can pass cached versions. Raises RequestError for an unusable file.
     """
     contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
     inputs = request.inputs
@@ -81,16 +77,14 @@ def build_contents(
 
 @dataclass(frozen=True)
 class ModelResponse:
-    """What a response holds, in this package's own terms.
+    """The contents of a response, without the model's thoughts.
 
     Attributes:
-        text: What the model said in words, its thoughts aside.
-        images: The images it returned, in order, its thoughts aside. One
-            that came empty, or without its data, is among them: it still
-            has a place in their order.
-        no_image: Why no image came of it, as far as the response says, as a
-            kind and a sentence. It is what to report if none of images is
-            saved, and says so whether or not there are any.
+        text: The text parts, in order.
+        images: The image parts, in order. Parts without data are included, so
+            that positions stay correct.
+        no_image: Why there is no usable image, as a kind and a sentence. Always
+            set, but only relevant if no image is saved.
     """
 
     text: tuple[str, ...]
@@ -99,17 +93,14 @@ class ModelResponse:
 
 
 def read_response(response: types.GenerateContentResponse) -> ModelResponse:
-    """response as a ModelResponse: the one place the SDK's response is taken apart.
+    """Convert the SDK's response into a ModelResponse.
 
-    One candidate is all that is ever asked for. Should there be more, what
-    each holds is kept, in their order: it was paid for.
+    Only one candidate is ever requested, but any others are read too.
 
-    Raises UnreadableResponseError for an answer with neither a candidate
-    nor a reason the prompt was blocked. That is not the model's word that
-    there is no image but an answer that is no answer: the SDK makes the
-    same of an empty body, and of one that holds an error with the status
-    of a success, and keeps nothing to tell them apart by (seen against a
-    local transport, December 2026).
+    Raises UnreadableResponseError if there is neither a candidate nor a blocked
+    prompt. The SDK returns that for an empty body, and for an error sent with a
+    success status, without saying which (seen against a local transport,
+    December 2026).
     """
     candidates = response.candidates or []
     if not candidates and _blocked(response) is None:
@@ -125,8 +116,7 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
     ]
     text = tuple(part.text for _, part in parts if part.text)
     images = tuple(
-        # One that came without its data is among them, empty: it was still an
-        # image the model returned, and has its place in their order.
+        # Keep a part without data, so that positions stay correct.
         ReturnedImage(part.inline_data.data or b"", part.inline_data.mime_type or "", place)
         for place, part in parts
         if part.inline_data is not None
@@ -135,7 +125,7 @@ def read_response(response: types.GenerateContentResponse) -> ModelResponse:
 
 
 def _blocked(response: types.GenerateContentResponse) -> str | None:
-    """That the prompt was blocked, and why, if the response says so by a reason or a message."""
+    """Return why the prompt was blocked, or None if the response does not say it was."""
     feedback = response.prompt_feedback
     if feedback is None:
         return None
@@ -148,11 +138,11 @@ def _blocked(response: types.GenerateContentResponse) -> str | None:
 def _no_image(
     response: types.GenerateContentResponse, has_text: bool, has_inline_data: bool
 ) -> tuple[NoImageKind, str]:
-    """Why a response gave no image to save, as far as the response says.
+    """Return why a response has no usable image, as a kind and a sentence.
 
-    A blocked prompt names its reason in prompt_feedback, and a model that
-    stopped early in the finish_reason of the candidate it stopped in. A
-    model that answers in words alone finishes normally (seen December 2026).
+    prompt_feedback explains why a prompt was blocked, and a candidate's
+    finish_reason why the model stopped early. An answer with only text has a
+    normal finish_reason (seen December 2026).
     """
     blocked = _blocked(response)
     if blocked is not None:

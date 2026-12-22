@@ -1,4 +1,4 @@
-"""A run's name in its output directory: claimed before anything is sent, given up after."""
+"""Claims a run's name in its output directory, so that no two runs share one."""
 
 import logging
 import unicodedata
@@ -12,17 +12,15 @@ log = logging.getLogger(__name__)
 
 
 class Reservation:
-    """A name that is one run's alone, in a directory that is known to be there.
+    """A run's exclusive claim on a name in a directory.
 
     Attributes:
-        directory: Where the run's files go, as an absolute path: settled
-            when the name was claimed, so a change of working directory
-            since does not move them.
-        display_directory: The same directory as it was given, for the paths reported.
-        name: What every file of the run starts with, before '_'. The name
-            asked for, or with -2, -3 and so on if that was taken.
-        active: Whether the name is still the run's. False after the block
-            of the reserved() that made this.
+        directory: The output directory as an absolute path, so that changing the
+            working directory does not move the run's files.
+        display_directory: The output directory as given, for reported paths.
+        name: The start of every file name, before '_'. This is the requested
+            name, with -2, -3 and so on added if it was taken.
+        active: False once the claim is released.
     """
 
     def __init__(self, directory: Path, display_directory: Path, name: str) -> None:
@@ -32,7 +30,7 @@ class Reservation:
         self.active = True
 
     def check_active(self) -> None:
-        """Raise RuntimeError once the name is given up: by then it may be another run's."""
+        """Raise RuntimeError if the claim is released, since another run may have the name."""
         if not self.active:
             raise RuntimeError("This run's name has been given up; nothing was written")
 
@@ -41,29 +39,24 @@ class Reservation:
 def reserved(
     directory: Path, name: str, longest_expected_suffix: str = "_1"
 ) -> Iterator[Reservation]:
-    """name claimed in directory for the block, or name-2, name-3 and so on if it is taken.
+    """Claim name in directory for the block, adding -2, -3 and so on if it is taken.
 
-    A run's files are <name>_<number>.<extension>. A name is taken by files
-    already there under it, left by a run that has finished, or by a run in
-    progress, which holds it with an empty file, .<name>.claimed. That file
-    is removed after the block; a run that is killed leaves it behind,
-    which costs later runs of that name a suffix and nothing else. From the
-    claim on, every file the run writes has the one name, so an image, its
-    preview and its sidecar belong together, and no run writes over
-    another's.
+    A name is taken if there are files called <name>_*, or if another run has
+    claimed it. The claim is an empty file, .<name>.claimed, which is removed after
+    the block. A killed run leaves its claim behind, so later runs of that name
+    get a suffix.
 
-    directory is created if it is not there. longest_expected_suffix is how the longest
-    file name the run expects to write ends, after the name ('_12.json'):
-    the directory is asked whether it takes a name that long.
+    directory is created if necessary. longest_expected_suffix is the end of the
+    longest file name that the run expects to write, such as '_12.json'. It is used
+    to check that the disk accepts such a long name.
 
-    Raises OSError if the directory cannot be made or written to, or has no
-    room for that name.
+    Raises OSError if the directory cannot be created or written to, or if the
+    name is too long.
     """
     anchored = directory.absolute()
     anchored.mkdir(parents=True, exist_ok=True)
     claimed, claim = _claim_name(anchored, name, longest_expected_suffix)
-    # From the moment there is a claim: whatever stops this, building the
-    # reservation included, the claim goes.
+    # Remove the claim whatever happens next, even if Reservation() is interrupted.
     try:
         reservation = Reservation(anchored, directory, claimed)
         try:
@@ -71,8 +64,8 @@ def reserved(
         finally:
             reservation.active = False
     finally:
-        # A claim that cannot be removed is warned about and left: it costs a
-        # later run a suffix, which is no reason to lose what this run came to.
+        # Only warn if the claim cannot be removed. It costs later runs a suffix, which
+        # is no reason to lose this run's result.
         try:
             claim.unlink(missing_ok=True)
         except OSError as e:
@@ -80,40 +73,38 @@ def reserved(
 
 
 def normalised_name(name: str) -> str:
-    """name as a disk that ignores case and Unicode composition compares it.
+    """Return name as a disk that ignores case and Unicode composition compares it.
 
-    'Sun' and 'sun' come out the same, and so do the two ways of writing
-    'Café', with one code point for the é or with two. The files themselves
-    keep the spelling they were given.
+    'Sun' and 'sun' give the same result, and so does 'Café' whether its é is one
+    code point or two. Use it only for comparison: files keep their spelling.
     """
     decomposed = unicodedata.normalize("NFD", name).casefold()
-    # Again: folding the case of some letters gives ones that decompose.
+    # Normalise again, because case folding can produce letters that decompose.
     return unicodedata.normalize("NFD", decomposed)
 
 
 def _claim_name(directory: Path, name: str, longest_expected_suffix: str) -> tuple[str, Path]:
-    """The first of name, name-2, name-3... that is free, and the file that claims it.
+    """Claim the first free name among name, name-2, name-3..., and return it with its claim.
 
-    The claim is created exclusively, so of two runs that want a name at
-    the same moment only one gets it.
+    The claim file is created exclusively, so only one of two simultaneous runs
+    can get a name.
     """
-    # Once one name has turned out to have files, the others that do are
-    # passed over without being claimed and looked for one at a time, which
-    # took a listing of the directory for each. A name that is free the first
-    # time costs no such listing, and the one made under a claim still decides.
+    # The names that already have files. It is only filled in once a name turns out to
+    # be taken, and saves listing the directory again for each name that follows. The
+    # listing made while holding a claim still decides.
     occupied: set[str] | None = None
     attempt = 1
     while True:
         run = name if attempt == 1 else f"{name}-{attempt}"
         attempt += 1
-        # On a volume that takes two spellings for one name, Sun_1.json is the
-        # sidecar of sun_1.png too. Where it does not, this costs a suffix
-        # that was not needed, and nothing else.
+        # Compare names as a case-insensitive disk does, where Sun_1.json would also be
+        # the sidecar of sun_1.png. On other disks, the worst case is an unnecessary
+        # suffix.
         prefix = normalised_name(f"{run}_")
         if occupied is not None and prefix in occupied:
             continue
-        # Under the name as a disk may compare it, so that Sun and sun cannot
-        # both be claimed where the disk tells them apart.
+        # Normalise the claim's own name too, so that 'Sun' and 'sun' cannot both be
+        # claimed on a disk that tells them apart.
         claim = directory / f".{normalised_name(run)}.claimed"
         try:
             claim.open("x").close()
@@ -125,8 +116,8 @@ def _claim_name(directory: Path, name: str, longest_expected_suffix: str) -> tup
             )
             if not in_use:
                 _check_room_for(directory, f"{run}{longest_expected_suffix}")
-        except BaseException:  # an interrupt too; it is raised again
-            # Nothing holds the claim yet, so nothing else would give it up.
+        except BaseException:  # including interrupts; raised again
+            # The caller does not have the claim yet, so release it here.
             with suppress(OSError):
                 claim.unlink(missing_ok=True)
             raise
@@ -137,10 +128,9 @@ def _claim_name(directory: Path, name: str, longest_expected_suffix: str) -> tup
 
 
 def _names_with_files(directory: Path) -> set[str]:
-    """Every beginning of a file name in directory that ends in '_', as compared.
+    """Return every prefix of a file name in directory that ends in '_', normalised.
 
-    A run's files are <name>_<number>.<extension>, so the name of each run
-    with files there is among them, with its underscore.
+    The prefixes include '<name>_' for each run that has files there.
     """
     beginnings = set()
     for file in directory.iterdir():
@@ -153,15 +143,14 @@ def _names_with_files(directory: Path) -> set[str]:
 
 
 def _check_room_for(directory: Path, file_name: str) -> None:
-    """Raise OSError unless directory takes a file name as long as file_name.
+    """Raise OSError unless directory accepts a file name as long as file_name.
 
-    How long a name may be, and whether in bytes or in characters, is the
-    disk's to say, so it is asked: with a hidden file whose name is
-    file_name's, a dot in place of its last character.
+    The limit depends on the disk, and can be in bytes or characters. So this
+    creates a hidden file with a name of the same length, and removes it.
     """
     probe = directory / f".{file_name[:-1]}"
     try:
         probe.open("x").close()
     except FileExistsError:
-        return  # left by a run that was killed; it fits
+        return  # left by a killed run, so the name fits
     probe.unlink()

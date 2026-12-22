@@ -1,4 +1,4 @@
-"""The image request: every option of one run, checked against MODEL_SPECS."""
+"""ImageRequest: the options of one run, validated against MODEL_SPECS."""
 
 import re
 from collections.abc import Iterable
@@ -25,27 +25,26 @@ __all__ = [
 ]
 
 DEFAULT_ASPECT_RATIO = "1:1"
-# The one size the Gemini API refused together with SVG output (HTTP 400). It
-# took 4K, though the preview still came back 2048 pixels wide, and a custom
-# WIDTHxHEIGHT, whose preview had that size (all verified December 2026).
+# The Gemini API answered HTTP 400 to 8K with SVG output. It accepted 4K, although
+# the preview was still 2048 pixels wide, and custom dimensions, which the preview
+# matched (verified December 2026).
 _SIZES_REFUSED_WITH_SVG = ("8K",)
-# A custom WIDTHxHEIGHT image size (nb3 only). Google's docs describe roughly
-# 512x512 to 2048x2048, mutually exclusive with aspect_ratio; verified against
-# the Gemini API December 2026.
-# Leading zeros are dropped; nine digits is far more than any size needs.
+# Custom dimensions are nb3 only. Google's docs give a range of roughly 512x512 to
+# 2048x2048, and do not allow an aspect ratio with them. Both were verified against
+# the Gemini API in December 2026. The pattern drops leading zeros and allows more
+# digits than any valid size, so that the error can say the size is out of range.
 _CUSTOM_DIMENSIONS = re.compile(r"0*([0-9]{1,9})x0*([0-9]{1,9})")
 CUSTOM_DIMENSION_MIN = 512
 CUSTOM_DIMENSION_MAX = 2048
-# Sizes an upscale can target; the Gemini API answered HTTP 400 to 1K (verified
-# December 2026). 8K needs an input of at least 2K (Google's docs).
+# The Gemini API answered HTTP 400 to 1K (verified December 2026). According to
+# Google's docs, 8K needs an input of at least 2K.
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
-# Which meaning the text of ImageRequest.metadata() has, under its
-# record_version. From version 2 the text is whole: an option it could say
-# and does not was left at its default. Text with no version is from before
-# that, when an option at its default and one that was not written looked the
-# same. A change an older reader would get wrong takes the next number.
+# The version of the text that ImageRequest.metadata() writes, stored under
+# record_version. Since version 2, an option that the text can name but does not had
+# its default value. Older text has no version, and there the value is unknown.
+# Increase the number for any change that an older reader would misread.
 METADATA_VERSION = "2"
-# The keys ImageRequest.metadata() writes, which gemini-imageinfo shows.
+# The keys that ImageRequest.metadata() can write. gemini-imageinfo shows them.
 METADATA_KEYS = (
     "record_version",
     "prompt",
@@ -64,12 +63,10 @@ METADATA_KEYS = (
 
 
 class ImageOptions(TypedDict, total=False):
-    """The options of an ImageRequest other than its prompt, as keyword arguments.
+    """The keyword arguments of ImageRequest, as a type for generate_image().
 
-    They are the keywords of ImageRequest, which documents each one and says
-    what it is when left out, spelt here as a type so that generate_image()
-    can take them too. Each is a field of ImageRequest; inputs and mask are
-    accepted in more forms than their fields store.
+    ImageRequest documents them. inputs and mask accept more types than the
+    fields of the same name store.
     """
 
     model: str
@@ -89,56 +86,48 @@ class ImageOptions(TypedDict, total=False):
 
 @dataclass(frozen=True, init=False)
 class ImageRequest:
-    """Everything one run asks for.
+    """The options of one run.
 
-    Building one checks every option against the model's spec and raises
-    RequestError (a ValueError) on the first problem. That reads nothing from
-    disk and contacts nothing: generate() reads the input files, and raises
-    RequestError for one it cannot use.
+    The constructor checks the options against the model's spec and raises
+    RequestError for the first problem. It does not read any files: generate()
+    does, and raises RequestError for one that it cannot use.
 
-    Everything but the prompt is given by keyword (see ImageOptions).
-
-    Some fields are stored in one form whatever form they were given in:
-    inputs as a tuple with each one classified by its name (an ImageFile,
-    PdfFile, VideoFile or YouTubeVideo), mask as a Path, and model,
-    output_format, image_size and thinking_level in one case ('nb3', 'png',
-    '4K', '1280x720', 'high').
+    Values are normalised: inputs are classified by parse_input(), mask becomes a
+    Path, and names are stored in one case ('nb3', 'png', '4K', 'high').
 
     Attributes:
-        prompt: Text description of the image to generate. Required, except
-            with upscale, which takes none.
-        model: Model alias, a key of MODEL_SPECS, in any case. The spec fields
-            named below say which models accept an option.
-        aspect_ratio: One of spec.aspect_ratios, e.g. '16:9'. Left unset it is
-            '1:1', except for a mask edit or upscale, which keep the input's
-            shape. Not combinable with a custom WIDTHxHEIGHT image_size.
-        inputs: Reference image paths, PDF paths and, with
-            spec.supports_video, video paths or YouTube URLs. Each is
-            classified by its name. Local videos and PDFs are sent inline.
-        number: How many times to send the request; each normally yields one image.
-        temperature: Within TEMPERATURE_RANGE.
-        output_format: One of OUTPUT_FORMATS, in any case, to convert each image to, or None
-            to save it as the model returned it: a JPEG, or a PNG when
-            transparent, with the Content Credentials Google embeds, which a
-            conversion loses. 'png' records these options in the file.
-            'jpeg' cannot hold transparent output.
-        image_size: One of spec.image_sizes, or with
-            spec.supports_custom_dimensions a custom 'WIDTHxHEIGHT' in pixels,
-            each side from CUSTOM_DIMENSION_MIN to CUSTOM_DIMENSION_MAX. In
-            any case.
-        thinking_level: One of spec.thinking_levels, in any case.
+        prompt: Description of the image. Required, except when upscaling, which
+            takes none.
+        model: Model alias, a key of MODEL_SPECS. The spec fields named below say
+            which models support an option.
+        aspect_ratio: One of spec.aspect_ratios, such as '16:9'. The default is
+            '1:1', but mask edits and upscales keep the input's shape. Cannot be
+            combined with custom dimensions.
+        inputs: Paths of reference images, PDFs and videos, or YouTube URLs
+            (videos need spec.supports_video).
+        number: How many times to send the request. Each normally yields one
+            image.
+        temperature: A number within TEMPERATURE_RANGE.
+        output_format: One of OUTPUT_FORMATS, to convert each image to. By
+            default, images are saved as returned (JPEG, or PNG if transparent)
+            and keep Google's Content Credentials, which a conversion loses.
+            'png' also records the options in the file. 'jpeg' cannot be
+            combined with transparent.
+        image_size: One of spec.image_sizes, or 'WIDTHxHEIGHT' in pixels
+            (spec.supports_custom_dimensions), with each side between
+            CUSTOM_DIMENSION_MIN and CUSTOM_DIMENSION_MAX.
+        thinking_level: One of spec.thinking_levels.
         google_search: Ground the image in Google Search (spec.supports_search).
-        transparent: Ask for a transparent background (spec.supports_transparent).
-        svg: Ask for a layered SVG with editable text (spec.supports_svg); each
-            image is saved as an .svg plus a flattened raster preview. Not
-            combinable with google_search or an image_size of '8K'.
-        mask: A binary PNG mask for the first input, the base image
-            (spec.supports_mask); only its white area is edited. It must match
-            the base image's pixel dimensions, and the base image must be
-            opaque. Not combinable with svg.
-        upscale: Enlarge every input to image_size, one of UPSCALE_IMAGE_SIZES,
+        transparent: Request a transparent background (spec.supports_transparent).
+        svg: Request a layered SVG with editable text (spec.supports_svg). It is
+            saved with a raster preview. Cannot be combined with google_search or
+            an image_size of '8K'.
+        mask: Black and white PNG whose white area marks what to edit in the
+            first input (spec.supports_mask). That image must be opaque and have
+            the same pixel dimensions. Cannot be combined with svg.
+        upscale: Enlarge each input to image_size, one of UPSCALE_IMAGE_SIZES,
             without changing its content (spec.supports_upscale). Takes no
-            prompt, aspect_ratio, google_search, svg, transparent or mask, and
+            prompt, aspect_ratio, google_search, transparent, svg or mask, and
             number must be 1.
     """
 
@@ -157,8 +146,7 @@ class ImageRequest:
     mask: Path | None
     upscale: bool
 
-    # Written out, not generated: some options are accepted in more forms
-    # than their fields store, and each is checked as it is taken.
+    # Written by hand because some parameters accept more types than their fields.
     def __init__(
         self,
         prompt: str = "",
@@ -177,7 +165,7 @@ class ImageRequest:
         mask: Path | str | None = None,
         upscale: bool = False,
     ) -> None:
-        # Frozen, so each field is set the way a generated __init__ sets it.
+        # The class is frozen, so set fields the way a generated __init__ does.
         store = partial(object.__setattr__, self)
         store("prompt", _text(prompt, "prompt"))
         store("model", _text(model, "model").lower())
@@ -194,7 +182,7 @@ class ImageRequest:
         store("mask", _optional_path(mask, "mask"))
         store("upscale", _flag(upscale, "upscale"))
 
-        # A message quotes a value as it was given, not as it is stored.
+        # Error messages quote the value as given, not as normalised.
         if self.model not in MODEL_SPECS:
             raise RequestError(f"Unknown model '{model}'. {_choose_from(MODEL_SPECS)}", ("model",))
         if self.output_format is not None and self.output_format not in OUTPUT_FORMATS:
@@ -227,21 +215,20 @@ class ImageRequest:
 
     @property
     def label(self) -> str:
-        """The model as named in error messages."""
+        """The model's name for error messages."""
         return f"'{self.model}' ({self.model_id})"
 
     @property
     def custom_dimensions(self) -> tuple[int, int] | None:
-        """(width, height) if image_size is a custom WIDTHxHEIGHT value, else None."""
+        """(width, height) if image_size is WIDTHxHEIGHT, else None."""
         return custom_dimensions_of(self.image_size or "")
 
     @property
     def effective_aspect_ratio(self) -> str | None:
-        """The aspect ratio to send; None leaves the shape to the API.
+        """The aspect ratio to send, or None to let the API choose.
 
-        That is the case for custom dimensions, which fix the shape
-        themselves, and for a mask edit or upscale that names no ratio and so
-        keeps the shape of its input.
+        None applies to custom dimensions, which already fix the shape, and to mask
+        edits and upscales without a ratio, which keep the input's shape.
         """
         if self.aspect_ratio is not None:
             return self.aspect_ratio
@@ -250,14 +237,14 @@ class ImageRequest:
 
     @property
     def mask_edit(self) -> tuple[Path, Path] | None:
-        """(base image, mask) of a mask edit: the first input and the mask."""
+        """(base image, mask) for a mask edit, else None. The base is the first input."""
         match self.inputs:
             case (ImageFile(base), *_) if self.mask is not None:
                 return base, self.mask
         return None
 
     def metadata(self) -> dict[str, str]:
-        """The options as text, under some of METADATA_KEYS, for embedding in the output."""
+        """Return the options as text to embed in the output, keyed by METADATA_KEYS."""
         optional = {
             "record_version": METADATA_VERSION,
             "prompt": self.prompt or None,
@@ -271,26 +258,26 @@ class ImageRequest:
             "svg_preview": "true" if self.svg else None,
             "mask_edit": "true" if self.mask is not None else None,
             "upscale": "true" if self.upscale else None,
-            # How many, not which: a file's text travels with the image.
+            # Only the number of inputs: their paths should not travel with the image.
             "inputs": str(len(self.inputs)) if self.inputs else None,
         }
         return {key: value for key, value in optional.items() if value is not None}
 
 
 def custom_dimensions_of(image_size: str) -> tuple[int, int] | None:
-    """(width, height) if image_size is a custom WIDTHxHEIGHT value, in any case, else None."""
+    """Return (width, height) if image_size is WIDTHxHEIGHT, else None."""
     match = _CUSTOM_DIMENSIONS.fullmatch(image_size.lower())
     return (int(match[1]), int(match[2])) if match else None
 
 
 def _choose_from(choices: Iterable[str]) -> str:
-    """The closing sentence of a message about a value that is not one of choices."""
+    """Return the sentence that lists the valid choices in an error message."""
     return f"Choose from: {', '.join(choices)}"
 
 
 def _classified(inputs: object) -> tuple[Input, ...]:
-    """inputs as a tuple, whatever iterable it came in, each one classified."""
-    # A lone string is iterable too, as its characters.
+    """Return inputs as a tuple of classified inputs."""
+    # Reject a single string, which would iterate as characters.
     if isinstance(inputs, (str, Path, Input)) or not isinstance(inputs, Iterable):
         raise RequestError(
             "inputs must be a list of paths or URLs, not a single value", ("inputs",)
@@ -313,16 +300,15 @@ def _lower(value: str | None) -> str | None:
 
 
 def _normalised_size(image_size: str | None) -> str | None:
-    """image_size in the form it is stored and sent in: '4K', but '1280x720'."""
+    """Return image_size as stored and sent: '4K' or '1280x720'."""
     if image_size is None:
         return None
     dimensions = custom_dimensions_of(image_size)
     return image_size.upper() if dimensions is None else "{}x{}".format(*dimensions)
 
 
-# The checks below report a wrongly typed option as a RequestError, not as a
-# TypeError from further down. Each takes the value as it was given, typed as
-# object because that is all that is known of it, and the option's name.
+# Type checks for untyped callers. Each returns the value, or raises RequestError
+# with the option's name.
 
 
 def _text(value: object, name: str) -> str:
@@ -331,7 +317,7 @@ def _text(value: object, name: str) -> str:
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as e:
-        # Half of a surrogate pair, as a JSON file can spell one: nothing can send or record it.
+        # A lone surrogate, which JSON can spell but UTF-8 cannot encode.
         raise RequestError(f"{name} holds text that is not valid Unicode", (name,)) from e
     return value
 
@@ -341,7 +327,7 @@ def _optional_text(value: object, name: str) -> str | None:
 
 
 def _whole_number(value: object, name: str) -> int:
-    # bool is an int to isinstance, but True images are a mistake.
+    # bool is a subclass of int.
     if not isinstance(value, int) or isinstance(value, bool):
         raise RequestError(f"{name} must be a whole number", (name,))
     return value
@@ -370,7 +356,7 @@ def _optional_path(value: object, name: str) -> Path | None:
 
 
 def _check_image_size(request: ImageRequest, given: str | None) -> None:
-    """given is the size as it was passed, for the messages to quote."""
+    """Check image_size. given is the original spelling, for error messages."""
     spec, label, image_size = request.spec, request.label, request.image_size
     if image_size is None:
         return
@@ -438,7 +424,7 @@ def _check_svg(request: ImageRequest) -> None:
         return
     if not request.spec.supports_svg:
         raise RequestError(f"SVG output is not supported by {request.label}", ("svg", "model"))
-    # The Gemini API answered HTTP 400 to the pair (verified December 2026).
+    # The Gemini API answered HTTP 400 to this pair (verified December 2026).
     if request.google_search:
         raise RequestError(
             "SVG output cannot be combined with Google Search grounding", ("svg", "google_search")

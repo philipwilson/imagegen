@@ -1,4 +1,4 @@
-"""The modules that hold the rules stay clear of the SDK, the network and each other's files."""
+"""Tests that the modules holding rules do not depend on the SDK or do any I/O."""
 
 import ast
 import subprocess
@@ -10,8 +10,7 @@ import pytest
 import gemini_imagegen
 
 PACKAGE = Path(gemini_imagegen.__file__).parent
-# What each may import from this package, and from outside the standard
-# library: only formats.py, for its encoders, imports anything from outside.
+# What each module may import from this package, and from third parties.
 RULES: dict[str, tuple[set[str], set[str]]] = {
     "errors": ({"result"}, set()),
     "result": (set(), set()),
@@ -21,12 +20,12 @@ RULES: dict[str, tuple[set[str], set[str]]] = {
     "formats": (set(), {"PIL"}),
     "request": ({"errors", "formats", "inputs", "models"}, set()),
 }
-# Reading, writing, the network and printing are for the other modules.
+# Standard library modules for I/O and logging, which these modules may not import.
 OFF_LIMITS = {"logging", "os", "shutil", "tempfile", "socket", "urllib", "http", "subprocess"}
 
 
 def _imports(module):
-    """(this package's modules, other top-level modules) that the module imports."""
+    """Return (modules of this package, other top-level modules) that module imports."""
     own, others = set(), set()
     for node in ast.walk(ast.parse((PACKAGE / f"{module}.py").read_text(encoding="utf-8"))):
         if isinstance(node, ast.ImportFrom) and node.level:

@@ -1,4 +1,4 @@
-"""Authentication precedence, and the failures a client call is expected to raise."""
+"""Tests of create_client() and CLIENT_ERRORS."""
 
 import importlib
 import importlib.util
@@ -15,7 +15,7 @@ from gemini_imagegen.client import API_KEY_VARIABLES, CLIENT_ERRORS
 
 @pytest.fixture(autouse=True)
 def _no_credentials_in_the_environment(monkeypatch):
-    """Each test starts with none of the variables create_client() reads."""
+    """Unset every variable that create_client() reads."""
     for name in (
         *API_KEY_VARIABLES,
         "GOOGLE_GENAI_USE_VERTEXAI",

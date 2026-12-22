@@ -1,4 +1,4 @@
-"""What the command line prints: progress, the summary of a request, and the JSON document."""
+"""What gemini-imagegen prints: progress, request summaries and the JSON document."""
 
 import json
 import logging
@@ -30,58 +30,54 @@ __all__ = [
 
 @dataclass(frozen=True)
 class RunOutcome:
-    """What a run came to, whether it finished, failed or was interrupted."""
+    """The outcome of a run that finished, failed, was interrupted or was not sent."""
 
     run: Run
     result: GenerationResult
-    error: str | None = None  # why it stopped early or was not sent, if so
-    given_up: bool = False  # never started, because of what happened to a run before it
+    error: str | None = None  # why it stopped early or was not sent
+    given_up: bool = False  # never started, because the command stopped first
 
     @property
     def sent(self) -> bool:
-        """Whether the API was asked for anything: see GenerationResult.requests."""
+        """Whether the API was called at least once."""
         return self.result.requests > 0
 
 
 class StandardOutputError(Exception):
-    """Standard output cannot be written to, so there is no one left to run for.
+    """Standard output cannot be written to. This ends the command.
 
-    It ends the command from wherever a line was being printed, and is
-    caught in one place, main(). It has a message unless whatever was
-    reading simply went away, which calls for none.
+    main() catches it. It has no message if the reader of a pipe went away, which
+    is not worth reporting.
     """
 
 
 def require_stdout() -> None:
-    """Raise StandardOutputError if there is no standard output at all.
+    """Raise StandardOutputError if the program was started without a standard output.
 
-    A program started with it closed has none, and print() then prints
-    nothing without a word; asked before anything is sent, since everything
-    this command says of what it saved goes there.
+    print() would then discard everything without an error.
     """
     if sys.stdout is None:
         raise StandardOutputError("Cannot write to standard output: there is none")
 
 
 def write_stdout(line: object) -> None:
-    """Print a line to standard output at once.
+    """Print a line to standard output and flush it.
 
-    At once, so that into a pipe it keeps its place among the warnings, and
-    whatever reads it has it as soon as it is true.
+    This keeps it in order with the warnings, and shows it at once to a program
+    that reads from a pipe.
     """
     try:
         print(line, flush=True)
     except BrokenPipeError as e:
         raise StandardOutputError from e
     except (OSError, ValueError) as e:
-        # A full disk behind a redirection, a stream that is closed, or a
-        # name its encoding cannot spell (both a ValueError): what was asked
-        # for cannot be delivered.
+        # OSError: for example, a full disk. ValueError: the stream is closed, or its
+        # encoding cannot represent the text.
         raise StandardOutputError(f"Cannot write to standard output: {e}") from e
 
 
 class Console(logging.Handler):
-    """Print the library's log records: warnings to stderr, and progress, if wanted, to stdout."""
+    """Prints log records: warnings to stderr and, if wanted, progress to stdout."""
 
     def __init__(self, *, progress: bool) -> None:
         super().__init__()
@@ -96,34 +92,33 @@ class Console(logging.Handler):
 
 @contextmanager
 def library_log_sent_to(handler: logging.Handler) -> Iterator[None]:
-    """Give the library's log records to handler, and to nothing else, while the block runs."""
+    """Send the library's log records to handler, and nowhere else, during the block."""
     logger = logging.getLogger(__package__)
     level, propagate = logger.level, logger.propagate
-    # Printed here and nowhere else: a handler further up would print it again.
     logger.setLevel(logging.INFO)
-    logger.propagate = False
+    logger.propagate = False  # or handlers of parent loggers would print them again
     logger.addHandler(handler)
     try:
         yield
     finally:
         logger.removeHandler(handler)
-        # setLevel, not an assignment: it also forgets what the loggers
-        # below this one worked out while the level was INFO.
+        # Use setLevel(), because assigning logger.level would not clear the levels that
+        # child loggers have cached.
         logger.setLevel(level)
         logger.propagate = propagate
 
 
 def format_count(count: int, noun: str) -> str:
-    """'1 image', '3 images'."""
+    """Return the count and its noun: '1 image', '3 images'."""
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
 def summary(request: ImageRequest) -> str:
-    """What the request asks for, one option per line."""
+    """Return a description of the request, with one option per line."""
     if request.upscale:
         lines = [f"Request: upscale {format_count(len(request.inputs), 'image')}"]
     else:
-        # On one line, however many the prompt has.
+        # Show the prompt on one line, even if it has several.
         prompt = " ".join(request.prompt.split())
         lines = [
             f"Request: {format_count(request.number, 'image')}",
@@ -148,16 +143,16 @@ def summary(request: ImageRequest) -> str:
         lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
     if request.output_format is not None:
         lines.append(f"  Format: {request.output_format.upper()}")
-    # Each by name: with --like they come from a record, and are sent all the same.
+    # List the inputs, because with --like they are not on the command line.
     lines.extend(f"  Input: {location_of(item)}" for item in request.inputs)
     return "\n".join(lines)
 
 
 def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, object]:
-    """What --json prints: every file saved, what each run came to, and the first error if any.
+    """Return the document that --json prints.
 
-    stopped is the error that ended the command, if one did; the runs' own
-    errors came before it.
+    stopped is the error that ended the command, if any. The document's own error
+    is that of the first failed run, or else stopped.
     """
 
     def paths(files: Iterable[Path]) -> list[str]:
@@ -166,7 +161,7 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
     def shown(path: Path | None) -> str | None:
         return None if path is None else str(path)
 
-    # Not the reason a run was given up: that is what an earlier error led to.
+    # Leave out runs that were given up, because something else stopped the command.
     errors = [
         outcome.error for outcome in outcomes if outcome.error is not None and not outcome.given_up
     ]
@@ -217,13 +212,12 @@ def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, o
 
 
 def print_document(outcomes: Sequence[RunOutcome], stopped: str | None) -> None:
-    # In ASCII, so that it can be printed whatever the stream's encoding; the
-    # names in it are the same once it is read.
+    # ASCII, so that it can be printed in any encoding.
     write_stdout(json.dumps(document(outcomes, stopped), indent=2, ensure_ascii=True))
 
 
 def report_failure(outcome: RunOutcome, progress: bool) -> None:
-    """Say on standard error that outcome's run failed, and what it had saved by then."""
+    """Print to standard error that a run failed, and which files it saved."""
     where = f" ({outcome.run.sweep})" if outcome.run.swept else ""
     print(f"Error generating image{where}: {outcome.error}", file=sys.stderr)
     files = outcome.result.files

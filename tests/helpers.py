@@ -1,4 +1,4 @@
-"""Fakes and fixtures shared by the test modules."""
+"""Fakes and helpers shared by the test modules."""
 
 import io
 import struct
@@ -28,7 +28,7 @@ from gemini_imagegen.translation import read_response
 
 
 def png_with_text(path: Path, **text: str) -> Path:
-    """A small PNG saved at path with text in it."""
+    """Save a small PNG with these text entries at path."""
     pnginfo = PngInfo()
     for key, value in text.items():
         pnginfo.add_text(key, value)
@@ -37,9 +37,9 @@ def png_with_text(path: Path, **text: str) -> Path:
 
 
 def text_moved_after_pixels(image: Path, *only: str) -> Path:
-    """The PNG at image with its text after its image data, where an editor may put it.
+    """Move text entries of a PNG after its image data, where an editor may put them.
 
-    All of its text, or only the text under the keys named.
+    Moves the entries with the keys in only, or all entries if there are none.
     """
     data = image.read_bytes()
     chunks, at = [], 8
@@ -65,7 +65,7 @@ def png_bytes(color="red", mode="RGB", size=(4, 4)):
 
 
 def blob_part(data, mime_type="image/png"):
-    """A response part carrying data, as the SDK returns it."""
+    """Return a response part holding data, as the SDK does."""
     return types.Part(inline_data=types.Blob(data=data, mime_type=mime_type))
 
 
@@ -85,12 +85,12 @@ def jpeg_part():
 
 
 def response(*parts):
-    """A generate_content response of one candidate holding parts."""
+    """Return a generate_content response with one candidate holding parts."""
     return response_of(parts)
 
 
 def response_of(*candidates):
-    """A generate_content response of several candidates, each given as its parts."""
+    """Return a generate_content response with several candidates, each a list of parts."""
     return types.GenerateContentResponse(
         candidates=[
             types.Candidate(content=types.Content(parts=list(parts))) for parts in candidates
@@ -99,21 +99,21 @@ def response_of(*candidates):
 
 
 def returned_images(parts):
-    """The images read from a response of one candidate holding parts."""
+    """Return the images that are read from a response holding parts."""
     return read_response(response(*parts)).images
 
 
 def numbered(paths):
-    """The file names without the run's prefix: gemini_<date>_<time>_1.png -> 1.png."""
+    """Return file names without the default run name: gemini_<date>_<time>_1.png -> 1.png."""
     return [path.name.split("_", 3)[3] for path in paths]
 
 
 def fake_client(responses=None, vertexai=False):
-    """Build a fake genai client recording generate_content calls.
+    """Return a fake genai client, and the list that records its generate_content calls.
 
-    responses are returned in order (an exception, or an interrupt, is raised instead); with
-    none given, every call returns one red JPEG, the format every model
-    returns an image in. client.closed counts the calls of close().
+    Each call returns the next of responses, or raises it if it is an exception. By
+    default, every call returns one red JPEG, the format that models return.
+    client.closed counts the calls of close().
     """
     calls = []
     response_iter = iter(responses) if responses is not None else None
@@ -150,7 +150,7 @@ def mask_files(tmp_path, base_size=(8, 8), mask_size=(8, 8), mask_format="PNG", 
 
 
 def refuse_to_create(monkeypatch: Any, ending: str, error: BaseException) -> None:
-    """Make creating a file whose name ends with ending raise error; other files open as usual."""
+    """Make creating any file whose name ends with ending raise error."""
     real_open = Path.open
 
     def open_(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
@@ -162,11 +162,10 @@ def refuse_to_create(monkeypatch: Any, ending: str, error: BaseException) -> Non
 
 
 class RunFiles:
-    """What a run writes, for a test: a name reserved in directory, and the writer under it.
+    """A name reserved in directory and the OutputFiles for it, set up as prepared() does.
 
-    Takes what prepared() works out for a run. started stands for when the
-    run began, for the name of one that is given none. Closing it gives up
-    the name, as the end of a prepared() block does.
+    started is the time used for the default name. close() releases the name, as
+    leaving a prepared() block does.
     """
 
     def __init__(
@@ -206,7 +205,7 @@ class RunFiles:
         self._stack.close()
 
     def save_images(self, returned: Iterable[ReturnedImage]) -> None:
-        """Save the images one response returned, as a run does: put in order, then written."""
+        """Group and save the images of one response, as a run does."""
         groups = group_images(returned)
         self.responses.append(ResponseImages(len(groups), len(groups)))
         self.writer.save_groups(groups, self.responses[-1])
@@ -221,7 +220,7 @@ class RunFiles:
 
 
 def save_with_sidecar(image: Path, request: ImageRequest, data: bytes | None = None) -> Path:
-    """Write an image at this path and the sidecar a run would have written for it."""
+    """Write an image to this path, with the sidecar that a run would write for it."""
     data = png_bytes() if data is None else data
     image.write_bytes(data)
     entry = image_entry(name=image.name, data=data, position=1, returned=1)

@@ -1,17 +1,16 @@
-"""Command-line interface for Gemini image generation.
+"""The gemini-imagegen command.
 
-Exit status: 0 if every request was answered and at least one file was saved,
-1 if a request failed, a run was not sent or nothing was saved, 2 for a command that could not be
-run as written (a mistake on the command line or in the config file, an
-unusable input file or an output directory that cannot be written to), 130 if
-interrupted.
+Exit status:
+    0    every request was answered, and at least one file was saved
+    1    a request failed, a run was not sent, or nothing was saved
+    2    the command could not be run as written: a mistake on the command line
+         or in the config file, an unusable input file, or an output directory
+         that cannot be written to
+    130  interrupted
 
-Standard output carries the progress of the run, or with --quiet only the
-path of each file as it is saved, or with --json one JSON document; warnings
-and errors always go to standard error.
-
-Where an option gets its value, and the requests a command makes, are for
-settings.py.
+Progress goes to standard output. With --quiet, only the path of each saved file
+does, and with --json, a single JSON document. Warnings and errors always go to
+standard error.
 """
 
 import argparse
@@ -47,29 +46,28 @@ from .reporting import (
 from .result import GenerationResult
 from .settings import Plan, Run, load_plan
 
-if TYPE_CHECKING:  # the module loads the SDK, which a command that sends nothing leaves alone
+if TYPE_CHECKING:  # importing it loads the SDK, which --help does without
     from .execution import PreparedRun
 
 __all__ = ["build_parser", "main"]
 
 EXIT_FAILED = 1
-EXIT_USAGE = 2  # what argparse itself exits with
+EXIT_USAGE = 2  # the same as argparse
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
-# Given as the prompt, it stands for standard input, as it does for a file elsewhere.
+# The prompt argument that stands for standard input.
 _STDIN = "-"
-# Why a run was not sent: one before it could not write its files, or the user stopped the command.
+# Reasons why a run was not sent.
 _CANNOT_WRITE = "an earlier run could not write to the output directory"
 _INTERRUPTED_BEFORE = "the command was interrupted before it"
-# Set to one of these, python-dotenv's own switch keeps the file from being read.
+# The variable that makes python-dotenv ignore .env files, and the values that do so.
 _DOTENV_DISABLED = ("PYTHON_DOTENV_DISABLED", ("1", "true", "t", "yes", "y"))
 
 
 def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -> str | None:
-    """The prompt from the command line, standard input or --prompt-file; None if none was given.
+    """Return the prompt from the command line, standard input or --prompt-file, if any.
 
-    Raises UsageError if the place named cannot supply one. Whether the run
-    needs a prompt, and whether an empty one will do, is for ImageRequest to
-    say.
+    Raises UsageError if the source is empty or cannot be read. ImageRequest checks
+    whether a prompt is needed.
     """
     prompt: str | None = given.get("prompt")
     file: Path | None = given.get("prompt_file")
@@ -93,12 +91,12 @@ def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -
 
 
 def _load_api_key_file() -> None:
-    """Take an API key from a .env file in the working directory, or the nearest one above it.
+    """Load an API key from a .env file in the working directory or the nearest one above.
 
-    Only the variables that hold a key, and only those the environment does
-    not set already. Raises RequestError if the file cannot be read.
+    Only sets variables that hold an API key and are not set already. Raises
+    RequestError if the file cannot be read.
     """
-    # Imported here, so that a command that sends nothing does not load the SDK.
+    # Imported here because it loads the SDK, which --help does without.
     from .client import API_KEY_VARIABLES  # noqa: PLC0415
 
     variable, on = _DOTENV_DISABLED
@@ -112,26 +110,25 @@ def _load_api_key_file() -> None:
     except (OSError, UnicodeDecodeError) as e:
         raise RequestError(f"Cannot read {path}: {e}") from e
     for name, value in found.items():
-        # An API key and nothing else: the file is found in whatever directory
-        # the command runs in, which may be someone else's checkout, so it is
-        # not trusted to say where requests are sent or which credential file
-        # is loaded. One the environment sets is not looked at: it would not be used.
+        # Load only API keys. The file may come from someone else's checkout, so it
+        # must not decide where requests are sent or which credentials are used. A
+        # variable that is already set is skipped, even if the file's value is bad.
         if name in API_KEY_VARIABLES and value and name not in os.environ:
-            if "\0" in value:  # which the environment cannot hold; the key itself is not shown
+            if "\0" in value:  # invalid in the environment; do not show the key
                 raise RequestError(f"Cannot use {name} from {path}: it has a null character in it")
             os.environ[name] = value
 
 
 def _not_sent(runs: Sequence[Run], why: str) -> list[RunOutcome]:
-    """The outcomes of runs that were given up before anything was asked of the API."""
+    """Return the outcomes of runs that were never started, with the reason."""
     return [RunOutcome(run, GenerationResult(), why, given_up=True) for run in runs]
 
 
 def _print_path_in(output_dir: Path | str) -> Callable[[Path], None]:
-    """What --quiet does with each saved file: print it as the directory was given.
+    """Return the on_saved callback for --quiet, which prints each path.
 
-    The library says where the file is in full; the command line shows it
-    under the directory as it was written, as its other lines do.
+    on_saved gets absolute paths. This prints them under output_dir as given, like
+    the rest of the command's output.
     """
     return lambda path: write_stdout(Path(output_dir) / path.name)
 
@@ -149,8 +146,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _discard_standard_output() -> None:
-    """Point standard output at nothing, so that flushing it as the program exits cannot fail."""
-    # ValueError: it is closed, or no real file. AttributeError: a stand-in with no descriptor.
+    """Redirect standard output to os.devnull, so that flushing it at exit cannot fail."""
+    # ValueError: it is closed or not a real file. AttributeError: it has no descriptor.
     with suppress(OSError, ValueError, AttributeError):
         nowhere = os.open(os.devnull, os.O_WRONLY)
         try:
@@ -165,13 +162,13 @@ def _run(arguments: Sequence[str]) -> int:
         given = vars(parser.parse_args(arguments))
         prompt = _resolve_prompt(parser, given)
     except UsageError as e:
-        # Not parsed, so --json is looked for as it is written in full.
+        # There are no parsed arguments, so look for --json itself.
         if "--json" in arguments:
             print_document([], str(e))
         parser.print_usage(sys.stderr)
         print(f"{parser.prog}: error: {e}", file=sys.stderr)
         return EXIT_USAGE
-    except KeyboardInterrupt:  # while the prompt was being read
+    except KeyboardInterrupt:  # while reading the prompt
         print("\nInterrupted.", file=sys.stderr)
         if "--json" in arguments:
             print_document([], "Interrupted")
@@ -183,7 +180,7 @@ def _run(arguments: Sequence[str]) -> int:
     quiet: bool = given.get("quiet", False)
     progress = not (as_json or quiet)
 
-    # Imported here, so that a command that sends nothing does not load the SDK.
+    # Imported here because it loads the SDK, which --help does without.
     from .execution import prepared  # noqa: PLC0415
 
     require_stdout()
@@ -195,25 +192,25 @@ def _run(arguments: Sequence[str]) -> int:
         for notice in plan.notices:
             print(notice, file=sys.stderr)
         if len(plan.runs) > 1 and progress:
-            # How much is about to be asked for, before any of it is.
+            # Show how much will be requested before sending any of it.
             requests = sum(run.request.number for run in plan.runs)
             write_stdout(f"Sweep: {len(plan.runs)} runs, {format_count(requests, 'request')}")
         with ExitStack() as stack:
             stack.enter_context(library_log_sent_to(Console(progress=progress)))
-            # Every run is made ready before the first is sent: see prepared().
+            # This prepares every run before the first is sent.
             ready = stack.enter_context(
                 prepared(
                     [(run.request, run.name) for run in plan.runs],
                     plan.output_dir,
                     sidecar=plan.sidecar,
-                    # The paths are what --quiet is for: one that cannot be printed ends
-                    # the run, as whatever this function raises does.
+                    # With --quiet, a path that cannot be printed ends the run,
+                    # because prepared() does not catch what on_saved raises.
                     on_saved=_print_path_in(plan.output_dir) if quiet else None,
                 )
             )
             _send_each(plan.runs, ready, outcomes, progress=progress)
     except ImagegenError as e:
-        # Nothing a later run could do better: a mistake in the command, or no credentials.
+        # A mistake in the command, or missing credentials. No run was sent.
         if as_json:
             print_document(outcomes, str(e))
         print(f"Error: {e}", file=sys.stderr)
@@ -221,7 +218,7 @@ def _run(arguments: Sequence[str]) -> int:
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         if plan is not None:
-            # Each run has an outcome, in order, so the ones without are the rest.
+            # outcomes are in the order of the runs, so the rest were not sent.
             outcomes.extend(_not_sent(plan.runs[len(outcomes) :], _INTERRUPTED_BEFORE))
         if as_json:
             print_document(outcomes, "Interrupted")
@@ -239,17 +236,15 @@ def _send_each(
     *,
     progress: bool,
 ) -> None:
-    """Send the runs in order, adding what became of each to outcomes as it is known.
+    """Send the runs in order, and append the outcome of each to outcomes.
 
-    outcomes is the caller's, so that it has them whatever ends this. What
-    ends it, and what does not:
+    outcomes belongs to the caller, so that it is available however this ends:
 
-    - The API refuses a run, after any retries: the failure is its outcome,
-      and the next run is sent. It may fare better.
-    - A file cannot be written: the runs after it are not sent, and say so.
-      They write to the same place, and would be paid for all the same.
-    - An interrupt: the run's outcome is what it had come to, and the
-      interrupt is raised again. The runs after it have no outcome yet.
+    - If a run fails after any retries, the next run is still sent.
+    - If a file cannot be written, the remaining runs are recorded as not sent. They
+      use the same directory, and would be charged for.
+    - If the user interrupts, the current run's outcome is recorded and the
+      interrupt is raised again. The remaining runs have no outcome.
     """
     for number, (run, prepared_run) in enumerate(zip(runs, ready, strict=True), start=1):
         if progress:
@@ -265,7 +260,7 @@ def _send_each(
         except GenerationInterrupted as e:
             outcomes.append(RunOutcome(run, e.result, "Interrupted"))
             raise
-        # Kept before it is reported: a stop during the report does not lose it.
+        # Record it before reporting it, which an interrupt could cut short.
         outcomes.append(outcome)
         if outcome.error is not None:
             report_failure(outcome, progress)
@@ -281,10 +276,9 @@ def _send_each(
 
 
 def _status(outcomes: Sequence[RunOutcome], *, progress: bool) -> int:
-    """The exit status of a command that ran to its end, with the line that explains it.
+    """Return the exit status once the runs are sent, and print why if it is not 0.
 
-    A run that failed makes it EXIT_FAILED, and so does a command that
-    saved nothing; one that was given up counts as neither sent nor failed.
+    Runs that were given up are not counted as failed.
     """
     given_up = sum(outcome.given_up for outcome in outcomes)
     failed = sum(outcome.error is not None for outcome in outcomes) - given_up

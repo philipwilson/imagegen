@@ -2,6 +2,7 @@
 
 import io
 import os
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
@@ -12,7 +13,6 @@ from PIL import Image, ImageCms
 from PIL.JpegImagePlugin import JpegImageFile
 
 from gemini_imagegen import UnsavedImage, formats, reservation
-from gemini_imagegen.output import WriteError
 from gemini_imagegen.record_files import read_record
 from gemini_imagegen.records import RECORD_FORMAT, RecordedFile, RecordedImage
 from tests.helpers import (
@@ -288,14 +288,13 @@ def test_a_png_from_the_model_is_rewritten_to_hold_the_record(tmp_path):
     assert saved(files)[0].read_bytes() != part.inline_data.data
 
 
-def test_svg_and_its_preview_share_a_number(tmp_path, caplog):
+def test_svg_and_its_preview_share_a_number(tmp_path):
     files = RunFiles(tmp_path, "png")
     # Real responses start with parts that hold only a signature.
     files.save_images(returned_images([types.Part(), svg_part(), image_part()]))
     files.save_images(returned_images([svg_part(), image_part()]))
     assert numbered(saved(files)) == ["1.svg", "1.png", "2.svg", "2.png"]
     assert saved(files)[0].read_bytes().startswith(b"<?xml")
-    assert caplog.text.count("(SVG preview)") == 2
 
 
 @pytest.mark.parametrize("preview", [jpeg_part, image_part])
@@ -332,24 +331,15 @@ def test_unreadable_svg_preview_does_not_take_a_number(tmp_path, caplog):
     ]
 
 
-@pytest.mark.parametrize(
-    ("ending", "error", "reason"),
-    [
-        (".png", OSError(28, "No space left on device"), "it could not be written (No space left"),
-        (".png", KeyboardInterrupt(), "the run stopped before it was saved"),
-        (".json", OSError(28, "No space left on device"), "the run stopped before it was saved"),
-    ],
-)
-def test_an_svg_says_why_its_preview_was_not_saved(tmp_path, monkeypatch, ending, error, reason):
-    files = RunFiles(tmp_path, "png", sidecar=True)
-    refuse_to_create(monkeypatch, ending, error)
-    with pytest.raises(type(error)):
-        files.save_images(returned_images([svg_part(), image_part()]))
+def test_an_svg_says_why_its_preview_was_not_saved(tmp_path, monkeypatch):
+    files = RunFiles(tmp_path, "png", name="logo", sidecar=True)
+    refuse_to_create(monkeypatch, ".png", OSError(28, "No space left on device"))
+    files.save_images(returned_images([svg_part(), image_part()]))
     (drawing,) = files.images
-    assert drawing.preview is None
-    assert drawing.no_preview_reason is not None
-    assert drawing.no_preview_reason.startswith(reason)
+    assert (drawing.path.name, drawing.preview) == ("logo_1.svg", None)
+    assert drawing.no_preview_reason == "it could not be written (No space left on device)"
     assert files.unsaved == ()
+    assert str(files.failure) == f"Cannot write {tmp_path / 'logo_1.png'}: No space left on device"
 
 
 def test_a_raster_after_an_unreadable_preview_is_an_image_of_its_own(tmp_path, caplog):
@@ -372,11 +362,11 @@ def test_images_are_every_image_saved_so_far(tmp_path):
     assert [image.position for image in files.images] == [1, 2, 1]
 
 
-def test_each_image_file_is_announced_as_it_is_saved(tmp_path):
-    announced: list[Path] = []
-    files = RunFiles(tmp_path, None, name="tabby", sidecar=True, on_saved=announced.append)
+def test_the_writer_knows_every_image_file_it_wrote(tmp_path):
+    files = RunFiles(tmp_path, None, name="tabby", sidecar=True)
     files.save_images(returned_images([jpeg_part(), svg_part(), image_part()]))
-    assert [path.name for path in announced] == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
+    names = [path.name for path in files.writer.written]
+    assert names == ["tabby_1.jpg", "tabby_2.svg", "tabby_2.png"]
 
 
 def test_thoughts_and_text_are_not_saved(tmp_path):
@@ -443,10 +433,10 @@ def test_each_image_names_its_preview_and_its_sidecar(tmp_path):
 def test_an_image_whose_sidecar_could_not_be_written_names_none(tmp_path):
     files = RunFiles(tmp_path, None, name="tabby", sidecar=True)
     (tmp_path / "tabby_1.json").mkdir()
-    with pytest.raises(WriteError, match="File exists"):
-        files.save_images(returned_images([jpeg_part()]))
+    files.save_images(returned_images([jpeg_part()]))
     (image,) = files.images
     assert (image.path, image.sidecar) == (tmp_path / "tabby_1.jpg", None)
+    assert str(files.failure) == f"Cannot write {tmp_path / 'tabby_1.json'}: File exists"
 
 
 def test_no_sidecar_is_written_unless_it_is_asked_for(tmp_path):
@@ -514,12 +504,13 @@ def test_a_file_that_appears_under_the_runs_name_is_not_overwritten(tmp_path):
     files.save_images(returned_images([image_part()]))
     intruder = tmp_path / "gemini_20261219_213550_2.png"
     intruder.write_bytes(b"someone else's")
-    # The run owns the name, so something else wrote this file. The run fails instead of
-    # overwriting the file or changing its own name.
-    with pytest.raises(WriteError, match="File exists"):
-        files.save_images(returned_images([image_part()]))
+    # The run owns the name, so something else wrote this file. The image is not saved,
+    # rather than overwriting the file or taking another name.
+    files.save_images(returned_images([image_part()]))
+    assert "File exists" in str(files.failure)
     assert intruder.read_bytes() == b"someone else's"
     assert [p.name for p in saved(files)] == ["gemini_20261219_213550_1.png"]
+    assert [image.position for image in files.unsaved] == [1]
 
 
 def test_the_directory_is_created_and_checked_when_the_files_are_set_up(tmp_path):
@@ -551,8 +542,12 @@ def test_a_file_that_is_not_written_in_full_is_not_left_behind(tmp_path, monkeyp
         return opened
 
     monkeypatch.setattr(Path, "open", open_a_file_that_fills_the_disk)
-    with pytest.raises(type(failure), match="No space left"):
+    if isinstance(failure, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            files.save_images(returned_images([jpeg_part()]))
+    else:
         files.save_images(returned_images([jpeg_part()]))
+        assert "No space left" in str(files.failure)
     assert files.images == ()
     assert left_in(tmp_path) == []
 
@@ -584,16 +579,16 @@ def test_a_file_that_fails_as_it_is_closed_is_not_left_behind(tmp_path, monkeypa
 
     monkeypatch.setattr(Path, "open", open_)
     files = RunFiles(tmp_path, None, name="tabby", sidecar=True)
-    with pytest.raises(OSError, match="File too large"):
-        files.save_images(returned_images([jpeg_part()]))
+    files.save_images(returned_images([jpeg_part()]))
+    assert "File too large" in str(files.failure)
     assert all(not name.endswith(ending) for name in left_in(tmp_path))
 
 
 def test_a_file_in_the_way_is_not_removed(tmp_path):
     files = RunFiles(tmp_path, None, name="tabby")
     (tmp_path / "tabby_1.jpg").write_bytes(b"someone else's")
-    with pytest.raises(WriteError, match="File exists"):
-        files.save_images(returned_images([jpeg_part()]))
+    files.save_images(returned_images([jpeg_part()]))
+    assert "File exists" in str(files.failure)
     assert (tmp_path / "tabby_1.jpg").read_bytes() == b"someone else's"
 
 
@@ -696,27 +691,6 @@ def test_an_image_that_is_not_converted_keeps_its_orientation_data(tmp_path):
     assert saved(files)[0].read_bytes() == on_its_side_jpeg()
 
 
-def test_an_image_is_announced_once_its_sidecar_is_there(tmp_path):
-    seen: list[bool] = []
-
-    def look(path: Path) -> None:
-        seen.append(path.with_suffix(".json").exists())
-
-    files = RunFiles(tmp_path, None, name="tabby", sidecar=True, on_saved=look)
-    files.save_images(returned_images([jpeg_part(), svg_part(), image_part()]))
-    assert seen == [True, True, True]
-
-
-def test_an_image_whose_sidecar_could_not_be_written_is_not_announced(tmp_path):
-    announced: list[Path] = []
-    files = RunFiles(tmp_path, None, name="tabby", sidecar=True, on_saved=announced.append)
-    (tmp_path / "tabby_1.json").mkdir()
-    with pytest.raises(WriteError, match="File exists"):
-        files.save_images(returned_images([jpeg_part()]))
-    assert announced == []
-    assert [image.path for image in files.images] == [tmp_path / "tabby_1.jpg"]
-
-
 def test_a_claim_is_given_up_if_the_directory_cannot_be_looked_through(tmp_path, monkeypatch):
     claimed: list[str] = []
 
@@ -731,14 +705,6 @@ def test_a_claim_is_given_up_if_the_directory_cannot_be_looked_through(tmp_path,
     # The claim existed while the directory was listed, and is gone now.
     assert claimed == [".tabby.claimed"]
     assert list(tmp_path.iterdir()) == []
-
-
-def test_closing_twice_does_not_give_up_another_runs_claim(tmp_path):
-    first = RunFiles(tmp_path, None, name="tabby")
-    first.close()
-    with RunFiles(tmp_path, None, name="tabby"):
-        first.close()
-        assert [path.name for path in tmp_path.iterdir()] == [".tabby.claimed"]
 
 
 def test_a_name_must_leave_room_for_the_last_image_expected(tmp_path):
@@ -774,8 +740,8 @@ def test_names_that_are_taken_cost_no_listing_of_the_directory_each(tmp_path, mo
     with RunFiles(tmp_path, None, name="tabby") as files:
         files.save_images(returned_images([jpeg_part()]))
     assert saved(files) == (tmp_path / "tabby-40_1.jpg",)
-    # One listing under the first claim, one of all names, and one under the last claim.
-    assert len(listings) == 3
+    # One after the first claim, which shows every name that is taken, and one after the last.
+    assert len(listings) == 2
 
 
 def test_a_free_name_costs_one_listing_of_the_directory(tmp_path, monkeypatch):
@@ -793,12 +759,34 @@ def test_a_free_name_costs_one_listing_of_the_directory(tmp_path, monkeypatch):
 
 
 def test_a_file_that_appears_as_a_name_is_claimed_still_costs_the_name(tmp_path, monkeypatch):
-    (tmp_path / "tabby_1.jpg").touch()
-    # Simulate a file that was written after the directory was first listed.
-    monkeypatch.setattr(reservation, "_names_with_files", lambda _directory: set())
+    # Another run saves a file and gives up its claim just before this run claims the name.
+    claim = reservation.Reservation.claim
+
+    def late(self: reservation.Reservation) -> None:
+        (tmp_path / "tabby_1.jpg").touch()
+        claim(self)
+
+    monkeypatch.setattr(reservation.Reservation, "claim", late)
     with RunFiles(tmp_path, None, name="tabby") as files:
         files.save_images(returned_images([jpeg_part()]))
     assert saved(files) == (tmp_path / "tabby-2_1.jpg",)
+
+
+def test_many_names_are_claimed_with_one_listing_of_the_directory(tmp_path, monkeypatch):
+    listings = []
+    iterdir = Path.iterdir
+
+    def counted(self: Path) -> object:
+        listings.append(self)
+        return iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", counted)
+    with ExitStack() as stack:
+        wanted = [(f"boat_{number}", "_1.json") for number in range(20)]
+        claimed = reservation.reserve(stack, tmp_path, [*wanted, ("BOAT_3", "_1.json")])
+        assert [claim.name for claim in claimed[-2:]] == ["boat_19", "BOAT_3-2"]
+    assert len(listings) == 1
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_file_is_named_for_what_it_holds_not_what_it_is_called(tmp_path):
@@ -875,14 +863,6 @@ def test_an_image_that_was_read_and_cannot_be_encoded_is_saved_as_it_came(
     assert files.unsaved == ()
 
 
-def test_nothing_is_written_once_the_files_are_closed(tmp_path):
-    files = RunFiles(tmp_path, None, name="tabby")
-    files.close()
-    with pytest.raises(RuntimeError, match="given up"):
-        files.save_images(returned_images([jpeg_part()]))
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_a_write_that_fails_is_reported_though_its_file_cannot_be_removed(tmp_path, monkeypatch):
     class Full(io.BytesIO):
         def write(self, _data: object) -> int:
@@ -892,9 +872,8 @@ def test_a_write_that_fails_is_reported_though_its_file_cannot_be_removed(tmp_pa
     files = RunFiles(Path("out"), None, name="tabby")
     monkeypatch.setattr(Path, "open", lambda _self, *_args, **_kwargs: Full())
     monkeypatch.setattr(Path, "unlink", Mock(side_effect=PermissionError("locked")))
-    with pytest.raises(WriteError, match="No space left on device") as exc:
-        files.save_images(returned_images([jpeg_part()]))
-    assert exc.value.filename == "out/tabby_1.jpg"
+    files.save_images(returned_images([jpeg_part()]))
+    assert str(files.failure) == "Cannot write out/tabby_1.jpg: No space left on device"
 
 
 @pytest.mark.parametrize(
@@ -979,17 +958,6 @@ def test_a_raster_after_an_svg_is_its_preview_whatever_it_is_called(tmp_path):
     files.save_images(returned_images([svg_part(), blob_part(png_bytes(), "image/svg+xml")]))
     assert numbered(saved(files)) == ["1.svg", "1.png"]
     assert len(list(tmp_path.glob("*.json"))) == 1
-
-
-def test_what_on_saved_raises_is_for_whoever_passed_it(tmp_path):
-    def told(_path: Path) -> None:
-        raise LookupError("nowhere to say so")
-
-    files = RunFiles(tmp_path, None, name="tabby", on_saved=told)
-    with pytest.raises(LookupError):
-        files.save_images(returned_images([jpeg_part(), jpeg_part()]))
-    assert [image.path.name for image in files.images] == ["tabby_1.jpg"]
-    assert [image.position for image in files.unsaved] == [2]
 
 
 @pytest.mark.parametrize("encoding", ["x-bad-encoding", "shift_jis"])

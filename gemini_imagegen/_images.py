@@ -1,17 +1,25 @@
 """Pillow helpers shared by the modules that read and write images."""
 
+import io
 import struct
 
 from PIL import Image, ImageMath, ImageOps
 
-__all__ = ["UNREADABLE_IMAGE", "in_eight_bits", "in_png_mode", "upright"]
+__all__ = [
+    "EXIF_ORIENTATION",
+    "UNREADABLE_IMAGE",
+    "in_eight_bits",
+    "in_png_mode",
+    "open_image",
+    "upright",
+]
 
 # Modes a PNG can hold. Images in any other mode are converted first. Pillow 13 no
 # longer writes mode I to a PNG.
 _PNG_MODES = frozenset({"1", "L", "LA", "I;16", "P", "RGB", "RGBA"})
 
 # EXIF tag for the display orientation; 1 means as stored.
-_EXIF_ORIENTATION = 0x0112
+EXIF_ORIENTATION = 0x0112
 
 # What Pillow raises for data it cannot open or decode. Its decoders do not
 # limit themselves to OSError: a broken PNG chunk raises SyntaxError, and a bad
@@ -30,9 +38,21 @@ UNREADABLE_IMAGE = (
 )
 
 
+def open_image(data: bytes) -> Image.Image:
+    """Open data as an image. Raises one of UNREADABLE_IMAGE if Pillow cannot.
+
+    Pillow keeps a PNG's text entries among its properties. One that is called
+    transparency would be taken for a colour, so it is dropped.
+    """
+    image = Image.open(io.BytesIO(data))
+    if isinstance(image.info.get("transparency"), str):
+        del image.info["transparency"]
+    return image
+
+
 def upright(image: Image.Image) -> Image.Image:
     """Return image rotated as its EXIF orientation says, or image itself if upright."""
-    if image.getexif().get(_EXIF_ORIENTATION, 1) == 1:
+    if image.getexif().get(EXIF_ORIENTATION, 1) == 1:
         return image
     return ImageOps.exif_transpose(image) or image  # older Pillow versions' type hints allow None
 
@@ -76,7 +96,7 @@ def in_eight_bits(image: Image.Image) -> Image.Image:
     # Adding a half rounds to the nearest value.
     grey = deep.point(lambda value: value * (1 / 257) + 0.5).convert("L")
     marked = grey.info.pop("transparency", None)
-    if isinstance(marked, int):  # it is text if the PNG has a text entry of that name
+    if isinstance(marked, int):
         opaque = ImageMath.lambda_eval(
             lambda images: images["convert"]((images["deep"] != marked) * 255, "L"), deep=deep
         )

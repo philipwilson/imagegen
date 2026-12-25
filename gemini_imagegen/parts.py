@@ -1,24 +1,29 @@
-"""Reads the input files and converts them to request parts."""
+"""Reads the input files of requests, and prepares them for sending."""
 
 import io
-from collections.abc import Callable, Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from enum import Enum
 from pathlib import Path
 from typing import cast
 
-from google.genai import types
 from PIL import Image, UnidentifiedImageError
 
-from ._images import UNREADABLE_IMAGE, in_eight_bits, in_png_mode, upright
+from ._images import (
+    EXIF_ORIENTATION,
+    UNREADABLE_IMAGE,
+    in_eight_bits,
+    in_png_mode,
+    open_image,
+    upright,
+)
 from .errors import RequestError
 from .formats import format_holding
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
+from .request import ImageRequest
 
-__all__ = ["Reader", "input_part", "mask_edit_parts", "reading_once"]
-
-# Returns a file's bytes. The second argument describes the file in the RequestError
-# raised if it cannot be read.
-Reader = Callable[[Path, str], bytes]
+__all__ = ["InputPart", "Role", "read_inputs"]
 
 _YOUTUBE_MIME_TYPE = "video/mp4"
 _PDF_MIME_TYPE = "application/pdf"
@@ -41,8 +46,7 @@ _HEIF_MIME_TYPES = {
     b"mif1": "image/heif",
     b"msf1": "image/heif",
 }
-# The EXIF orientation tag, and its values that swap width and height.
-_EXIF_ORIENTATION = 0x0112
+# The values of the EXIF orientation that swap width and height.
 _ORIENTATIONS_ON_THE_SIDE = frozenset({5, 6, 7, 8})
 # The brightest value, of 255, that does not count as white in a mask. The API refuses a
 # mask without white, and reads 16-bit masks: it refused one that was 1000 of 65535
@@ -54,85 +58,121 @@ _ACCEPTED_INPUTS = (
 )
 
 
-def reading_once() -> Reader:
-    """Return a reader that reads each file only once.
+class Role(Enum):
+    """What an image is for in a mask edit."""
 
-    Requests that share it send the same bytes for a file, however they use it.
+    BASE = "base"
+    MASK = "mask"
+
+
+@dataclass(frozen=True)
+class InputPart:
+    """An input as it is sent: either data, or the uri of a video that is not a file.
+
+    role is None unless the part belongs to a mask edit.
     """
-    held: dict[Path, bytes] = {}
 
-    def read(path: Path, noun: str) -> bytes:
-        if path not in held:
-            held[path] = _read(path, noun)
-        return held[path]
-
-    return read
+    mime_type: str
+    data: bytes | None = None
+    uri: str | None = None
+    role: Role | None = None
 
 
-def input_part(item: Input, read: Reader | None = None) -> types.Part:
-    """Return item as a request part. Raises RequestError if it cannot be used.
+def read_inputs(requests: Iterable[ImageRequest]) -> list[tuple[InputPart, ...]]:
+    """Return the parts of each request, in the order they are sent.
 
-    read defaults to reading the file directly.
+    A file is read only once, so every request that uses it sends the same bytes.
+
+    Raises RequestError if a file cannot be used, or if the images of a mask edit
+    break a rule that the API enforces: the base image must be opaque, and the mask
+    must be a PNG with the same pixel dimensions and some white in it. Pillow cannot
+    read a HEIC or HEIF base image, so the API has to check its opacity and size.
     """
-    read = read or _read
-    match item:
-        case YouTubeVideo(url):
-            file_data = types.FileData(file_uri=url, mime_type=_YOUTUBE_MIME_TYPE)
-            return types.Part(file_data=file_data)
-        case ImageFile(path):
-            data, mime_type = _sent_image(path, read)
-        case PdfFile(path):
-            data, mime_type = read(path, "PDF"), _PDF_MIME_TYPE
-        case VideoFile(path, mime_type):
-            data = read(path, "video")
-    return types.Part(inline_data=types.Blob(data=data, mime_type=mime_type))
+    files = _Files()
+    return [tuple(_parts_of(request, files)) for request in requests]
 
 
-def mask_edit_parts(
-    base_path: Path, mask_path: Path, read: Reader | None = None
-) -> tuple[types.Part, types.Part]:
-    """Return the base image and mask of a mask edit, each labelled with its role.
-
-    Raises RequestError if the pair breaks a rule that the API enforces: the base
-    image must be opaque, and the mask must be a PNG with the same pixel
-    dimensions and some white in it. Pillow cannot read a HEIC or HEIF base
-    image, so the API has to check its opacity and size. read is as for
-    input_part().
-    """
-    read = read or _read
-    base, base_size = _base_image_part(base_path, read)
-    return base, _mask_part(mask_path, base_size, read)
+def _parts_of(request: ImageRequest, files: "_Files") -> Iterator[InputPart]:
+    inputs = request.inputs
+    if request.mask_edit is not None:
+        base, mask = request.mask_edit
+        yield from files.mask_edit(base, mask)
+        inputs = inputs[1:]
+    for item in inputs:
+        yield files.part(item)
 
 
-def _base_image_part(path: Path, read: Reader) -> tuple[types.Part, tuple[int, int] | None]:
-    """Return the base image as a part, with its displayed size.
+class _Files:
+    """Reads files, and keeps what it has read and prepared."""
+
+    def __init__(self) -> None:
+        self._bytes: dict[Path, bytes] = {}
+        self._parts: dict[Input, InputPart] = {}
+        self._mask_edits: dict[tuple[Path, Path], tuple[InputPart, InputPart]] = {}
+
+    def part(self, item: Input) -> InputPart:
+        if item not in self._parts:
+            self._parts[item] = self._prepared(item)
+        return self._parts[item]
+
+    def mask_edit(self, base: Path, mask: Path) -> tuple[InputPart, InputPart]:
+        """Return the base image and the mask of a mask edit."""
+        if (base, mask) not in self._mask_edits:
+            edited = replace(self.part(ImageFile(base)), role=Role.BASE)
+            size = _checked_base_size(edited, base)
+            data = self._read(mask, "mask")
+            _check_mask(data, mask, size)
+            self._mask_edits[base, mask] = edited, InputPart("image/png", data, role=Role.MASK)
+        return self._mask_edits[base, mask]
+
+    def _prepared(self, item: Input) -> InputPart:
+        match item:
+            case YouTubeVideo(url):
+                return InputPart(_YOUTUBE_MIME_TYPE, uri=url)
+            case PdfFile(path):
+                return InputPart(_PDF_MIME_TYPE, self._read(path, "PDF"))
+            case VideoFile(path, mime_type):
+                return InputPart(mime_type, self._read(path, "video"))
+            case ImageFile(path):
+                return _image_part(self._read(path, "image"), path)
+
+    def _read(self, path: Path, noun: str) -> bytes:
+        """Return the file's bytes. noun describes the file in the error if that fails."""
+        if path not in self._bytes:
+            self._bytes[path] = _read(path, noun)
+        return self._bytes[path]
+
+
+def _image_part(data: bytes, path: Path) -> InputPart:
+    """Return the part for an image, converted to PNG if the API cannot take it as it is."""
+    mime_type = _passthrough_mime_type(data)
+    if mime_type is not None:
+        return InputPart(mime_type, data)
+    with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
+        return InputPart("image/png", _png_copy(image))
+
+
+def _checked_base_size(base: InputPart, path: Path) -> tuple[int, int] | None:
+    """Return the displayed size of a base image, after checking that it is opaque.
 
     The size is None for HEIC and HEIF files, which Pillow does not read. The
     Gemini API accepted one as the base image (verified December 2026).
     """
-    data, mime_type = _sent_image(path, read)
-    size = None
-    if mime_type not in _HEIF_MIME_TYPES.values():
-        with _decoded(data, path, "image") as image:
-            has_alpha = "A" in image.getbands() or "transparency" in image.info
-            # The API refused a 16-bit grey PNG that only marks a colour as transparent
-            # (verified December 2026).
-            if (
-                has_alpha
-                and _extrema(in_eight_bits(image).convert("RGBA").getchannel("A"))[0] < 255
-            ):
-                raise RequestError(
-                    "The base image has transparent pixels, which mask editing does not "
-                    f"accept: {path}"
-                )
-            size = _displayed_size(image)
-    blob = types.Blob(data=data, mime_type=mime_type)
-    return _labelled(blob, types.ImageReferenceType.BASE_IMAGE), size
+    if base.data is None or base.mime_type in _HEIF_MIME_TYPES.values():
+        return None
+    with _decoded(base.data, path, "image") as image:
+        has_alpha = "A" in image.getbands() or "transparency" in image.info
+        # The API refused a 16-bit grey PNG that only marks a colour as transparent
+        # (verified December 2026).
+        if has_alpha and _extrema(in_eight_bits(image).convert("RGBA").getchannel("A"))[0] < 255:
+            raise RequestError(
+                f"The base image has transparent pixels, which mask editing does not accept: {path}"
+            )
+        return _displayed_size(image)
 
 
-def _mask_part(path: Path, base_size: tuple[int, int] | None, read: Reader) -> types.Part:
-    """Return the mask as a part, after checking its size against base_size, if known."""
-    data = read(path, "mask")
+def _check_mask(data: bytes, path: Path, base_size: tuple[int, int] | None) -> None:
+    """Raise RequestError if data cannot be the mask of a base image of this size, if known."""
     with _decoded(data, path, "mask") as mask:
         if mask.format != "PNG":
             raise RequestError(f"The mask must be a PNG file, got {mask.format}: {path}")
@@ -143,8 +183,6 @@ def _mask_part(path: Path, base_size: tuple[int, int] | None, read: Reader) -> t
             )
         if _brightest(mask) <= _MASK_WHITE_ABOVE:
             raise RequestError("The mask has no white pixels; white marks the area to edit")
-    blob = types.Blob(data=data, mime_type="image/png")
-    return _labelled(blob, types.ImageReferenceType.MASK)
 
 
 def _brightest(mask: Image.Image) -> int:
@@ -155,10 +193,6 @@ def _brightest(mask: Image.Image) -> int:
         _, highest = cast("tuple[int, int]", mask.getextrema())
         return highest >> 8
     return _extrema(mask.convert("L"))[1]
-
-
-def _labelled(blob: types.Blob, role: types.ImageReferenceType) -> types.Part:
-    return types.Part(inline_data=blob, image_metadata=types.ImageMetadata(reference_type=role))
 
 
 def _read(path: Path, noun: str) -> bytes:
@@ -181,7 +215,7 @@ def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Ima
     data is not an image.
     """
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with open_image(data) as image:
             yield image
     except RequestError:
         # Raised inside the block, and already in its final form.
@@ -190,16 +224,6 @@ def _decoded(data: bytes, path: Path, noun: str, hint: str = "") -> Iterator[Ima
         raise RequestError(f"Cannot read {noun} {path}: it is not an image.{hint}") from e
     except UNREADABLE_IMAGE as e:
         raise RequestError(f"Cannot read {noun} {path}: {e}") from e
-
-
-def _sent_image(path: Path, read: Reader) -> tuple[bytes, str]:
-    """Return the (bytes, MIME type) to send for an image, converted to PNG if necessary."""
-    data = read(path, "image")
-    mime_type = _passthrough_mime_type(data)
-    if mime_type is not None:
-        return data, mime_type
-    with _decoded(data, path, "image", hint=_ACCEPTED_INPUTS) as image:
-        return _png_copy(image), "image/png"
 
 
 def _passthrough_mime_type(data: bytes) -> str | None:
@@ -214,7 +238,7 @@ def _passthrough_mime_type(data: bytes) -> str | None:
 
 def _displayed_size(image: Image.Image) -> tuple[int, int]:
     """Return (width, height) as displayed, which is how the API sees the image."""
-    if image.getexif().get(_EXIF_ORIENTATION) in _ORIENTATIONS_ON_THE_SIDE:
+    if image.getexif().get(EXIF_ORIENTATION) in _ORIENTATIONS_ON_THE_SIDE:
         return image.height, image.width
     return image.size
 

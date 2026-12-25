@@ -14,10 +14,10 @@ from google.genai import types
 
 # Imported from its own module, because conftest.py blocks genai.Client.
 from google.genai.client import Client
-from pydantic import ValidationError
 
-from gemini_imagegen import GenerationError, ImageRequest, NoImageKind, cli, execution, generate
-from tests.helpers import mask_files, png_bytes
+from gemini_imagegen import GenerationError, ImageRequest, NoImage, NoImageKind, cli, generate
+from gemini_imagegen import api as api_module
+from tests.helpers import kind_of, mask_files, png_bytes
 
 
 def _http_library() -> Any:
@@ -97,7 +97,7 @@ def test_a_request_is_sent_as_the_api_takes_it_and_its_image_is_saved(api, tmp_p
     connect, seen = api
     request = ImageRequest("A cat", aspect_ratio="16:9", temperature=0.5, thinking_level="high")
     result = generate(request, tmp_path, client=connect((200, answer({"text": "Here."}, IMAGE))))
-    (url, body), (outcome,) = seen[0], result.responses
+    (url, body), (outcome,) = seen[0], result.outcomes
     assert url.endswith(f"/models/{request.model_id}:generateContent")
     assert "/v1alpha/" not in url
     assert body["contents"] == [{"parts": [{"text": "A cat"}], "role": "user"}]
@@ -145,7 +145,7 @@ def test_an_answer_that_is_not_json_is_a_generation_error(api, tmp_path):
         generate(ImageRequest("A cat"), tmp_path, client=connect(b"<html>Bad gateway</html>"))
     cause = exc.value.__cause__
     assert cause is not None
-    assert isinstance(cause.__cause__, json.JSONDecodeError)
+    assert str(cause).startswith("The API's answer was not JSON")
 
 
 def test_an_image_that_is_not_base64_is_a_generation_error_that_keeps_what_was_saved(api, tmp_path):
@@ -153,11 +153,11 @@ def test_an_image_that_is_not_base64_is_a_generation_error_that_keeps_what_was_s
     broken = {"inlineData": {"mimeType": "image/png", "data": "a"}}
     client = connect((200, answer(IMAGE)), (200, answer(broken)))
     with pytest.raises(GenerationError, match="The API's answer could not be read") as exc:
-        generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
+        generate(ImageRequest("A cat"), tmp_path, number=2, name="cat", client=client)
     assert exc.value.result.files == (tmp_path / "cat_1.png",)
     cause = exc.value.__cause__
     assert cause is not None
-    assert isinstance(cause.__cause__, ValidationError)
+    assert "in data" in str(cause)
 
 
 def test_the_environment_does_not_choose_vertex_ai_for_these_tests(api, tmp_path, monkeypatch):
@@ -177,7 +177,8 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
     connect, _ = api
     blocked = {"promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "Not that."}}
     result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, blocked)))
-    assert result.responses[0].no_image_reason == "the prompt was blocked (SAFETY): Not that"
+    reason = "the prompt was blocked (SAFETY): Not that"
+    assert result.outcomes[0].no_image == NoImage(NoImageKind.BLOCKED, reason)
 
 
 @pytest.mark.parametrize(
@@ -199,15 +200,14 @@ def test_a_blocked_prompt_is_read_from_the_answer(api, tmp_path):
         {"candidates": [{"finishReason": "", "finishMessage": " "}]},
     ],
 )
-@pytest.mark.filterwarnings("ignore:.* is not a valid (Blocked|Finish)Reason")
 def test_an_answer_with_nothing_in_it_is_a_failure_that_keeps_what_was_saved(api, tmp_path, body):
     connect, seen = api
     client = connect((200, answer(IMAGE)), (200, body))
     with pytest.raises(GenerationError, match="The API's answer held nothing") as exc:
-        generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
+        generate(ImageRequest("A cat"), tmp_path, number=2, name="cat", client=client)
     assert exc.value.result.files == (tmp_path / "cat_1.png",)
     # The request is not repeated, because it may have been charged for.
-    assert (len(seen), exc.value.result.requests) == (2, 2)
+    assert (len(seen), [one.attempts for one in exc.value.result.outcomes]) == (2, [1, 1])
 
 
 def test_a_model_that_stopped_or_was_kept_from_answering_did_answer(api, tmp_path):
@@ -215,8 +215,8 @@ def test_a_model_that_stopped_or_was_kept_from_answering_did_answer(api, tmp_pat
     blocked = {"promptFeedback": {"blockReason": "SAFETY"}}
     stopped = {"candidates": [{"finishReason": "IMAGE_SAFETY"}]}
     client = connect((200, blocked), (200, stopped), (200, answer(IMAGE)))
-    result = generate(ImageRequest("A cat", number=3), tmp_path, client=client)
-    assert [outcome.no_image_kind for outcome in result.responses] == [
+    result = generate(ImageRequest("A cat"), tmp_path, number=3, client=client)
+    assert [kind_of(outcome) for outcome in result.outcomes] == [
         NoImageKind.BLOCKED,
         NoImageKind.STOPPED,
         None,
@@ -227,23 +227,21 @@ def test_a_block_explained_by_a_message_alone_is_a_block(api, tmp_path):
     connect, _ = api
     blocked = {"promptFeedback": {"blockReasonMessage": "Not allowed."}}
     result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, blocked)))
-    (outcome,) = result.responses
-    assert outcome.no_image_kind is NoImageKind.BLOCKED
-    assert outcome.no_image_reason == "the prompt was blocked: Not allowed"
+    (outcome,) = result.outcomes
+    assert outcome.no_image == NoImage(NoImageKind.BLOCKED, "the prompt was blocked: Not allowed")
 
 
-def test_an_empty_candidate_ends_the_command_and_keeps_what_was_saved(
-    api, tmp_path, monkeypatch, capsys
-):
+def test_an_empty_candidate_fails_its_own_request_alone(api, tmp_path, monkeypatch, capsys):
     connect, seen = api
     client = connect((200, answer(IMAGE)), (200, {"candidates": [{}]}), (200, answer(IMAGE)))
-    monkeypatch.setattr(execution, "choose_client", lambda _find_key: client)
+    monkeypatch.setattr(api_module, "choose_client", lambda _find_key: client)
     argv = ["A cat", "-n", "3", "--name", "cat", "--json", "-o", str(tmp_path)]
     assert cli.main(argv) == cli.EXIT_FAILED
     document = json.loads(capsys.readouterr().out)
     assert document["error"].startswith("The API's answer held nothing")
-    assert document["files"] == [str(tmp_path / "cat_1.png")]
-    assert (len(seen), document["runs"][0]["requests"]) == (2, 2)
+    assert document["files"] == [str(tmp_path / "cat_1.png"), str(tmp_path / "cat_2.png")]
+    errors = [answered["error"] for answered in document["runs"][0]["requests"]]
+    assert (len(seen), errors) == (3, [None, document["error"], None])
 
 
 @pytest.mark.parametrize(
@@ -281,13 +279,12 @@ def test_an_empty_candidate_ends_the_command_and_keeps_what_was_saved(
         ),
     ],
 )
-@pytest.mark.filterwarnings("ignore:.* is not a valid FinishReason")
 def test_an_answer_that_says_anything_is_reported_with_what_it_says(
     api, tmp_path, body, kind, reason
 ):
     connect, _ = api
-    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=connect((200, body))).responses
-    assert (outcome.no_image_kind, outcome.no_image_reason) == (kind, reason)
+    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=connect((200, body))).outcomes
+    assert outcome.no_image == NoImage(kind, reason)
 
 
 def test_an_empty_candidate_does_not_hide_a_good_one(api, tmp_path):
@@ -302,7 +299,7 @@ def test_what_every_candidate_holds_is_kept(api, tmp_path):
     words, first, second = (answer(part) for part in ({"text": "Here."}, IMAGE, IMAGE))
     body = {"candidates": [one["candidates"][0] for one in (words, first, second)]}
     result = generate(ImageRequest("A cat"), tmp_path, name="cat", client=connect((200, body)))
-    (outcome,) = result.responses
+    (outcome,) = result.outcomes
     assert outcome.text == ("Here.",)
     assert [(image.path.name, image.position) for image in outcome.images] == [
         ("cat_1.png", 1),
@@ -324,8 +321,8 @@ def test_an_image_that_came_without_its_data_is_unreadable_whatever_was_said(
 ):
     connect, _ = api
     client = connect((200, answer({"inlineData": image}, *words)))
-    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=client).responses
-    assert outcome.no_image_kind is NoImageKind.UNREADABLE
+    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=client).outcomes
+    assert kind_of(outcome) is NoImageKind.UNREADABLE
     assert outcome.text == tuple(part["text"] for part in words)
 
 
@@ -373,5 +370,5 @@ def test_an_answer_of_the_wrong_shape_is_a_generation_error_that_keeps_what_was_
     connect, _ = api
     client = connect((200, answer(IMAGE)), (200, body))
     with pytest.raises(GenerationError, match="The API's answer could not be read") as exc:
-        generate(ImageRequest("A cat", number=2), tmp_path, name="cat", client=client)
+        generate(ImageRequest("A cat"), tmp_path, number=2, name="cat", client=client)
     assert exc.value.result.files == (tmp_path / "cat_1.png",)

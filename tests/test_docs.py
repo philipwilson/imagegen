@@ -1,5 +1,6 @@
 """Tests that the README matches the model table and the command line."""
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -81,6 +82,14 @@ def test_the_readmes_python_examples_run(example, tmp_path, monkeypatch, fake_ap
     Path("output").mkdir()
     Image.new("RGB", (8, 8), "red").save("output/gemini_20261219_123456_1.png")
     exec(compile(example, "README.md", "exec"), {})
+
+
+def test_the_readme_shows_the_document_that_json_prints(tmp_path, monkeypatch, capsys, fake_api):
+    (example,) = re.findall(r"^```json\n(.*?)^```", README, re.DOTALL | re.MULTILINE)
+    monkeypatch.chdir(tmp_path)
+    fake_api()
+    assert cli.main(["--json", "--name", "boat", "A paper boat"]) == 0
+    assert json.loads(capsys.readouterr().out) == json.loads(example)
 
 
 def test_the_readme_has_python_examples_to_run():

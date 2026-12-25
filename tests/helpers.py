@@ -1,8 +1,10 @@
 """Fakes and helpers shared by the test modules."""
 
+import base64
 import io
+import json
 import struct
-from collections.abc import Callable, Iterable
+from collections.abc import Sequence
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
@@ -14,19 +16,19 @@ from google.genai import types
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-from gemini_imagegen import ImageRequest, SavedImage, UnsavedImage
-from gemini_imagegen.naming import timed_name
-from gemini_imagegen.output import (
-    OutputFiles,
-    ResponseImages,
-    ReturnedImage,
-    group_images,
-    longest_expected_suffix,
+from gemini_imagegen import (
+    ImageRequest,
+    NoImageKind,
+    RequestOutcome,
+    SavedImage,
+    UnsavedImage,
 )
+from gemini_imagegen.answer import ReturnedImage, read_answer
+from gemini_imagegen.naming import timed_name
+from gemini_imagegen.output import OutputFiles, WriteError, longest_expected_end
 from gemini_imagegen.record_files import png_text, sidecar_bytes, sidecar_of
 from gemini_imagegen.records import RecordedFile, RecordedImage, record_of, with_image
 from gemini_imagegen.reservation import reserve
-from gemini_imagegen.translation import read_response
 
 
 def png_with_text(path: Path, **text: str) -> Path:
@@ -112,9 +114,32 @@ def response_of(*candidates):
     )
 
 
+def body_of(answer: types.GenerateContentResponse) -> str:
+    """Return the JSON that the API would send for an answer."""
+
+    def as_json(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: as_json(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [as_json(item) for item in value]
+        return base64.b64encode(value).decode() if isinstance(value, bytes) else value
+
+    return json.dumps(as_json(answer.model_dump(by_alias=True, exclude_none=True)))
+
+
+def unread(answer: types.GenerateContentResponse) -> types.GenerateContentResponse:
+    """Return an answer in the form that the package asks the SDK for: only its body."""
+    return types.GenerateContentResponse(sdk_http_response=types.HttpResponse(body=body_of(answer)))
+
+
 def returned_images(parts):
     """Return the images that are read from a response holding parts."""
-    return read_response(response(*parts)).images
+    return read_answer(body_of(response(*parts))).images
+
+
+def kind_of(outcome: RequestOutcome) -> NoImageKind | None:
+    """Return the kind of reason why a request yielded no image, or None if it has none."""
+    return None if outcome.no_image is None else outcome.no_image.kind
 
 
 def numbered(paths):
@@ -138,8 +163,9 @@ def fake_client(responses=None, vertexai=False):
             result = next(response_iter)
             if isinstance(result, BaseException):
                 raise result
-            return result
-        return response(jpeg_part())
+        else:
+            result = response(jpeg_part())
+        return unread(result)
 
     client = SimpleNamespace(
         vertexai=vertexai, models=SimpleNamespace(generate_content=generate_content), closed=0
@@ -176,10 +202,9 @@ def refuse_to_create(monkeypatch: Any, ending: str, error: BaseException) -> Non
 
 
 class RunFiles:
-    """A name reserved in directory and the OutputFiles for it, set up as prepared() does.
+    """A name reserved in directory and the OutputFiles for it, set up as execute() does.
 
-    started is the time used for the default name. close() releases the name, as
-    leaving a prepared() block does.
+    started is the time used for the default name. close() releases the name.
     """
 
     def __init__(
@@ -192,22 +217,14 @@ class RunFiles:
         prompt: str = "A cat",
         sidecar: bool = False,
         started: datetime | None = None,
-        on_saved: Callable[[Path], None] | None = None,
     ) -> None:
-        self.responses: list[ResponseImages] = []
+        self.images: tuple[SavedImage, ...] = ()
+        self.unsaved: tuple[UnsavedImage, ...] = ()
         with ExitStack() as held:
-            self.reservation = reserve(
-                held,
-                directory,
-                timed_name(started) if name is None else name,
-                longest_expected_suffix(expected),
-            )
+            chosen = timed_name(started) if name is None else name
+            (reservation,) = reserve(held, directory, [(chosen, longest_expected_end(expected))])
             self.writer = OutputFiles(
-                self.reservation,
-                output_format,
-                record_of(ImageRequest(prompt)),
-                sidecar=sidecar,
-                on_saved=on_saved,
+                reservation, output_format, record_of(ImageRequest(prompt)), sidecar=sidecar
             )
             self._stack = held.pop_all()
 
@@ -220,19 +237,15 @@ class RunFiles:
     def close(self) -> None:
         self._stack.close()
 
-    def save_images(self, returned: Iterable[ReturnedImage]) -> None:
-        """Group and save the images of one response, as a run does."""
-        groups = group_images(returned)
-        self.responses.append(ResponseImages(len(groups), len(groups)))
-        self.writer.save_groups(groups, self.responses[-1])
-
     @property
-    def images(self) -> tuple[SavedImage, ...]:
-        return tuple(image for response in self.responses for image in response.saved)
+    def failure(self) -> WriteError | None:
+        return self.writer.failure
 
-    @property
-    def unsaved(self) -> tuple[UnsavedImage, ...]:
-        return tuple(image for response in self.responses for image in response.all_unsaved())
+    def save_images(self, returned: Sequence[ReturnedImage]) -> None:
+        """Save the images of one response, as a run does."""
+        saved, unsaved = self.writer.save(returned)
+        self.images += saved
+        self.unsaved += unsaved
 
 
 def save_with_sidecar(image: Path, request: ImageRequest, data: bytes | None = None) -> Path:

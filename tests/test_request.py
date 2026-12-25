@@ -91,11 +91,6 @@ def test_invalid_output_format_raises():
         ImageRequest("a cat", output_format="gif")
 
 
-def test_non_positive_number_raises():
-    with pytest.raises(RequestError, match="at least 1"):
-        ImageRequest("a cat", number=0)
-
-
 @pytest.mark.parametrize("model", ["flash-lite", "pro", "nb21"])
 def test_8k_rejected_for_models_without_it(model):
     with pytest.raises(RequestError, match="Image size '8K' is not supported"):
@@ -158,8 +153,8 @@ def test_an_option_that_is_not_a_field_is_refused_as_python_refuses_a_keyword():
 
 def test_a_request_can_be_copied_with_one_option_changed():
     request = ImageRequest("a cat", inputs=["a.png"], mask="m.png", image_size="4k")
-    assert dataclasses.replace(request, number=3) == ImageRequest(
-        "a cat", inputs=["a.png"], mask="m.png", image_size="4K", number=3
+    assert dataclasses.replace(request, temperature=0.5) == ImageRequest(
+        "a cat", inputs=["a.png"], mask="m.png", image_size="4K", temperature=0.5
     )
 
 
@@ -323,7 +318,6 @@ def test_mask_and_upscale_rejected_for_unsupported_models(tmp_path, model):
         ({"google_search": True}, "cannot be combined with Google Search"),
         ({"svg": True}, "cannot be combined with SVG output"),
         ({"transparent": True}, "cannot be combined with a transparent background"),
-        ({"number": 2}, "number must be 1"),
     ],
 )
 def test_upscale_invalid_combinations_rejected(tmp_path, kwargs, message):
@@ -444,9 +438,6 @@ def test_request_errors_are_value_errors():
         ({"inputs": None}, "inputs must be a list"),
         ({"inputs": [3]}, "An input must be a path or a URL, not int"),
         ({"mask": 3}, "mask must be a path, not int"),
-        ({"number": 1.5}, "number must be a whole number"),
-        ({"number": "2"}, "number must be a whole number"),
-        ({"number": True}, "number must be a whole number"),
         ({"temperature": "hot"}, "temperature must be a number"),
         ({"temperature": True}, "temperature must be a number"),
         ({"svg": "no"}, "svg must be True or False, not str"),

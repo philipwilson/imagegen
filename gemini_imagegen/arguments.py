@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import fields
+from enum import Enum, auto
 from pathlib import Path
 from typing import NoReturn
 
@@ -28,7 +29,14 @@ from .request import (
 )
 from .settings import SWEPT, UNSETTABLE, Option, listed, names_of
 
-__all__ = ["Parser", "UsageError", "build_parser", "parser_and_options"]
+__all__ = [
+    "OutputMode",
+    "Parser",
+    "UsageError",
+    "build_parser",
+    "output_mode",
+    "parser_and_options",
+]
 
 
 class UsageError(Exception):
@@ -40,6 +48,25 @@ class Parser(argparse.ArgumentParser):
 
     def error(self, message: str) -> NoReturn:
         raise UsageError(message)
+
+
+class OutputMode(Enum):
+    """What the command prints to standard output."""
+
+    PROGRESS = auto()
+    QUIET = auto()
+    JSON = auto()
+
+
+def output_mode(arguments: Sequence[str]) -> OutputMode:
+    """Return the output mode that an invalid command line asks for, as far as can be told."""
+    parser = Parser(add_help=False, argument_default=argparse.SUPPRESS)
+    _printing_arguments(parser)
+    try:
+        chosen, _ = parser.parse_known_args(arguments)
+    except UsageError:  # such as -qx, in Python 3.11
+        return OutputMode.PROGRESS
+    return getattr(chosen, "output", OutputMode.PROGRESS)
 
 
 def _model_help() -> str:
@@ -189,7 +216,8 @@ Examples:
     add("--list-models", action=_ListModels, help="Show what each model can do, and exit")
     options = _options([*_request_arguments(parser), *_file_arguments(parser)])
     _repeating_arguments(parser, options)
-    _printing_arguments(parser)
+    printed = parser.add_argument_group("what is printed")
+    _printing_arguments(printed.add_mutually_exclusive_group())
     return parser, options
 
 
@@ -267,7 +295,7 @@ def _request_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]
             type=float,
             help=f"Generation temperature, {TEMPERATURE_RANGE[0]}-{TEMPERATURE_RANGE[1]}",
         ),
-        add("--number", "-n", type=int, help="Number of images to generate. Default: 1"),
+        add("--number", "-n", type=int, help="How many times to send the request. Default: 1"),
         add(
             "--search",
             "--google-search",
@@ -310,8 +338,8 @@ def _request_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]
             help=(
                 "Enlarge the --input image(s) to --image-size "
                 f"({'/'.join(UPSCALE_IMAGE_SIZES)}) without changing their content; takes no "
-                "prompt. Not combinable with --aspect, --search, --svg, --transparent, --mask "
-                f"or -n. Supported by: {_models(lambda s: s.supports_upscale)}"
+                "prompt. Not combinable with --aspect, --search, --svg, --transparent or --mask. "
+                f"Supported by: {_models(lambda s: s.supports_upscale)}"
             ),
         ),
     ]
@@ -383,28 +411,28 @@ def _repeating_arguments(parser: argparse.ArgumentParser, options: Sequence[Opti
         help=(
             "Run once for each of the values of an option, the files of each run named "
             "for its value; repeatable, for every combination. Every request is checked "
-            "before any is sent, and a run that fails does not stop the ones after it. "
+            "before any is sent. "
             f"OPTION is one of: {listed(names_of(options, SWEPT))}"
         ),
     )
 
 
-def _printing_arguments(parser: argparse.ArgumentParser) -> None:
-    group = parser.add_argument_group("what is printed")
-    printed = group.add_mutually_exclusive_group()
-    printed.add_argument(
+def _printing_arguments(container: argparse._ActionsContainer) -> None:
+    container.add_argument(
         "--quiet",
         "-q",
-        action="store_true",
+        dest="output",
+        action="store_const",
+        const=OutputMode.QUIET,
         help="Print only the path of each file, as it is saved, one to a line",
     )
-    printed.add_argument(
+    container.add_argument(
         "--json",
-        dest="as_json",
-        action="store_true",
+        dest="output",
+        action="store_const",
+        const=OutputMode.JSON,
         help=(
             "Print one JSON document when the command ends, and nothing else: the files "
-            "saved, and for each run its files, its sidecars, each response's files and "
-            "text and why it held no image, and its error if it failed"
+            "saved, and what came of each request"
         ),
     )

@@ -14,6 +14,8 @@ PACKAGE = Path(gemini_imagegen.__file__).parent
 RULES: dict[str, tuple[set[str], set[str]]] = {
     "errors": ({"result"}, set()),
     "result": (set(), set()),
+    "answer": ({"result"}, set()),
+    "jobs": ({"errors", "naming", "request", "result"}, set()),
     "models": (set(), set()),
     "naming": ({"errors"}, set()),
     "inputs": ({"errors"}, set()),

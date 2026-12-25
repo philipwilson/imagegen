@@ -1,4 +1,4 @@
-"""ImageRequest: the options of one run, validated against MODEL_SPECS."""
+"""ImageRequest: the options of a request, validated against MODEL_SPECS."""
 
 import re
 from collections.abc import Iterable
@@ -49,7 +49,6 @@ class ImageOptions(TypedDict, total=False):
     model: str
     aspect_ratio: str | None
     inputs: Iterable[Path | str | Input]
-    number: int
     temperature: float | None
     output_format: str | None
     image_size: str | None
@@ -63,7 +62,7 @@ class ImageOptions(TypedDict, total=False):
 
 @dataclass(frozen=True, init=False)
 class ImageRequest:
-    """The options of one run.
+    """What to ask of a model.
 
     The constructor checks the options against the model's spec and raises
     RequestError for the first problem. It does not read any files: generate()
@@ -82,8 +81,6 @@ class ImageRequest:
             combined with custom dimensions.
         inputs: Paths of reference images, PDFs and videos, or YouTube URLs
             (videos need spec.supports_video).
-        number: How many times to send the request. Each normally yields one
-            image.
         temperature: A number within TEMPERATURE_RANGE.
         output_format: One of OUTPUT_FORMATS, to convert each image to. By
             default, images are saved as returned (JPEG, or PNG if transparent)
@@ -104,15 +101,13 @@ class ImageRequest:
             the same pixel dimensions. Cannot be combined with svg.
         upscale: Enlarge each input to image_size, one of UPSCALE_IMAGE_SIZES,
             without changing its content (spec.supports_upscale). Takes no
-            prompt, aspect_ratio, google_search, transparent, svg or mask, and
-            number must be 1.
+            prompt, aspect_ratio, google_search, transparent, svg or mask.
     """
 
     prompt: str
     model: str
     aspect_ratio: str | None
     inputs: tuple[Input, ...]
-    number: int
     temperature: float | None
     output_format: str | None
     image_size: str | None
@@ -131,7 +126,6 @@ class ImageRequest:
         model: str = DEFAULT_MODEL,
         aspect_ratio: str | None = None,
         inputs: Iterable[Path | str | Input] = (),
-        number: int = 1,
         temperature: float | None = None,
         output_format: str | None = None,
         image_size: str | None = None,
@@ -148,7 +142,6 @@ class ImageRequest:
         store("model", _text(model, "model").lower())
         store("aspect_ratio", _optional_text(aspect_ratio, "aspect_ratio"))
         store("inputs", _classified(inputs))
-        store("number", _whole_number(number, "number"))
         store("temperature", _optional_number(temperature, "temperature"))
         store("output_format", _lower(_optional_text(output_format, "output_format")))
         store("image_size", _normalised_size(_optional_text(image_size, "image_size")))
@@ -167,8 +160,6 @@ class ImageRequest:
                 f"Unknown output format '{output_format}'. {_choose_from(OUTPUT_FORMATS)}",
                 ("output_format",),
             )
-        if self.number < 1:
-            raise RequestError("number must be at least 1", ("number",))
         if not self.upscale and not self.prompt.strip():
             raise RequestError("A prompt is required", ("prompt",))
         _check_image_size(self, image_size)
@@ -283,16 +274,10 @@ def _optional_text(value: object, name: str) -> str | None:
     return None if value is None else _text(value, name)
 
 
-def _whole_number(value: object, name: str) -> int:
-    # bool is a subclass of int.
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise RequestError(f"{name} must be a whole number", (name,))
-    return value
-
-
 def _optional_number(value: object, name: str) -> float | None:
     if value is None:
         return None
+    # bool is a subclass of int.
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise RequestError(f"{name} must be a number, not {type(value).__name__}", (name,))
     return value
@@ -471,10 +456,6 @@ def _check_upscale(request: ImageRequest) -> None:
             "Upscaling cannot be combined with a transparent background: "
             "the output keeps the input's background",
             ("upscale", "transparent"),
-        )
-    if request.number != 1:
-        raise RequestError(
-            "Upscaling returns one image per input; number must be 1", ("upscale", "number")
         )
 
 

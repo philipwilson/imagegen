@@ -2,7 +2,7 @@
 
 Exit status:
     0    every request was answered, and at least one file was saved
-    1    a request failed, a run was not sent, or nothing was saved
+    1    a request failed, or nothing was saved
     2    the command could not be run as written: a mistake on the command line
          or in the config file, an unusable input file, or an output directory
          that cannot be written to
@@ -10,49 +10,37 @@ Exit status:
     143  ended by SIGTERM, and 129 by SIGHUP, which a closing terminal sends. The
          command first stops as it does for Ctrl-C
 
-Progress goes to standard output. With --quiet, only the path of each saved file
-does, and with --json, a single JSON document. Warnings and errors always go to
-standard error.
+reporting.py describes what is printed.
 """
 
 import argparse
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from dotenv import dotenv_values, find_dotenv
 
 from ._signals import ending_signals_interrupt
-from .arguments import UsageError, build_parser, parser_and_options
-from .errors import (
-    GenerationError,
-    GenerationInterrupted,
-    ImagegenError,
-    OutputError,
-    RequestError,
-)
+from .arguments import OutputMode, UsageError, build_parser, output_mode, parser_and_options
+from .errors import ImagegenError, RequestError
+from .jobs import Report
 from .reporting import (
-    Console,
-    RunOutcome,
+    JsonReporter,
+    ProgressReporter,
+    QuietReporter,
     StandardOutputError,
     discard,
-    format_count,
-    library_log_sent_to,
-    print_document,
-    report_failure,
     require_stdout,
-    summary,
+    warnings_printed,
     write_stderr,
-    write_stdout,
 )
-from .result import GenerationResult
-from .settings import Plan, Run, load_plan
+from .settings import load_plan
 
 if TYPE_CHECKING:  # importing it loads the SDK, which --help does without
     from .client import ApiKey
-    from .execution import PreparedRun
 
 __all__ = ["build_parser", "main"]
 
@@ -60,40 +48,103 @@ EXIT_FAILED = 1
 EXIT_USAGE = 2  # the same as argparse
 EXIT_INTERRUPTED = 130  # the shell's convention: 128 + SIGINT
 _EXIT_SIGNALLED = 128  # plus the number of the signal
+_REPORTERS = {
+    OutputMode.PROGRESS: ProgressReporter,
+    OutputMode.QUIET: QuietReporter,
+    OutputMode.JSON: JsonReporter,
+}
 # The prompt argument that stands for standard input.
 _STDIN = "-"
-# Reasons why a run was not sent.
-_CANNOT_WRITE = "an earlier run could not write to the output directory"
-_INTERRUPTED_BEFORE = "the command was interrupted before it"
 # The variable that makes python-dotenv ignore .env files, and the values that do so.
 _DOTENV_DISABLED = ("PYTHON_DOTENV_DISABLED", ("1", "true", "t", "yes", "y"))
 
 
-def _resolve_prompt(parser: argparse.ArgumentParser, given: Mapping[str, Any]) -> str | None:
-    """Return the prompt from the command line, standard input or --prompt-file, if any.
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the command line (sys.argv if argv is None) and return the exit status."""
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    with ending_signals_interrupt() as received:
+        try:
+            status = _run(arguments)
+        except StandardOutputError as e:
+            discard(sys.stdout)
+            if str(e):
+                write_stderr(f"Error: {e}")
+            status = EXIT_FAILED
+        except KeyboardInterrupt:  # while reporting, for example
+            status = EXIT_INTERRUPTED
+    return _EXIT_SIGNALLED + received[0] if received else status
 
-    Raises UsageError if the source is empty or cannot be read. ImageRequest checks
-    whether a prompt is needed.
+
+def _run(arguments: Sequence[str]) -> int:
+    parser, options = parser_and_options()
+    reporter = _REPORTERS[output_mode(arguments)]()
+    report = Report(())
+    try:
+        given = _given(parser, arguments)
+        reporter = _REPORTERS[given.pop("output", OutputMode.PROGRESS)]()
+        require_stdout()
+        # Imported here because it loads the SDK, which --help does without. That takes
+        # long enough to be interrupted.
+        from .execution import execute  # noqa: PLC0415
+
+        plan = load_plan(given, options)
+        reporter.planned(plan)
+        with warnings_printed():
+            report = execute(
+                [run.job for run in plan.runs],
+                plan.output_dir,
+                sidecar=plan.sidecar,
+                find_key=_api_key_from_file,
+                observer=reporter,
+            )
+    except UsageError as e:
+        reporter.failed(str(e), parser.format_usage())
+        return EXIT_USAGE
+    except ImagegenError as e:
+        # A mistake in the command, or missing credentials. Nothing was sent.
+        reporter.failed(str(e))
+        return EXIT_USAGE if isinstance(e, RequestError) else EXIT_FAILED
+    except KeyboardInterrupt:  # before execute() was called, or as it returned
+        report = replace(report, interrupted=True)
+    reporter.ended(report)
+    if report.interrupted:
+        return EXIT_INTERRUPTED
+    saved = any(result.files for result in report.results)
+    return 0 if saved and report.failure is None else EXIT_FAILED
+
+
+def _given(parser: argparse.ArgumentParser, arguments: Sequence[str]) -> dict[str, Any]:
+    """Return the options that the command line gives by field, with the prompt read.
+
+    Raises UsageError if the command line is invalid, or if its prompt is empty or cannot
+    be read. ImageRequest checks whether a prompt is needed.
     """
-    prompt: str | None = given.get("prompt")
-    file: Path | None = given.get("prompt_file")
+    given = vars(parser.parse_args(arguments))
+    file: Path | None = given.pop("prompt_file", None)
     if file is not None:
-        if prompt is not None:
+        if "prompt" in given:
             parser.error("Cannot specify both a prompt and --prompt-file/-f")
         try:
-            prompt = file.read_text(encoding="utf-8").strip()
+            given["prompt"] = _without_edges(file.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError) as e:
             parser.error(f"Cannot read --prompt-file {file}: {e}")
-        if not prompt:
+        if not given["prompt"]:
             parser.error(f"--prompt-file {file} is empty")
-    elif prompt == _STDIN:
+    elif given.get("prompt") == _STDIN:
+        if sys.stdin is None:
+            parser.error("Cannot read the prompt from standard input: there is none")
         try:
-            prompt = sys.stdin.read().strip()
+            given["prompt"] = _without_edges(sys.stdin.read())
         except (OSError, UnicodeDecodeError) as e:
             parser.error(f"Cannot read the prompt from standard input: {e}")
-        if not prompt:
+        if not given["prompt"]:
             parser.error("Standard input held no prompt")
-    return prompt
+    return given
+
+
+def _without_edges(text: str) -> str:
+    """Return text without the byte order mark that some editors write, and without blank ends."""
+    return text.removeprefix("\N{BYTE ORDER MARK}").strip()
 
 
 def _api_key_from_file() -> "ApiKey | None":
@@ -125,170 +176,3 @@ def _api_key_from_file() -> "ApiKey | None":
         if value.strip() and name not in os.environ:
             return ApiKey(value, f"{name} from {path}")
     return None
-
-
-def _not_sent(runs: Sequence[Run], reason: str) -> list[RunOutcome]:
-    """Return the outcomes of runs that were never started, with the reason."""
-    return [RunOutcome(run, GenerationResult(), reason, given_up=True) for run in runs]
-
-
-def _print_path_in(output_dir: Path | str) -> Callable[[Path], None]:
-    """Return the on_saved callback for --quiet, which prints each path.
-
-    on_saved gets absolute paths. This prints them under output_dir as given, like
-    the rest of the command's output.
-    """
-    return lambda path: write_stdout(Path(output_dir) / path.name)
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the command line (sys.argv if argv is None) and return the exit status."""
-    arguments = sys.argv[1:] if argv is None else list(argv)
-    with ending_signals_interrupt() as received:
-        try:
-            status = _run(arguments)
-        except StandardOutputError as e:
-            discard(sys.stdout)
-            if str(e):
-                write_stderr(f"Error: {e}")
-            status = EXIT_FAILED
-        except KeyboardInterrupt:  # while reporting, for example
-            status = EXIT_INTERRUPTED
-    return _EXIT_SIGNALLED + received[0] if received else status
-
-
-def _run(arguments: Sequence[str]) -> int:
-    parser, options = parser_and_options()
-    try:
-        given = vars(parser.parse_args(arguments))
-        prompt = _resolve_prompt(parser, given)
-    except UsageError as e:
-        # There are no parsed arguments, so look for --json itself.
-        if "--json" in arguments:
-            print_document([], str(e))
-        write_stderr(f"{parser.format_usage()}{parser.prog}: error: {e}")
-        return EXIT_USAGE
-    except KeyboardInterrupt:  # while reading the prompt
-        if "--json" in arguments:
-            print_document([], "Interrupted")
-        write_stderr("\nInterrupted.")
-        return EXIT_INTERRUPTED
-    given = {key: value for key, value in given.items() if key not in ("prompt", "prompt_file")}
-    if prompt is not None:
-        given["prompt"] = prompt
-    as_json: bool = given.get("as_json", False)
-    quiet: bool = given.get("quiet", False)
-    progress = not (as_json or quiet)
-
-    require_stdout()
-    outcomes: list[RunOutcome] = []
-    plan: Plan | None = None
-    try:
-        # Imported here because it loads the SDK, which --help does without. That takes
-        # long enough to be interrupted.
-        from .execution import prepared  # noqa: PLC0415
-
-        plan = load_plan(given, options)
-        for notice in plan.notices:
-            write_stderr(notice)
-        if len(plan.runs) > 1 and progress:
-            # Show how much will be requested before sending any of it.
-            requests = sum(run.request.number for run in plan.runs)
-            write_stdout(f"Sweep: {len(plan.runs)} runs, {format_count(requests, 'request')}")
-        with (
-            library_log_sent_to(Console(progress=progress)),
-            # This prepares every run before the first is sent.
-            prepared(
-                [(run.request, run.name) for run in plan.runs],
-                plan.output_dir,
-                sidecar=plan.sidecar,
-                find_key=_api_key_from_file,
-                # With --quiet, a path that cannot be printed ends the run, because
-                # prepared() does not catch what on_saved raises.
-                on_saved=_print_path_in(plan.output_dir) if quiet else None,
-            ) as ready,
-        ):
-            _send_each(plan.runs, ready, outcomes, progress=progress)
-    except ImagegenError as e:
-        # A mistake in the command, or missing credentials. No run was sent.
-        if as_json:
-            print_document(outcomes, str(e))
-        write_stderr(f"Error: {e}")
-        return EXIT_USAGE if isinstance(e, RequestError) else EXIT_FAILED
-    except KeyboardInterrupt:
-        if plan is not None:
-            # outcomes are in the order of the runs, so the rest were not sent.
-            outcomes.extend(_not_sent(plan.runs[len(outcomes) :], _INTERRUPTED_BEFORE))
-        if as_json:
-            print_document(outcomes, "Interrupted")
-        write_stderr("\nInterrupted.")
-        return EXIT_INTERRUPTED
-
-    if as_json:
-        print_document(outcomes, None)
-    return _status(outcomes, progress=progress)
-
-
-def _send_each(
-    runs: Sequence[Run],
-    ready: Sequence["PreparedRun"],
-    outcomes: list[RunOutcome],
-    *,
-    progress: bool,
-) -> None:
-    """Send the runs in order, and append the outcome of each to outcomes.
-
-    outcomes belongs to the caller, so that it is available however this ends:
-
-    - If a run fails after any retries, the next run is still sent.
-    - If a file cannot be written, the remaining runs are recorded as not sent. They
-      use the same directory, and would be charged for.
-    - If the user interrupts, the current run's outcome is recorded and the
-      interrupt is raised again. The remaining runs have no outcome.
-    """
-    for number, (run, prepared_run) in enumerate(zip(runs, ready, strict=True), start=1):
-        if progress:
-            if run.swept:
-                write_stdout(f"Sweep {number}/{len(runs)}: {run.sweep}")
-            write_stdout(summary(run.request))
-        try:
-            # One statement, so that an interrupt has almost no time to separate the two.
-            outcomes.append(RunOutcome(run, prepared_run.send()))
-        except GenerationInterrupted as e:
-            outcomes.append(RunOutcome(run, e.result, "Interrupted"))
-            raise
-        except GenerationError as e:
-            # Record it before reporting it, which an interrupt could cut short.
-            outcomes.append(RunOutcome(run, e.result, str(e)))
-            report_failure(outcomes[-1], progress)
-            if isinstance(e, OutputError):
-                unsent = _not_sent(runs[number:], _CANNOT_WRITE)
-                outcomes.extend(unsent)
-                if unsent:
-                    write_stderr(
-                        f"{format_count(len(unsent), 'run')} after it not sent: {_CANNOT_WRITE}."
-                    )
-                return
-
-
-def _status(outcomes: Sequence[RunOutcome], *, progress: bool) -> int:
-    """Return the exit status once the runs are sent, and print why if it is not 0.
-
-    Runs that were given up are not counted as failed.
-    """
-    given_up = sum(outcome.given_up for outcome in outcomes)
-    failed = sum(outcome.error is not None for outcome in outcomes) - given_up
-    if failed:
-        if len(outcomes) > 1:
-            write_stderr(
-                f"{failed} of {format_count(len(outcomes), 'run')} failed"
-                f"{f', and {given_up} not sent' if given_up else ''}."
-            )
-        return EXIT_FAILED
-    saved = sum(len(outcome.result.files) for outcome in outcomes)
-    if not saved:
-        write_stderr("No image was saved.")
-        return EXIT_FAILED
-    if progress:
-        write_stdout(f"\nSaved {format_count(saved, 'file')}")
-    return 0

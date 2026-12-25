@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from gemini_imagegen import ImageRequest, RequestError, arguments
+from gemini_imagegen.jobs import Job
 from gemini_imagegen.settings import Layer, Plan, build_plan
 
 OPTIONS = arguments.parser_and_options()[1]
@@ -26,12 +27,12 @@ def request_of(
     recorded: dict[str, Any] | None = None,
 ) -> ImageRequest:
     (run,) = load_plan(given, config or {}, recorded or {}).runs
-    return run.request
+    return run.job.request
 
 
 def test_with_nothing_given_the_request_is_the_librarys_default():
     made = load_plan({}, {}, {})
-    assert [run.request for run in made.runs] == [ImageRequest("A cat")]
+    assert [run.job for run in made.runs] == [Job(ImageRequest("A cat"))]
     assert (made.output_dir, made.sidecar, made.notices) == (Path("output"), False, ())
 
 
@@ -39,7 +40,8 @@ def test_each_layer_is_over_the_ones_before_it():
     config = {"model": "pro", "temperature": 0.2, "number": 2, "sidecar": True}
     recorded = {"prompt": "A dog", "temperature": 0.4, "number": 3}
     made = load_plan({"number": 4}, config, recorded)
-    assert made.runs[0].request == ImageRequest("A cat", model="pro", temperature=0.4, number=4)
+    request = ImageRequest("A cat", model="pro", temperature=0.4)
+    assert [run.job for run in made.runs] == [Job(request, number=4)]
     assert made.sidecar is True
 
 
@@ -104,7 +106,7 @@ def test_what_is_swept_is_as_explicit_as_what_is_given():
 
 def test_a_swept_value_makes_an_inherited_one_give_way_in_its_own_run_only():
     made = load_plan({"sweep": ["image-size=1280x720,4K"]}, {"aspect_ratio": "16:9"}, {})
-    assert [(run.request.image_size, run.request.aspect_ratio) for run in made.runs] == [
+    assert [(run.job.request.image_size, run.job.request.aspect_ratio) for run in made.runs] == [
         ("1280x720", None),
         ("4K", "16:9"),
     ]
@@ -112,13 +114,13 @@ def test_a_swept_value_makes_an_inherited_one_give_way_in_its_own_run_only():
 
 def test_a_sweep_makes_every_combination_and_names_each():
     made = load_plan({"sweep": ["model=pro,nb3", "aspect=16:9,1:1"], "name": "cat"}, {}, {})
-    assert [(run.name, run.sweep) for run in made.runs] == [
+    assert [(run.job.name, run.sweep) for run in made.runs] == [
         ("cat_pro_16-9", "model=pro, aspect=16:9"),
         ("cat_pro_1-1", "model=pro, aspect=1:1"),
         ("cat_nb3_16-9", "model=nb3, aspect=16:9"),
         ("cat_nb3_1-1", "model=nb3, aspect=1:1"),
     ]
-    assert load_plan({"sweep": ["temperature=0.5,1"]}, {}, {}).runs[0].name == "s_0.5"
+    assert load_plan({"sweep": ["temperature=0.5,1"]}, {}, {}).runs[0].job.name == "s_0.5"
 
 
 def test_a_sweep_that_asks_twice_for_one_request_is_an_error():

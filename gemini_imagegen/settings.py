@@ -23,13 +23,14 @@ import os
 import re
 import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
 from .errors import RequestError
 from .formats import OUTPUT_FORMATS, stores_alpha
 from .inputs import Input, location_of
+from .jobs import Job
 from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
 from .record_files import read_record
 from .request import ImageOptions, ImageRequest, custom_dimensions_of
@@ -102,11 +103,10 @@ class _Chosen:
 
 @dataclass(frozen=True)
 class Run:
-    """One request of the command, and the name for its files."""
+    """One job of the command, and the --sweep values that it has, by option name."""
 
-    request: ImageRequest
-    name: str | None  # None uses the default name
-    swept: Mapping[str, str]  # its --sweep values, by option name
+    job: Job
+    swept: Mapping[str, str]
 
     @property
     def sweep(self) -> str:
@@ -119,7 +119,7 @@ class Plan:
     """Everything that the command will do.
 
     Attributes:
-        runs: The requests, in order.
+        runs: The jobs, in order.
         output_dir: The directory for their files.
         sidecar: Whether to write a sidecar for each image.
         notices: Messages to show before anything is sent.
@@ -175,9 +175,9 @@ def build_plan(
     Raises RequestError for an invalid sweep or request. The message names the
     source of an inherited value that is at fault.
     """
-    name = given.get("name")
-    if name is not None:
-        check_name(name)
+    name = cast("str | None", given.get("name"))
+    # Checked before a sweep adds to it, so that the message has the name as given.
+    check_name(name)
     layers = [Layer({"output_dir": Path(DEFAULT_OUTPUT_DIR), "sidecar": False}), *inherited]
     explicit = {
         field: value
@@ -193,25 +193,24 @@ def build_plan(
     output_dir, sidecar = _output_dir(unswept, shown), _sidecar(unswept, shown)
 
     runs: list[Run] = []
-    seen: set[ImageRequest] = set()
+    seen: set[Job] = set()
     # Without a sweep, there is one empty combination and therefore one run.
     for texts in itertools.product(*values.values()):
         combination = dict(zip(values, texts, strict=True))
         varied = {swept[key].field: _parsed(swept[key], text) for key, text in combination.items()}
         chosen = _resolved([*layers, Layer({**explicit, **varied})])
         where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
-        request = _request(chosen, shown, where)
-        if request in seen:
+        job = _job(chosen, shown, where)
+        if job in seen:
             raise RequestError(
                 f"--sweep asks for the same request twice: {_sweep_text(combination)}"
             )
-        seen.add(request)
-        run_name = cast("str | None", name)
+        seen.add(job)
+        run_name = name
         if combination:
-            stem = run_name if run_name is not None else sweep_name
             suffix = "_".join(_filename_part(text) for text in combination.values())
-            run_name = f"{stem}_{suffix}"
-        runs.append(Run(request, run_name, combination))
+            run_name = f"{sweep_name if name is None else name}_{suffix}"
+        runs.append(Run(replace(job, name=run_name), combination))
 
     return Plan(
         tuple(runs),
@@ -275,18 +274,19 @@ def _stores_no_alpha(output_format: object) -> bool:
     return known and not stores_alpha(str(output_format).lower())
 
 
-def _request(chosen: Mapping[str, _Chosen], shown: Mapping[str, str], where: str) -> ImageRequest:
-    """Build the ImageRequest from the chosen values.
+def _job(chosen: Mapping[str, _Chosen], shown: Mapping[str, str], where: str) -> Job:
+    """Build a job without a name from the chosen values.
 
     If that raises a RequestError, where and the origin of each inherited value at
     fault are added to its message.
     """
-    # Values from files can have any type. ImageRequest checks them.
+    # Values from files can have any type. ImageRequest and Job check them.
     options: dict[str, Any] = {
         name: choice.value for name, choice in chosen.items() if name in _REQUEST_FIELDS
     }
+    number: Any = chosen["number"].value if "number" in chosen else 1
     try:
-        return ImageRequest(**options)
+        return Job(ImageRequest(**options), number)
     except RequestError as e:
         raise RequestError(f"{e}{where}{_origins(e.options, chosen, shown)}", e.options) from e
 

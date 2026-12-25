@@ -259,11 +259,13 @@ def test_a_mask_in_16_bits_is_checked_for_white_too(tmp_path, brightest, accepte
             sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 
-def test_a_text_entry_called_transparency_is_not_taken_for_a_colour(tmp_path):
+@pytest.mark.parametrize("mode", ["1", "L", "P", "RGB", "RGBA", "I;16"])
+def test_a_text_entry_called_transparency_is_not_taken_for_a_colour(tmp_path, mode):
     base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
     text = PngInfo()
     text.add_text("transparency", "false")
-    Image.new("I;16", (8, 8), 65535).save(base, pnginfo=text)
+    white = Image.new("RGBA", (8, 8), "white").convert(mode) if mode != "I;16" else None
+    (white or Image.new(mode, (8, 8), 65535)).save(base, pnginfo=text)
     sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 

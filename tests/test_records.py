@@ -105,12 +105,12 @@ def test_a_record_holds_values_as_json_has_them_and_paths_in_full(tmp_path, monk
     }
 
 
-def test_a_record_has_every_option_but_the_number():
+def test_a_record_has_every_option():
     # Every option is recorded, so that readers do not need to know the defaults.
     assert set(record_of(CAT)) == {
         *("format", "version", "model_id", "prompt", "withheld", "image"),
         *ImageOptions.__annotations__,
-    } - {"number"}
+    }
 
 
 def test_a_record_in_an_image_leaves_out_the_files(tmp_path):

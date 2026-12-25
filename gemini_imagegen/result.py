@@ -4,17 +4,32 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-__all__ = ["GenerationResult", "NoImageKind", "ResponseOutcome", "SavedImage", "UnsavedImage"]
+__all__ = [
+    "GenerationResult",
+    "NoImage",
+    "NoImageKind",
+    "RequestOutcome",
+    "SavedImage",
+    "UnsavedImage",
+]
 
 
 class NoImageKind(Enum):
-    """Why no image was saved from a response."""
+    """Why a response has no usable image."""
 
     BLOCKED = "blocked"  # the prompt was refused
     STOPPED = "stopped"  # the model stopped early, for safety or another stated reason
     TEXT_ONLY = "text_only"  # the model answered with text only
     UNREADABLE = "unreadable"  # the model returned data that is not a usable image
     UNEXPLAINED = "unexplained"  # the model finished normally but returned nothing
+
+
+@dataclass(frozen=True)
+class NoImage:
+    """Why a response has no usable image: kind is for programs, and reason for display."""
+
+    kind: NoImageKind
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -28,7 +43,7 @@ class SavedImage:
             None if it was saved, or if there was none.
         sidecar: The JSON record beside the image, if one was written.
         position: Position among the images in the response, from 1. Missing
-            positions belong to images in ResponseOutcome.unsaved.
+            positions belong to images in RequestOutcome.unsaved.
         source: The input an upscaled image was enlarged from. None if this is
             not an upscale, or if the images could not be matched to the inputs:
             the response held more or fewer images than there were inputs, or
@@ -68,23 +83,28 @@ class UnsavedImage:
 
 
 @dataclass(frozen=True)
-class ResponseOutcome:
-    """The outcome of one response.
+class RequestOutcome:
+    """What came of one request.
 
     Attributes:
+        attempts: How often it was sent, including retries. The API may have
+            received fewer. 0 if the run stopped before this request.
         images: The images that were saved, in order.
-        text: The text the model returned, without its thoughts.
-        no_image_reason: Why no image was saved, for display. None if one was,
-            or if the run stopped before it could be.
-        no_image_kind: The same reason as an enum, for programs.
         unsaved: The images that were returned but not saved, in order.
+        text: The text the model returned, without its thoughts.
+        no_image: Why an answered request returned no usable image. None if it
+            did, or if there was no answer.
+        error: Why the request failed, was interrupted or was not sent, or which
+            file could not be written, for display. None if nothing went wrong. A
+            prompt that was blocked is an answer, not an error.
     """
 
+    attempts: int = 0
     images: tuple[SavedImage, ...] = ()
-    text: tuple[str, ...] = ()
-    no_image_reason: str | None = None
-    no_image_kind: NoImageKind | None = None
     unsaved: tuple[UnsavedImage, ...] = ()
+    text: tuple[str, ...] = ()
+    no_image: NoImage | None = None
+    error: str | None = None
 
     @property
     def files(self) -> tuple[Path, ...]:
@@ -94,29 +114,19 @@ class ResponseOutcome:
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """The result of a run.
+    """The result of a run: one outcome for each request, in order, even if it was not sent."""
 
-    Attributes:
-        responses: One outcome for each response received, in order. If the run
-            failed or was interrupted, there may be fewer than
-            ImageRequest.number, and the last may be only partly saved.
-        requests: The number of API calls attempted, including retries. Calls
-            that failed on the way are counted, so the API may have received or
-            billed fewer.
-    """
-
-    responses: tuple[ResponseOutcome, ...] = ()
-    requests: int = 0
+    outcomes: tuple[RequestOutcome, ...] = ()
 
     @property
     def images(self) -> tuple[SavedImage, ...]:
         """Every image saved, in order."""
-        return tuple(image for response in self.responses for image in response.images)
+        return tuple(image for outcome in self.outcomes for image in outcome.images)
 
     @property
     def files(self) -> tuple[Path, ...]:
         """Every image file saved, including previews, in order."""
-        return tuple(path for response in self.responses for path in response.files)
+        return tuple(path for outcome in self.outcomes for path in outcome.files)
 
     @property
     def sidecars(self) -> tuple[Path, ...]:

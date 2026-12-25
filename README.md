@@ -268,11 +268,18 @@ A returned image that cannot be converted is saved as it came, with a warning.
 
 ## Records
 
-An image saved as the model returned it holds no trace of the prompt that made it. `--sidecar` writes one beside it: `gemini_<date>_<time>_1.json` next to `gemini_<date>_<time>_1.jpg`, holding the prompt and every option, in use or not, under its Python name (`aspect_ratio`, `google_search`), each of the `inputs` with its kind and its full path or URL, the `mask` by its full path, the model's alias and its `model_id`, and the `format` and `version` that say what the file is. Under `image` it says which file it was written for: its name (`file`), its size (`bytes`) and its `sha256`, its `position` among the images its response `returned`, the input an upscaled image is the enlarged copy of (`source`, or `null` where that is not known), whether it was `converted` here, and the same name, size and digest for the `preview` of an SVG. An SVG and its preview share one, which is written before the preview is: if the preview then cannot be written, the sidecar names a file that is not there. The image itself is untouched, so it keeps its Content Credentials.
+An image that is saved as the model returned it holds no trace of the prompt that made it. A record keeps the prompt and every option. There are two places for one:
 
-`--like IMAGE` asks again for what made an image. It reads the image's sidecar or, if it has none, what a PNG saved with `--format png` holds, and uses that prompt and those options unless the command line gives others. The image has to be there: a sidecar whose image has gone is not used in its place, though `--like` takes the sidecar itself (`--like output/sunset_1.json`). A sidecar knows its image by size and digest, so one left beside a different image of the same name is refused, as is one whose image has been edited since, and one that names no image (`"image": null`); an image and its sidecar can be renamed together. To use a sidecar whatever is beside it, name the sidecar. A sidecar written before version 2 says nothing of its file, and is read as the record of whatever image has its name.
+- **`--sidecar`** writes it to a `.json` file beside each image: `sunset_1.json` for `sunset_1.jpg`. The image is untouched, so it keeps its Content Credentials. The sidecar also holds the full path or URL of each input, and the name, size and SHA-256 of the image it was written for. An SVG and its preview share one.
+- **`--format png`** stores it as text in the PNG itself. This record leaves out the paths of the inputs, because the image may be passed on, and says only that there were some. No other format holds a record, and neither does an image that was saved as PNG for another reason.
 
-An image that was one of several an upscale enlarged is asked for again from its own input alone, which the command says before sending it; give the inputs with `-i` to send others. Where the sidecar does not say which input the image came from, all the recorded inputs are sent:
+`gemini-imageinfo` shows what is recorded about an image:
+
+```bash
+gemini-imageinfo output/gemini_20261219_123456_1.jpg
+```
+
+`--like IMAGE` asks again for what made an image. Anything else on the command line replaces what is recorded, and `--unset` leaves something out:
 
 ```bash
 # The same request again
@@ -282,38 +289,11 @@ gemini-imagegen --like output/gemini_20261219_123456_1.jpg
 gemini-imagegen --like output/gemini_20261219_123456_1.jpg --model pro -n 4
 ```
 
-A sidecar names the inputs and the mask by their full paths, so `--like` finds them from any directory. Those files are read and sent again, so the command says which they are before it sends anything: use `--like` on a record you trust, as you would run a script. A PNG says only how many inputs there were, and whether there was a mask, so a request that had some needs them given again with `-i` and `--mask`, or left out with `--unset input` and `--unset mask`; it does not record `--format`, and its aspect ratio is the one that was sent, asked for or not. What a PNG leaves unsaid of the temperature, the image size and the thinking level was left to the model, and is again, whatever the config file sets. A PNG saved by an earlier version cannot say so: there the config file's value is used, and the command says which values it took from it before sending anything; `--unset temperature` leaves one out. A PNG is taken to hold nothing if its text has neither a `record_version` nor the name of a Gemini or Imagen model, as when ComfyUI made it. One that names such a model beside a prompt is read, whichever program made it, because earlier versions of this one wrote nothing more to tell them by. Neither records `--number`. `--unset` leaves out something recorded: `--like IMAGE --unset search` asks again without Google Search. A `.json` file that has a sidecar's name but does not say it is one is passed over; one that says so but cannot be read as this version writes them is an error.
-
-## PNG Metadata
-
-Files saved with `--format png` record the options that produced them, as text entries. No other file does.
-
-| Key | Present |
-|-----|---------|
-| `record_version` | always: `2`. What the text can say and does not was left at its default. A PNG saved before this has no version |
-| `prompt` | always, except for an upscale |
-| `model` | always (the model ID) |
-| `aspect_ratio` | unless the size was a custom `WIDTHxHEIGHT`, or a mask edit or upscale kept the input's shape |
-| `temperature`, `image_size`, `thinking_level` | when set |
-| `google_search`, `upscale`, `mask_edit`, `svg_preview` | `true` when used |
-| `background` | `transparent` with `--transparent` |
-| `inputs` | how many inputs there were, when there were any |
-
-View them with:
-
-```bash
-gemini-imageinfo output/gemini_20261219_123456_1.png
-```
-
-For a PNG it shows only the entries listed above, whatever else the file holds, and says that it found none for a file saved without `--format png` or made by another program. A character that the terminal cannot show is printed as an escape (`\xe9`). For an image with a sidecar it shows what the sidecar holds, whatever the image's format.
-
-Or via Python:
-```python
-from PIL import Image
-
-with Image.open("output/gemini_20261219_123456_1.png") as img:
-    print(img.info)  # {'prompt': '...', 'model': '...', ...}
-```
+- **Which record is used:** an image's sidecar if it has one, or else the text of the PNG. An option that was at its default is recorded as such, so the config file does not change it. The number of images is not recorded.
+- **Input files:** those that a sidecar names are read and sent again, and the command says which before it sends anything. Use `--like` on a sidecar you trust, as you would run a script. If the image is a PNG with no sidecar, give the inputs again with `-i` and `--mask`, or leave them out with `--unset input` and `--unset mask`.
+- **An image from an upscale of several:** only the input that this image came from is sent again, where that is known.
+- **Sidecars and their images:** both can be renamed together. A sidecar is refused for an image that it was not written for, and for one that has been edited since. To use it anyway, name the sidecar itself: `--like output/sunset_1.json`.
+- **Older images:** the text that versions 0.1 and 0.2 stored in a PNG is still read.
 
 ## Python API
 

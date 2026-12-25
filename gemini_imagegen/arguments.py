@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import __version__
-from .formats import OUTPUT_FORMATS, carries_metadata, stores_alpha
+from .formats import OUTPUT_FORMATS, carries_record, stores_alpha
 from .models import (
     ASPECT_RATIOS,
     DEFAULT_MODEL,
@@ -72,7 +72,7 @@ def _size_limits_help() -> str:
 
 def _format_help() -> str:
     opaque = ", ".join(name for name in OUTPUT_FORMATS if not stores_alpha(name))
-    recording = ", ".join(name for name in OUTPUT_FORMATS if carries_metadata(name))
+    recording = ", ".join(name for name in OUTPUT_FORMATS if carries_record(name))
     return (
         "Save each image in this format, converting it unless it came in that format. "
         "Default: save it as the model returned it (a JPEG, or a PNG with --transparent). "

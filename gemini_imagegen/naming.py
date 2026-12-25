@@ -5,9 +5,12 @@ from pathlib import Path
 
 from .errors import RequestError
 
-__all__ = ["DEFAULT_OUTPUT_DIR", "check_name", "timed_name"]
+__all__ = ["DEFAULT_OUTPUT_DIR", "SIDECAR_SUFFIX", "SVG_SUFFIX", "check_name", "timed_name"]
 
 DEFAULT_OUTPUT_DIR = "output"
+SIDECAR_SUFFIX = ".json"
+# An SVG is the only kind of image that is saved with a preview.
+SVG_SUFFIX = ".svg"
 
 
 def timed_name(started: datetime | None = None) -> str:

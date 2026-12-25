@@ -24,9 +24,8 @@ from .errors import (
     UnreadableResponseError,
 )
 from .inputs import ImageFile
-from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
+from .naming import DEFAULT_OUTPUT_DIR, SVG_SUFFIX, check_name, timed_name
 from .output import (
-    SVG_SUFFIX,
     OutputFiles,
     ResponseImages,
     WriteError,
@@ -171,8 +170,8 @@ def _output_files(
         return OutputFiles(
             reservation,
             request.output_format,
-            request.metadata(),
-            record=record_of(request) if sidecar else None,
+            record_of(request),
+            sidecar=sidecar,
             on_saved=on_saved,
         )
     except OSError as e:

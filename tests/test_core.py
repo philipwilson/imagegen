@@ -31,7 +31,14 @@ from gemini_imagegen import (
     reservation,
 )
 from gemini_imagegen.output import group_images
-from gemini_imagegen.records import record_of
+from gemini_imagegen.records import (
+    RECORD_FORMAT,
+    RecordedFile,
+    RecordedImage,
+    record_of,
+    shareable,
+    with_image,
+)
 from gemini_imagegen.translation import read_response
 from tests.conftest import _InterruptedAt
 from tests.helpers import (
@@ -75,12 +82,12 @@ def test_request_is_translated_into_model_contents_and_config(tmp_path, fake_api
     assert config.http_options is None
 
 
-def test_the_requests_metadata_is_embedded_in_the_png(tmp_path, fake_api):
+def test_the_requests_record_is_embedded_in_the_png(tmp_path, fake_api):
     fake_api()
     request = ImageRequest("a golden mountain", model="nb21", temperature=0.7, output_format="png")
     saved = generate(request, tmp_path).files
     with Image.open(saved[0]) as img:
-        assert {key: img.info[key] for key in request.metadata()} == request.metadata()
+        assert json.loads(img.info[RECORD_FORMAT]) == shareable(record_of(request))
 
 
 def test_generate_image_builds_the_request_from_keywords(tmp_path, fake_api):
@@ -458,11 +465,9 @@ def test_a_sidecar_records_the_request_beside_each_image(tmp_path, fake_api):
     assert [path.name for path in saved] == ["tabby_1.jpg", "tabby_2.jpg"]
     for path in saved:
         record = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-        image = record.pop("image")
-        assert {**record, "image": None} == record_of(request)
         # Each sidecar identifies its own file.
-        assert (image["file"], image["bytes"]) == (path.name, path.stat().st_size)
-        assert (image["position"], image["returned"], image["source"]) == (1, 1, None)
+        image = RecordedImage(RecordedFile.of(path.name, path.read_bytes()))
+        assert record == with_image(record_of(request), image)
     assert generate_image("a cat", output_dir=tmp_path / "b", sidecar=True).files
     assert len(list((tmp_path / "b").glob("*.json"))) == 1
 
@@ -714,7 +719,7 @@ def test_a_record_that_cannot_be_written_as_text_is_a_request_error(
 ):
     calls = fake_api()
     # Python represents a file name that is not valid Unicode like this.
-    unwritable = {"mask": f"/tmp/{chr(0xDC80)}.png"}
+    unwritable = {**record_of(ImageRequest("a cat")), "mask": f"/tmp/{chr(0xDC80)}.png"}
     monkeypatch.setattr(execution, "record_of", lambda _request: unwritable)
     with pytest.raises(RequestError, match="cannot be recorded in a sidecar"):
         generate(ImageRequest("a cat"), tmp_path, sidecar=True)

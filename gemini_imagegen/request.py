@@ -16,8 +16,6 @@ __all__ = [
     "CUSTOM_DIMENSION_MAX",
     "CUSTOM_DIMENSION_MIN",
     "DEFAULT_ASPECT_RATIO",
-    "METADATA_KEYS",
-    "METADATA_VERSION",
     "UPSCALE_IMAGE_SIZES",
     "ImageOptions",
     "ImageRequest",
@@ -39,27 +37,6 @@ CUSTOM_DIMENSION_MAX = 2048
 # The Gemini API answered HTTP 400 to 1K (verified December 2026). According to
 # Google's docs, 8K needs an input of at least 2K.
 UPSCALE_IMAGE_SIZES = ("2K", "4K", "8K")
-# The version of the text that ImageRequest.metadata() writes, stored under
-# record_version. Since version 2, an option in METADATA_KEYS that is missing had its
-# default value. In older text, which has no version, its value is unknown.
-# Increase the number for any change that an older reader would misread.
-METADATA_VERSION = "2"
-# The keys that ImageRequest.metadata() can write. gemini-imageinfo shows them.
-METADATA_KEYS = (
-    "record_version",
-    "prompt",
-    "model",
-    "aspect_ratio",
-    "temperature",
-    "image_size",
-    "thinking_level",
-    "google_search",
-    "background",
-    "svg_preview",
-    "mask_edit",
-    "upscale",
-    "inputs",
-)
 
 
 class ImageOptions(TypedDict, total=False):
@@ -242,26 +219,6 @@ class ImageRequest:
             case (ImageFile(base), *_) if self.mask is not None:
                 return base, self.mask
         return None
-
-    def metadata(self) -> dict[str, str]:
-        """Return the options as text to embed in the output, keyed by METADATA_KEYS."""
-        optional = {
-            "record_version": METADATA_VERSION,
-            "prompt": self.prompt or None,
-            "model": self.model_id,
-            "aspect_ratio": self.effective_aspect_ratio,
-            "temperature": None if self.temperature is None else str(self.temperature),
-            "image_size": self.image_size,
-            "thinking_level": self.thinking_level,
-            "google_search": "true" if self.google_search else None,
-            "background": "transparent" if self.transparent else None,
-            "svg_preview": "true" if self.svg else None,
-            "mask_edit": "true" if self.mask is not None else None,
-            "upscale": "true" if self.upscale else None,
-            # Only the number of inputs: their paths should not travel with the image.
-            "inputs": str(len(self.inputs)) if self.inputs else None,
-        }
-        return {key: value for key, value in optional.items() if value is not None}
 
 
 def custom_dimensions_of(image_size: str) -> tuple[int, int] | None:

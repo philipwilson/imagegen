@@ -51,6 +51,7 @@ from tests.helpers import (
     load_default_credentials,
     mask_files,
     png_bytes,
+    png_recording,
     png_with_text,
     refuse_to_create,
     response,
@@ -1204,7 +1205,7 @@ def test_like_will_not_take_a_record_of_no_file_for_the_image_beside_it(generate
     sidecar.write_text(json.dumps(record_of(original)), encoding="utf-8")
     Image.new("RGB", (4, 4)).save(tmp_path / "snow_1.jpg")
     assert run(["--like", str(tmp_path / "snow_1.jpg")]) == cli.EXIT_USAGE
-    assert "does not say which file it is the record of" in capsys.readouterr().err
+    assert "it was written for no file" in capsys.readouterr().err
     generate.assert_not_called()
     # Named directly, a sidecar is always usable.
     assert run(["--like", str(sidecar)]) == 0
@@ -1218,7 +1219,7 @@ def test_like_will_not_take_a_sidecar_for_an_image_that_is_gone(generate, tmp_pa
     assert run(["--like", str(tmp_path / "snow_1.jpg")]) == cli.EXIT_USAGE
     err = capsys.readouterr().err
     assert f"File not found: {tmp_path / 'snow_1.jpg'}" in err
-    assert f"If {sidecar} is its generation record, you can select it directly" in err
+    assert f"If {sidecar} is its record, you can select it directly" in err
     generate.assert_not_called()
     # The sidecar can still be used by naming it directly.
     assert run(["--like", str(sidecar)]) == 0
@@ -1255,15 +1256,9 @@ def test_an_aspect_ratio_given_replaces_a_recorded_custom_size(generate, tmp_pat
 
 def test_like_reads_the_options_a_png_holds(generate, tmp_path):
     image = tmp_path / "saved.png"
-    pnginfo = PngInfo()
-    for key, value in ImageRequest("A logo", transparent=True, temperature=1.5).metadata().items():
-        pnginfo.add_text(key, value)
-    Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
+    png_recording(image, ImageRequest("A logo", transparent=True, temperature=1.5))
     assert run(["--like", str(image)]) == 0
-    # The text records the ratio that was sent, even if it was the default.
-    assert sent(generate) == ImageRequest(
-        "A logo", transparent=True, temperature=1.5, aspect_ratio="1:1"
-    )
+    assert sent(generate) == ImageRequest("A logo", transparent=True, temperature=1.5)
 
 
 def test_like_needs_something_recorded(generate, tmp_path, capsys):
@@ -1594,10 +1589,7 @@ def test_like_says_which_recorded_files_it_is_about_to_send(tmp_path, capsys):
 
 def test_like_will_not_leave_out_inputs_a_png_only_counts(generate, tmp_path, capsys):
     image = tmp_path / "described.png"
-    pnginfo = PngInfo()
-    for key, value in ImageRequest("Describe this", inputs=["photo.jpg"]).metadata().items():
-        pnginfo.add_text(key, value)
-    Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
+    png_recording(image, ImageRequest("Describe this", inputs=["photo.jpg"]))
     assert run(["--like", str(image)]) == cli.EXIT_USAGE
     assert "was made from files its record does not name" in capsys.readouterr().err
     generate.assert_not_called()
@@ -1738,10 +1730,7 @@ def test_like_leaves_the_shape_of_a_mask_edit_to_its_input_whatever_the_config_s
     config_home.write_text('aspect = "16:9"\n', encoding="utf-8")
     base, mask = mask_files(tmp_path)
     image = tmp_path / "edited.png"
-    pnginfo = PngInfo()
-    for key, value in ImageRequest("Add a balloon", inputs=[base], mask=mask).metadata().items():
-        pnginfo.add_text(key, value)
-    Image.new("RGB", (4, 4)).save(image, pnginfo=pnginfo)
+    png_recording(image, ImageRequest("Add a balloon", inputs=[base], mask=mask))
     assert run(["--like", str(image), "-i", str(base), "--mask", str(mask)]) == 0
     assert sent(generate).effective_aspect_ratio is None
 
@@ -2090,105 +2079,38 @@ def _standing(config_home: Path, text: str) -> None:
 
 
 def test_like_a_png_asks_for_no_more_than_it_recorded_whatever_the_config_says(
-    generate, tmp_path, config_home, capsys
+    generate, tmp_path, config_home
 ):
     _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\n')
-    image = png_with_text(tmp_path / "saved.png", **ImageRequest("A cat").metadata())
+    image = png_recording(tmp_path / "saved.png", ImageRequest("A cat"))
     assert run(["--like", str(image)]) == 0
     again = sent(generate)
     # The record says that these had their defaults, so the config file is not used.
     assert (again.temperature, again.image_size) == (None, None)
-    assert "does not say whether" not in capsys.readouterr().err
     # An explicit value still counts.
     generate.reset_mock()
     assert run(["--like", str(image), "--temperature", "0.3"]) == 0
     assert sent(generate).temperature == 0.3
 
 
-def test_like_an_older_png_says_what_it_takes_from_the_config_file(
-    generate, tmp_path, config_home, capsys
-):
-    _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\nthinking = "high"\n')
-    image = png_with_text(
-        tmp_path / "saved.png",
-        prompt="A cat",
-        model="gemini-nano-banana-3",
-        thinking_level="medium",
-    )
-    assert run(["--like", str(image), "--unset", "image-size"]) == 0
-    again = sent(generate)
-    assert (again.temperature, again.image_size, again.thinking_level) == (1.5, None, "medium")
-    err = capsys.readouterr().err
-    assert (
-        f"The record of {image} does not say whether --temperature was set: "
-        f"using 1.5 from the config file {config_home}"
-    ) in err
-    # No notice for an option that was unset, or that the record does name.
-    assert "--image-size" not in err
-    assert "--thinking" not in err
-
-
-def test_like_an_older_png_says_nothing_of_an_option_that_is_swept(
-    generate, tmp_path, config_home, capsys
-):
-    _standing(config_home, "temperature = 1.5\n")
-    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
-    assert run(["--like", str(image), "--sweep", "temperature=0.1,0.9"]) == 0
-    assert generate.call_count == 2
-    assert "does not say whether" not in capsys.readouterr().err
-
-
-def test_like_a_png_of_a_later_version_sends_nothing_wherever_its_text_lies(
-    generate, tmp_path, capsys
-):
-    image = png_with_text(tmp_path / "saved.png", record_version="3", prompt="A cat")
-    assert run(["--like", str(text_moved_after_pixels(image))]) == 2
-    generate.assert_not_called()
-    assert "it is version 3 of that text" in capsys.readouterr().err
-
-
 def test_like_a_png_whose_text_is_after_its_pixels_asks_for_what_it_recorded(
-    generate, tmp_path, config_home, capsys
+    generate, tmp_path, config_home
 ):
     _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\n')
-    metadata = ImageRequest("A cat", temperature=0.5).metadata()
-    image = text_moved_after_pixels(png_with_text(tmp_path / "saved.png", **metadata))
+    request = ImageRequest("A cat", temperature=0.5)
+    image = text_moved_after_pixels(png_recording(tmp_path / "saved.png", request))
     assert run(["--like", str(image)]) == 0
     again = sent(generate)
     assert (again.temperature, again.image_size) == (0.5, None)
-    assert "does not say whether" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        {"record_version": "2", "prompt": "boat"},
-        {**ImageRequest("A cat").metadata(), "google_search": "tru"},
-        {**ImageRequest("A cat").metadata(), "mask_edit": "true"},
-    ],
-)
-def test_like_a_png_of_version_two_that_is_not_whole_sends_nothing(
-    generate, tmp_path, config_home, capsys, text
+def test_like_a_png_of_an_earlier_version_asks_for_no_more_than_it_recorded(
+    generate, tmp_path, config_home
 ):
-    _standing(config_home, 'model = "pro"\naspect = "16:9"\n')
-    image = png_with_text(tmp_path / "saved.png", **text)
-    assert run(["--like", str(image)]) == 2
-    generate.assert_not_called()
-    assert "which is not what version 2 of that text holds" in capsys.readouterr().err
-
-
-def test_like_an_older_png_says_nothing_of_a_value_no_run_of_a_sweep_uses(
-    generate, tmp_path, config_home, capsys
-):
-    _standing(config_home, 'image-size = "1024x1024"\ntemperature = 1.5\n')
-    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-nano-banana-3")
-    assert run(["--like", str(image), "--sweep", "aspect=1:1,16:9"]) == 0
-    assert [call.args[0].image_size for call in generate.call_args_list] == [None, None]
-    err = capsys.readouterr().err
-    # The size was dropped in every run, because of the swept ratios.
-    assert "--image-size" not in err
-    # A notice that applies to both runs is shown once.
-    assert err.count("does not say whether --temperature was set: using 1.5") == 1
+    _standing(config_home, 'temperature = 1.5\nimage-size = "8K"\n')
+    image = png_with_text(tmp_path / "saved.png", prompt="A cat", model="gemini-3-pro-image")
+    assert run(["--like", str(image)]) == 0
+    assert sent(generate) == ImageRequest("A cat", model="pro")
 
 
 @pytest.mark.parametrize(
@@ -2235,7 +2157,7 @@ def test_an_error_about_where_files_go_says_where_the_value_came_from(
     ("argv", "used"), [(["--temperature", "1"], 1), (["--unset", "temperature"], None)]
 )
 def test_a_recorded_temperature_that_is_no_number_can_be_replaced(generate, tmp_path, argv, used):
-    text = {**ImageRequest("A cat").metadata(), "temperature": "warm"}
+    text = {"prompt": "A cat", "model": "gemini-nano-banana-3", "temperature": "warm"}
     image = png_with_text(tmp_path / "saved.png", **text)
     assert run(["--like", str(image), *argv]) == 0
     assert sent(generate).temperature == used
@@ -2244,7 +2166,7 @@ def test_a_recorded_temperature_that_is_no_number_can_be_replaced(generate, tmp_
 def test_a_recorded_temperature_that_is_no_number_is_a_usage_error_where_it_is_used(
     generate, tmp_path, capsys
 ):
-    text = {**ImageRequest("A cat").metadata(), "temperature": "warm"}
+    text = {"prompt": "A cat", "model": "gemini-nano-banana-3", "temperature": "warm"}
     image = png_with_text(tmp_path / "saved.png", **text)
     assert run(["--like", str(image)]) == cli.EXIT_USAGE
     assert (

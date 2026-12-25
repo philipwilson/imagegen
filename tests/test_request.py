@@ -10,7 +10,7 @@ from PIL import Image
 
 from gemini_imagegen import RequestError, models
 from gemini_imagegen.inputs import ImageFile, PdfFile, VideoFile, YouTubeVideo
-from gemini_imagegen.request import METADATA_KEYS, ImageOptions, ImageRequest
+from gemini_imagegen.request import ImageOptions, ImageRequest
 from tests.helpers import mask_files
 
 
@@ -72,7 +72,6 @@ def test_prompt_required_unless_upscaling(kwargs):
 def test_upscale_request_names_no_prompt():
     request = ImageRequest(inputs=["photo.jpg"], upscale=True, image_size="4K")
     assert request.prompt == ""
-    assert "prompt" not in request.metadata()
 
 
 def test_choices_are_listed_in_plain_words():
@@ -470,37 +469,6 @@ def test_wrongly_typed_option_is_a_request_error(kwargs, message):
 @pytest.mark.parametrize("size", ["512x512", "2048x2048"])
 def test_custom_dimensions_range_is_inclusive(size):
     assert ImageRequest("a cat", image_size=size).custom_dimensions is not None
-
-
-def test_metadata_lists_only_the_options_in_use(tmp_path):
-    assert ImageRequest("a cat").metadata() == {
-        "record_version": "2",
-        "prompt": "a cat",
-        "model": "gemini-nano-banana-3",
-        "aspect_ratio": "1:1",
-    }
-    base, mask = mask_files(tmp_path)
-    request = ImageRequest("add a balloon", inputs=[base], mask=mask, transparent=True)
-    assert request.metadata() == {
-        "record_version": "2",
-        "prompt": "add a balloon",
-        "model": "gemini-nano-banana-3",
-        "background": "transparent",
-        "mask_edit": "true",
-        "inputs": "1",
-    }
-
-
-def test_metadata_is_written_under_the_listed_keys(tmp_path):
-    base, mask = mask_files(tmp_path)
-    requests = [
-        ImageRequest("a cat", temperature=1.0, thinking_level="high", google_search=True),
-        ImageRequest("a cat", transparent=True, inputs=[base], mask=mask, aspect_ratio="1:1"),
-        ImageRequest("a cat", svg=True),
-        ImageRequest(inputs=[base], upscale=True, image_size="4K"),
-    ]
-    written = [key for request in requests for key in request.metadata()]
-    assert set(written) == set(METADATA_KEYS)
 
 
 # --- the options that an error names ---

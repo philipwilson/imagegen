@@ -6,6 +6,8 @@ Modules that hold rules and do no I/O:
     inputs.py       input types, classified by name
     formats.py      output formats and their encoders
     naming.py       names of output files
+    records.py      the record of a request: its layout, and how it is checked
+    old_records.py  the text that earlier versions stored in a PNG
     result.py       result types
     errors.py       exceptions
     _images.py      shared Pillow helpers
@@ -17,7 +19,7 @@ Modules that do the work:
     client.py       authentication
     reservation.py  claiming a run's name in the output directory
     output.py       saving images
-    records.py      sidecars and PNG text
+    record_files.py sidecars, and records in PNGs
     _signals.py     interrupts, and the steps that they must not separate
 
 The command line:

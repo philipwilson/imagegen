@@ -29,9 +29,9 @@ from typing import Any, cast
 
 from .errors import RequestError
 from .formats import OUTPUT_FORMATS, stores_alpha
-from .inputs import ImageFile, Input, location_of
+from .inputs import Input, location_of
 from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
-from .records import read_record
+from .record_files import read_record
 from .request import ImageOptions, ImageRequest, custom_dimensions_of
 
 __all__ = [
@@ -85,13 +85,10 @@ class Layer:
 
     Attributes:
         origin: Where they came from, for messages. Empty for explicit values.
-        unrecorded_options: Options that the source may or may not have set (see
-            Record). The user is told if another layer supplies one of these.
     """
 
     values: Mapping[str, object]
     origin: str = ""
-    unrecorded_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -158,7 +155,6 @@ def load_plan(given: Mapping[str, object], options: Sequence[Option]) -> Plan:
         Layer(
             {name: value for name, value in layer.values.items() if name not in unset},
             layer.origin,
-            layer.unrecorded_options,
         )
         for layer in (config, *_recorded(given, unset))
     ]
@@ -197,7 +193,6 @@ def build_plan(
     output_dir, sidecar = _output_dir(unswept, shown), _sidecar(unswept, shown)
 
     runs: list[Run] = []
-    notices: list[str] = []
     seen: set[ImageRequest] = set()
     # Without a sweep, there is one empty combination and therefore one run.
     for texts in itertools.product(*values.values()):
@@ -206,7 +201,6 @@ def build_plan(
         chosen = _resolved([*layers, Layer({**explicit, **varied})])
         where = f" (in the sweep: {_sweep_text(combination)})" if combination else ""
         request = _request(chosen, shown, where)
-        notices += _inherited_option_notices(chosen, inherited, shown)
         if request in seen:
             raise RequestError(
                 f"--sweep asks for the same request twice: {_sweep_text(combination)}"
@@ -223,8 +217,7 @@ def build_plan(
         tuple(runs),
         output_dir,
         sidecar,
-        # Show each notice once, even if it applies to several runs.
-        (*_file_notices(unswept), *dict.fromkeys(notices)),
+        _file_notices(unswept),
     )
 
 
@@ -350,30 +343,6 @@ def _file_notices(chosen: Mapping[str, _Chosen]) -> tuple[str, ...]:
     return tuple(notices)
 
 
-def _inherited_option_notices(
-    chosen: Mapping[str, _Chosen],
-    inherited: Sequence[Layer],
-    shown: Mapping[str, str],
-) -> list[str]:
-    """Return a notice for each inherited value that a record does not confirm.
-
-    The record cannot say whether its request had that option, so the new request
-    may differ from the recorded one. chosen holds the values of one run. Explicit
-    values get no notice, and neither do values that were dropped.
-    """
-    notices = []
-    for layer in inherited:
-        for name in layer.unrecorded_options:
-            choice = chosen.get(name)
-            if choice is None or not choice.origin:
-                continue
-            notices.append(
-                f"{layer.origin[:1].upper()}{layer.origin[1:]} does not say whether "
-                f"{shown.get(name, name)} was set: using {choice.value} from {choice.origin}"
-            )
-    return notices
-
-
 def _unset(given: Mapping[str, object], unsettable: Mapping[str, Option]) -> set[str]:
     """Return the fields that --unset names. Raises RequestError for an unknown option."""
     fields = set()
@@ -452,20 +421,20 @@ def _recorded(given: Mapping[str, object], unset: Iterable[str]) -> list[Layer]:
             f"No recorded options found for {image}: a sidecar (--sidecar) or a PNG "
             "saved with --format png holds them"
         )
-    unnamed = [name for name in record.lacks if name not in given and name not in unset]
+    unnamed = [name for name in record.withheld if name not in given and name not in unset]
     if unnamed:
         flags = " and ".join({"inputs": "--input", "mask": "--mask"}[name] for name in unnamed)
         raise RequestError(
             f"{image} was made from files its record does not name: give them again with "
             f"{flags}, or leave them out with --unset"
         )
-    layers = [Layer(record.options, f"the record of {image}", record.unrecorded_options)]
+    layers = [Layer(record.options, f"the record of {image}")]
     inputs = cast("tuple[Input, ...]", record.options.get("inputs", ()))
     source = None if record.image is None else record.image.source
     if source is not None and len(inputs) > 1:
         layers.append(
             Layer(
-                {"inputs": (ImageFile(source),)},
+                {"inputs": (inputs[source - 1],)},
                 f"the record of {image}, as the one of its {len(inputs)} inputs "
                 "this image was enlarged from",
             )

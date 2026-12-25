@@ -2,7 +2,7 @@
 
 import io
 import struct
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +23,8 @@ from gemini_imagegen.output import (
     group_images,
     longest_expected_suffix,
 )
-from gemini_imagegen.records import image_entry, record_of, sidecar_bytes, sidecar_of, with_image
+from gemini_imagegen.record_files import png_text, sidecar_bytes, sidecar_of
+from gemini_imagegen.records import RecordedFile, RecordedImage, record_of, with_image
 from gemini_imagegen.reservation import reserve
 from gemini_imagegen.translation import read_response
 
@@ -35,6 +36,11 @@ def png_with_text(path: Path, **text: str) -> Path:
         pnginfo.add_text(key, value)
     Image.new("RGB", (4, 4)).save(path, pnginfo=pnginfo)
     return path
+
+
+def png_recording(path: Path, request: ImageRequest) -> Path:
+    """Save a small PNG at path that holds the record of request."""
+    return png_with_text(path, **png_text(record_of(request)))
 
 
 def text_moved_after_pixels(image: Path, *only: str) -> Path:
@@ -180,11 +186,11 @@ class RunFiles:
         self,
         directory: Path,
         output_format: str | None = None,
-        metadata: Mapping[str, str] | None = None,
         *,
         name: str | None = None,
         expected: int = 1,
-        record: Mapping[str, object] | None = None,
+        prompt: str = "A cat",
+        sidecar: bool = False,
         started: datetime | None = None,
         on_saved: Callable[[Path], None] | None = None,
     ) -> None:
@@ -197,7 +203,11 @@ class RunFiles:
                 longest_expected_suffix(expected),
             )
             self.writer = OutputFiles(
-                self.reservation, output_format, metadata or {}, record=record, on_saved=on_saved
+                self.reservation,
+                output_format,
+                record_of(ImageRequest(prompt)),
+                sidecar=sidecar,
+                on_saved=on_saved,
             )
             self._stack = held.pop_all()
 
@@ -229,7 +239,7 @@ def save_with_sidecar(image: Path, request: ImageRequest, data: bytes | None = N
     """Write an image to this path, with the sidecar that a run would write for it."""
     data = png_bytes() if data is None else data
     image.write_bytes(data)
-    entry = image_entry(name=image.name, data=data, position=1, returned=1)
+    described = RecordedImage(RecordedFile.of(image.name, data))
     sidecar = sidecar_of(image)
-    sidecar.write_bytes(sidecar_bytes(with_image(record_of(request), entry)))
+    sidecar.write_bytes(sidecar_bytes(with_image(record_of(request), described)))
     return sidecar

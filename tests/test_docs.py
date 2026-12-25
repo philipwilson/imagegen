@@ -84,4 +84,4 @@ def test_the_readmes_python_examples_run(example, tmp_path, monkeypatch, fake_ap
 
 
 def test_the_readme_has_python_examples_to_run():
-    assert len(PYTHON_EXAMPLES) >= 3
+    assert len(PYTHON_EXAMPLES) >= 2

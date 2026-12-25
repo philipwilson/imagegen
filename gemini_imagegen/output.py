@@ -22,12 +22,13 @@ from .formats import (
     format_named,
     media_type,
 )
-from .records import SIDECAR_SUFFIX, SVG_SUFFIX, image_entry, sidecar_bytes, source_at, with_image
+from .naming import SIDECAR_SUFFIX, SVG_SUFFIX
+from .record_files import png_text, sidecar_bytes
+from .records import RecordedFile, RecordedImage, with_image
 from .reservation import Reservation
 from .result import SavedImage, UnsavedImage
 
 __all__ = [
-    "SVG_SUFFIX",
     "OutputFiles",
     "ResponseImages",
     "ReturnedGroup",
@@ -192,14 +193,14 @@ class _File:
     converted: bool = False  # whether it was re-encoded locally
 
 
-def _file_for(data: bytes, output_format: str | None, metadata: Mapping[str, str]) -> _File:
+def _file_for(data: bytes, output_format: str | None, text: Mapping[str, str]) -> _File:
     """Prepare a returned raster image for saving.
 
     The bytes are kept unchanged if they are in a known format, and output_format
-    either is None or is that format and stores no metadata. Otherwise the image is
+    either is None or is that format and stores no text. Otherwise the image is
     converted to output_format, or to the fallback format if that is None. A
-    fallback never stores metadata, because the user did not ask for a file that
-    contains the prompt.
+    fallback never stores text, because the user did not ask for a file that contains
+    the prompt.
 
     An image that cannot be converted is saved unchanged, with a warning. Raises
     _NotAnImageError if the data is neither in a known format nor readable as an
@@ -208,15 +209,15 @@ def _file_for(data: bytes, output_format: str | None, metadata: Mapping[str, str
     returned = format_holding(data)
     target_format = None if output_format is None else format_named(output_format)
     if returned is not None and (
-        target_format is None or (target_format is returned and not target_format.embeds_metadata)
+        target_format is None or (target_format is returned and not target_format.stores_text)
     ):
         return _File(f".{returned.extension}", data)
-    recorded = metadata if target_format is not None and target_format.embeds_metadata else {}
+    stored = text if target_format is not None and target_format.stores_text else {}
     try:
         with _decoded(data) as (image, read_as):
             try:
                 return _File(
-                    *_encoded(image, target_format or FALLBACK_FORMAT, recorded), converted=True
+                    *_encoded(image, target_format or FALLBACK_FORMAT, stored), converted=True
                 )
             except UNREADABLE_IMAGE as e:
                 # It is a readable image, so save it even though it cannot be converted.
@@ -252,7 +253,7 @@ def _decoded(data: bytes) -> Iterator[tuple[Image.Image, str]]:
         yield image, (stored.format or "bin").lower()
 
 
-def _encoded(image: Image.Image, target: Format, metadata: Mapping[str, str]) -> tuple[str, bytes]:
+def _encoded(image: Image.Image, target: Format, text: Mapping[str, str]) -> tuple[str, bytes]:
     """Encode image as target, and return its suffix and bytes.
 
     Uses the fallback format if the image is too large for target. Raises
@@ -268,7 +269,7 @@ def _encoded(image: Image.Image, target: Format, metadata: Mapping[str, str]) ->
             FALLBACK_FORMAT.name.upper(),
         )
         target = FALLBACK_FORMAT
-    return f".{target.extension}", target.encode(image, metadata)
+    return f".{target.extension}", target.encode(image, text)
 
 
 def longest_expected_suffix(expected: int) -> str:
@@ -286,10 +287,10 @@ class OutputFiles:
             once it is released.
         output_format: One of OUTPUT_FORMATS to convert images to, or None to save
             them as returned.
-        metadata: The request's options, for formats that can store them.
-        record: If given, it is written beside each image as a sidecar,
-            <name>_<number>.json, with details of that image. An SVG and its
-            preview share one.
+        record: The record of the request, for formats that can store it.
+        sidecar: Whether to write the record beside each image too, as
+            <name>_<number>.json, with details of that image. An SVG and its preview
+            share one.
         on_saved: Called with the absolute path of each image file, including
             previews, once the file and its sidecar are written. Its exceptions are
             not caught.
@@ -299,19 +300,20 @@ class OutputFiles:
         self,
         reservation: Reservation,
         output_format: str | None,
-        metadata: Mapping[str, str],
+        record: Mapping[str, object],
         *,
-        record: Mapping[str, object] | None = None,
+        sidecar: bool = False,
         on_saved: Callable[[Path], None] | None = None,
     ) -> None:
         self._reservation = reservation
         self._format = output_format
-        self._metadata = metadata
         self._record = record
-        if record is not None:
-            # Check that the record can be stored as JSON before anything is paid for.
-            # A sidecar contains its image's file name, so include the run's name.
-            sample = image_entry(name=reservation.name, data=b"", position=1, returned=1)
+        self._text = png_text(record)
+        self._sidecar = sidecar
+        if sidecar:
+            # Check that the record can be written before anything is paid for. A sidecar
+            # contains its image's file name, so include the run's name.
+            sample = RecordedImage(RecordedFile.of(reservation.name, b""))
             sidecar_bytes(with_image(record, sample))
         self._on_saved = on_saved
         self._count = 0
@@ -382,19 +384,18 @@ class OutputFiles:
                     no_preview_reason=no_preview,
                 )
             )
-        if self._record is not None:
-            entry = image_entry(
-                name=self._file_name(file.suffix),
-                data=file.data,
-                position=image.position,
-                returned=returned,
-                source=source_at(self._record, image.position) if has_source else None,
-                converted=file.converted,
-                preview=None
+        if self._sidecar:
+            described = RecordedImage(
+                RecordedFile.of(self._file_name(file.suffix), file.data),
+                None
                 if preview is None
-                else (self._file_name(preview.suffix), preview.data),
+                else RecordedFile.of(self._file_name(preview.suffix), preview.data),
+                image.position,
+                returned,
+                image.position if has_source else None,
+                file.converted,
             )
-            record = sidecar_bytes(with_image(self._record, entry))
+            record = sidecar_bytes(with_image(self._record, described))
             with signals_held():
                 sidecar = self._create(SIDECAR_SUFFIX, record)
                 progress.saved[-1] = replace(progress.saved[-1], sidecar=sidecar)
@@ -425,7 +426,7 @@ class OutputFiles:
             raise _NotAnImageError("it came empty")
         if is_svg:
             return _File(SVG_SUFFIX, returned.data)
-        return _file_for(returned.data, self._format, self._metadata)
+        return _file_for(returned.data, self._format, self._text)
 
     def _announce(self, suffix: str, note: str = "") -> None:
         """Log that the current image's file with this suffix is saved, and call on_saved."""

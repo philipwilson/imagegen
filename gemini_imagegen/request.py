@@ -302,7 +302,10 @@ class ImageRequest(_ForModel):
 
 @dataclass(frozen=True, init=False)
 class UpscaleRequest(_ForModel):
-    """A request to enlarge images without changing their content.
+    """A request to enlarge images.
+
+    The model keeps the picture but redraws its fine detail. Where the input was
+    blurred, it made some up (seen December 2026).
 
     The constructor checks and normalises the options as ImageRequest's does.
 

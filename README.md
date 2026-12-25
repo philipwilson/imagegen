@@ -107,7 +107,7 @@ gemini-imagegen --image-size 1280x720 "Video thumbnail of a rocket launch"
 # Masked edit (nb3 only): change only the white area of a PNG mask
 gemini-imagegen -i photo.jpg --mask sky.png "Add a hot air balloon"
 
-# Upscale images unchanged (nb3 only); no prompt
+# Upscale an image (nb3 only); no prompt
 gemini-imagegen --upscale -i photo.jpg --image-size 4K
 
 # Video input: a local file or a YouTube URL (not pro)
@@ -169,7 +169,7 @@ A model that Google deprecates is removed from this table once its replacement i
 | `--search` | | Enable Google Search grounding for real-world/current facts (not `flash-lite`). Also spelt `--google-search` |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
 | `--mask` | | Binary PNG mask for the first `--input`: only its white area is edited (`nb3` only). See Inputs below. |
-| `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent` or `--mask`. |
+| `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` (`nb3` only). The picture is kept, but fine detail is redrawn and can change. Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent` or `--mask`. |
 | `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Cannot be combined with `--search` or `--image-size 8K`; `4K` is accepted, but the preview still comes back 2048 px wide. |
 
 The command exits with status 0 if every request was answered and at least one file was saved, 1 if a request failed or nothing was saved (it then says `No image was saved.`), 2 if the command could not be run as written (a mistake on the command line or in the config file, an unusable input file or an output directory that cannot be written to) and 130 if interrupted. A command that is told to end, by `SIGTERM` or by its terminal closing (`SIGHUP`), stops as an interrupted one does: it reports what it saved, gives up the name it held, and exits with status 143 or 129. A prompt that was blocked and a model that returned no image are answers, reported with their reason; an answer with nothing in it, neither a response nor a reason, is a failed request, whatever its HTTP status. `python -m gemini_imagegen` runs the same command.
@@ -272,7 +272,7 @@ At the default `1K` size a panoramic image is short on its narrow side (an `8:1`
 
 **Masked editing** (`--mask`, `nb3` only) restricts an edit to part of an image. The first `-i` is the base image; the mask is a PNG with exactly the same pixel dimensions, white where the model may paint and black where the image must stay as it is. Pixels along the mask boundary can still shift slightly for blending. Further `-i` images act as ordinary references. The output keeps the base image's shape unless you pass `--aspect`. The base image must be opaque, and `--mask` cannot be combined with `--svg`; it does work with `--transparent`.
 
-**Upscaling** (`--upscale`, `nb3` only) returns one enlarged image per `-i` input, in order. `8K` needs an input of at least 2K. If one of them comes back empty or unreadable, the files are still numbered without a gap, so go by `--json` and not by the numbers: each image there names the input it is of (`source`), and the one that is missing is among `unsaved`. If the response holds more or fewer images than there were inputs, which is of which is not known: a warning says so, and `source` is `null`. The same goes for images that come as more than one candidate answer.
+**Upscaling** (`--upscale`, `nb3` only) returns one enlarged image per `-i` input, in order. The model keeps the picture but redraws its fine detail, and where the input is blurred it can make some up: in one 4K upscale, small blurred plants became a little castle (December 2026). `8K` needs an input of at least 2K. If one of them comes back empty or unreadable, the files are still numbered without a gap, so go by `--json` and not by the numbers: each image there names the input it is of (`source`), and the one that is missing is among `unsaved`. If the response holds more or fewer images than there were inputs, which is of which is not known: a warning says so, and `source` is `null`. The same goes for images that come as more than one candidate answer.
 
 With an API key, `--mask` and `--upscale` are sent to the `v1alpha` API version, like `--transparent` and `--svg` below.
 
@@ -412,7 +412,7 @@ logging.basicConfig(level=logging.INFO)
 result = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
 result = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
 
-# Enlarge images without changing their content; there is no prompt
+# Enlarge images; there is no prompt
 from gemini_imagegen import UpscaleRequest
 
 result = generate(UpscaleRequest(["photo.jpg"], "4K"))

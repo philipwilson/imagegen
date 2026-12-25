@@ -225,7 +225,7 @@ def _request(values: dict[str, Any]) -> Request:
         return ImageRequest(prompt, **values)
     if prompt.strip():
         raise RequestError(
-            "Upscaling takes no prompt: it enlarges the inputs unchanged", ("upscale", "prompt")
+            "Upscaling takes no prompt: it only enlarges the inputs", ("upscale", "prompt")
         )
     for name in NOT_FOR_UPSCALES:
         if is_set(values.pop(name, None)):

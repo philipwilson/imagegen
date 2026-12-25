@@ -218,8 +218,8 @@ REQUEST_OPTIONS = (
     Option(
         "upscale",
         ("--upscale",),
-        f"Enlarge the --input image(s) to --image-size ({'/'.join(UPSCALE_IMAGE_SIZES)}) "
-        "without changing their content; takes no prompt. "
+        f"Enlarge the --input image(s) to --image-size ({'/'.join(UPSCALE_IMAGE_SIZES)}). "
+        "The picture is kept, but fine detail is redrawn and can change. Takes no prompt. "
         f"Supported by: {_models(lambda spec: spec.supports_upscale)}",
         action="store_true",
     ),

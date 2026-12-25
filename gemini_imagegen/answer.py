@@ -2,8 +2,8 @@
 
 import base64
 import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .result import NoImage, NoImageKind
@@ -13,6 +13,9 @@ __all__ = ["Answer", "ReturnedImage", "UnreadableAnswerError", "read_answer"]
 # The finishReason of a model that finished normally. An answer that holds only words
 # has it too (seen December 2026).
 _FINISHED = "STOP"
+# That of an answer that reached the limit for one response. According to the SDK, the same
+# request with the continuationToken that comes with it returns the rest.
+_CONTINUES = "CONTINUATION"
 
 
 class UnreadableAnswerError(Exception):
@@ -42,13 +45,32 @@ class Answer:
         text: The text parts, in order.
         images: The image parts, in order. Parts without data are included, so
             that positions stay correct.
-        no_image: Why there is no usable image. Always set, but only relevant if
-            no image can be saved.
+        cut_short: That the prompt was blocked or the model stopped, and why, if so.
+        continuation: The token to ask for the rest of the answer with. Empty if this is
+            all of it.
     """
 
     text: tuple[str, ...]
     images: tuple[ReturnedImage, ...]
-    no_image: NoImage
+    cut_short: NoImage | None = None
+    continuation: bytes = b""
+
+    @property
+    def no_image(self) -> NoImage:
+        """Why there is no usable image. Only relevant if no image can be saved."""
+        if self.cut_short is not None:
+            return self.cut_short
+        if self.images:
+            return NoImage(
+                NoImageKind.UNREADABLE, "what the model returned could not be read as an image"
+            )
+        if self.text:
+            return NoImage(NoImageKind.TEXT_ONLY, "the model answered in words alone")
+        return NoImage(NoImageKind.UNEXPLAINED, "the model gave no reason")
+
+    def followed_by(self, rest: "Answer") -> "Answer":
+        """Return this answer and the rest of it as one."""
+        return replace(rest, text=self.text + rest.text, images=self.images + rest.images)
 
 
 def read_answer(body: str) -> Answer:
@@ -73,18 +95,21 @@ def read_answer(body: str) -> Answer:
     text: list[str] = []
     images: list[ReturnedImage] = []
     stopped: list[str] = []
+    continuation = b""
     is_empty = blocked is None
     for index, candidate in enumerate(_objects(answer.get("candidates"), "candidates")):
         content = _object(candidate.get("content"), "content")
         parts = [part for part in _objects(content.get("parts"), "parts") if _holds_anything(part)]
         finish_reason = _text(candidate, "finishReason")
-        if finish_reason != _FINISHED:
+        if finish_reason == _CONTINUES and index == 0:
+            continuation = _bytes(candidate, "continuationToken")
+        if finish_reason != _FINISHED and not continuation:
             stop = _explained("the model stopped", finish_reason, _text(candidate, "finishMessage"))
             stopped += [] if stop is None else [stop]
-        if parts or stopped or finish_reason == _FINISHED:
+        if parts or stopped or continuation or finish_reason == _FINISHED:
             is_empty = False
         for part in parts:
-            if part.get("thought"):
+            if _flag(part, "thought"):
                 continue
             if words := _text(part, "text"):
                 text.append(words)
@@ -95,27 +120,12 @@ def read_answer(body: str) -> Answer:
             "The API's answer held nothing: no response from the model, and no reason for there "
             "being none"
         )
-    return Answer(tuple(text), tuple(images), _no_image(blocked, stopped, images, text))
-
-
-def _no_image(
-    blocked: str | None,
-    stopped: Sequence[str],
-    images: Sequence[ReturnedImage],
-    text: Sequence[str],
-) -> NoImage:
-    """Return why an answer has no usable image."""
+    cut_short = None
     if blocked is not None:
-        return NoImage(NoImageKind.BLOCKED, blocked)
-    if stopped:
-        return NoImage(NoImageKind.STOPPED, stopped[0])
-    if images:
-        return NoImage(
-            NoImageKind.UNREADABLE, "what the model returned could not be read as an image"
-        )
-    if text:
-        return NoImage(NoImageKind.TEXT_ONLY, "the model answered in words alone")
-    return NoImage(NoImageKind.UNEXPLAINED, "the model gave no reason")
+        cut_short = NoImage(NoImageKind.BLOCKED, blocked)
+    elif stopped:
+        cut_short = NoImage(NoImageKind.STOPPED, stopped[0])
+    return Answer(tuple(text), tuple(images), cut_short, continuation)
 
 
 def _explained(event: str, code: str, message: str) -> str | None:
@@ -130,15 +140,11 @@ def _explained(event: str, code: str, message: str) -> str | None:
 
 
 def _image(blob: Mapping[str, Any], candidate: int) -> ReturnedImage:
-    try:
-        data = base64.b64decode(_text(blob, "data"), validate=True)
-    except ValueError as e:
-        raise UnreadableAnswerError(f"The API's answer could not be read: {e} (in data)") from e
-    return ReturnedImage(data, _text(blob, "mimeType"), candidate)
+    return ReturnedImage(_bytes(blob, "data"), _text(blob, "mimeType"), candidate)
 
 
 def _holds_anything(part: Mapping[str, Any]) -> bool:
-    return any(value not in (None, "", False) for value in part.values())
+    return any(value not in (None, "") for key, value in part.items() if key != "thought")
 
 
 # These read one value of the answer. Each takes null for a value that is missing, and
@@ -168,6 +174,24 @@ def _text(holder: Mapping[str, Any], key: str) -> str:
     if not isinstance(value, str):
         raise _wrong_type(value, key)
     return value
+
+
+def _flag(holder: Mapping[str, Any], key: str) -> bool:
+    value = holder.get(key)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise _wrong_type(value, key)
+    return value
+
+
+def _bytes(holder: Mapping[str, Any], key: str) -> bytes:
+    # The SDK reads both alphabets of base64, and does not need the padding.
+    text = _text(holder, key).translate(str.maketrans("-_", "+/"))
+    try:
+        return base64.b64decode(text + "=" * (-len(text) % 4), validate=True)
+    except ValueError as e:
+        raise UnreadableAnswerError(f"The API's answer could not be read: {e} (in {key})") from e
 
 
 def _wrong_type(value: object, where: str) -> UnreadableAnswerError:

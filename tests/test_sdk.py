@@ -17,6 +17,7 @@ from google.genai.client import Client
 
 from gemini_imagegen import GenerationError, ImageRequest, NoImage, NoImageKind, cli, generate
 from gemini_imagegen import api as api_module
+from gemini_imagegen.answer import read_answer
 from tests.helpers import kind_of, mask_files, png_bytes
 
 
@@ -124,6 +125,38 @@ def test_a_mask_edit_goes_to_the_preview_version_with_its_files_inline(api, tmp_
     assert base64.urlsafe_b64decode(sent + "=" * (-len(sent) % 4)) == base.read_bytes()
 
 
+def test_an_answer_in_several_responses_is_asked_for_until_it_is_complete(api, tmp_path):
+    connect, seen = api
+    # The SDK follows these by itself, but not when it is asked for the answer as it came.
+    first, second = answer({"text": "One."}, IMAGE), answer({"text": "Two."})
+    first["candidates"][0] |= {"finishReason": "CONTINUATION", "continuationToken": "b25l"}
+    second["candidates"][0] |= {"finishReason": "CONTINUATION", "continuationToken": "dHdv"}
+    client = connect((200, first), (200, second), (200, answer(IMAGE)))
+    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=client).outcomes
+    assert (outcome.text, len(outcome.images), outcome.attempts) == (("One.", "Two."), 2, 3)
+    bodies = [body for _, body in seen]
+    assert [body.pop("continuationToken", None) for body in bodies] == [None, "b25l", "dHdv"]
+    assert bodies[0] == bodies[1] == bodies[2]
+
+
+def test_why_a_continued_answer_has_no_image_is_judged_from_all_of_it(api, tmp_path):
+    connect, _ = api
+    first = answer({"text": "No picture today."})
+    first["candidates"][0] |= {"finishReason": "CONTINUATION", "continuationToken": "b25l"}
+    result = generate(
+        ImageRequest("A cat"), tmp_path, client=connect((200, first), (200, answer()))
+    )
+    assert kind_of(result.outcomes[0]) is NoImageKind.TEXT_ONLY
+
+
+def test_an_answer_that_breaks_off_without_a_token_has_stopped(api, tmp_path):
+    connect, _ = api
+    broken_off = {"candidates": [{"finishReason": "CONTINUATION"}]}
+    result = generate(ImageRequest("A cat"), tmp_path, client=connect((200, broken_off)))
+    reason = "the model stopped (CONTINUATION)"
+    assert result.outcomes[0].no_image == NoImage(NoImageKind.STOPPED, reason)
+
+
 def test_a_busy_api_is_asked_again(api, tmp_path, waits):
     connect, seen = api
     busy = refusal(503, "The model is overloaded")
@@ -146,6 +179,18 @@ def test_an_answer_that_is_not_json_is_a_generation_error(api, tmp_path):
     cause = exc.value.__cause__
     assert cause is not None
     assert str(cause).startswith("The API's answer was not JSON")
+
+
+@pytest.mark.parametrize("padded", [True, False])
+@pytest.mark.parametrize("encode", [base64.b64encode, base64.urlsafe_b64encode])
+def test_an_image_is_read_in_every_form_of_base64_that_the_sdk_reads(encode, padded):
+    data = bytes.fromhex("fbefbeff")
+    written = encode(data).decode()  # "++++/w==" or "----_w=="
+    body = answer({"inlineData": {"data": written if padded else written.rstrip("=")}})
+    parts = types.GenerateContentResponse.model_validate(body).parts
+    assert parts is not None
+    assert parts[0].inline_data == types.Blob(data=data)
+    assert read_answer(json.dumps(body)).images[0].data == data
 
 
 def test_an_image_that_is_not_base64_is_a_generation_error_that_keeps_what_was_saved(api, tmp_path):
@@ -362,6 +407,9 @@ def test_an_svg_preview_that_came_without_its_data_keeps_its_place(api, tmp_path
         {"candidates": [{"content": 5}]},
         {"candidates": [{"content": {"parts": 7}}]},
         {"promptFeedback": 3},
+        {"candidates": [{"content": {"parts": [{"text": 0}]}, "finishReason": "STOP"}]},
+        {"candidates": [{"content": {"parts": [{"inlineData": False}]}, "finishReason": "STOP"}]},
+        {"candidates": [{"content": {"parts": [{**IMAGE, "thought": "false"}]}}]},
     ],
 )
 def test_an_answer_of_the_wrong_shape_is_a_generation_error_that_keeps_what_was_saved(

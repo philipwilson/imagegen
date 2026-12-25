@@ -24,13 +24,14 @@ from typing import TYPE_CHECKING, Any
 from dotenv import dotenv_values, find_dotenv
 
 from ._signals import ending_signals_interrupt
-from .arguments import OutputMode, UsageError, build_parser, output_mode, parser_and_options
+from .arguments import OutputMode, UsageError, asks_for_json, build_parser
 from .errors import ImagegenError, RequestError
 from .jobs import Report
 from .reporting import (
     JsonReporter,
     ProgressReporter,
     QuietReporter,
+    Reporter,
     StandardOutputError,
     discard,
     require_stdout,
@@ -76,8 +77,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _run(arguments: Sequence[str]) -> int:
-    parser, options = parser_and_options()
-    reporter = _REPORTERS[output_mode(arguments)]()
+    parser = build_parser()
+    reporter = JsonReporter() if asks_for_json(arguments) else Reporter()
     report = Report(())
     try:
         given = _given(parser, arguments)
@@ -87,7 +88,7 @@ def _run(arguments: Sequence[str]) -> int:
         # long enough to be interrupted.
         from .execution import execute  # noqa: PLC0415
 
-        plan = load_plan(given, options)
+        plan = load_plan(given)
         reporter.planned(plan)
         with warnings_printed():
             report = execute(

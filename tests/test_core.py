@@ -24,6 +24,7 @@ from gemini_imagegen import (
     NoImageKind,
     RequestError,
     RequestOutcome,
+    UpscaleRequest,
     api,
     execution,
     generate,
@@ -224,7 +225,7 @@ def test_upscale_sends_the_images_without_a_prompt(tmp_path, fake_api):
     for ref in refs:
         Image.new("RGB", (4, 4), "green").save(ref)
     calls = fake_api([response(image_part("red"), image_part("blue"))])
-    request = ImageRequest(inputs=refs, upscale=True, image_size="4K")
+    request = UpscaleRequest(refs, "4K")
     saved = generate(request, tmp_path / "out").files
 
     contents = calls[0]["contents"]
@@ -412,6 +413,16 @@ def test_a_request_that_fails_does_not_stop_the_others(tmp_path, fake_api):
     assert isinstance(exc.value.__cause__.__cause__, errors.ServerError)
 
 
+def test_a_request_that_was_not_sent_has_the_first_reason_for_that(tmp_path, fake_api):
+    fake_api([_refusal(403), _refusal(401)])
+    models = ("nb3", "pro", "nb21")
+    jobs = [Job(ImageRequest("a cat", model=model), 2, model) for model in models]
+    report = execution.execute(jobs, tmp_path)
+    errors = [result.outcomes[-1].error or "" for result in report.results]
+    assert ["HTTP 403" in error for error in errors] == [True, False, False]
+    assert ["HTTP 401" in error for error in errors] == [False, True, True]
+
+
 def _refusal(code: int, reason: str = "") -> errors.APIError:
     return errors.APIError(code, {"error": {"message": "no", "details": [{"reason": reason}]}})
 
@@ -431,6 +442,13 @@ def _refusal(code: int, reason: str = "") -> errors.APIError:
         (_refusal(400), 1, ["cat", "cat", "dog"]),
         (_refusal(503), 3, ["cat", "cat", "dog"]),
         (OSError("connection reset"), 1, ["cat", "cat", "dog"]),
+        # The next request may well get a token.
+        (google.auth.exceptions.TransportError("no route"), 1, ["cat", "cat", "dog"]),
+        (
+            google.auth.exceptions.RefreshError("busy", retryable=True),
+            1,
+            ["cat", "cat", "dog"],
+        ),
     ],
 )
 def test_a_failure_stops_the_requests_that_would_fail_for_the_same_reason(
@@ -749,13 +767,13 @@ def test_an_upscale_needs_room_for_an_image_of_each_input(tmp_path, fake_api):
     photo = tmp_path / "photo.png"
     photo.write_bytes(png_bytes())
     # An upscale saves an image for each input, and NAME_1000.json is too long.
-    request = ImageRequest(inputs=[photo] * 1000, upscale=True, image_size="4K")
+    request = UpscaleRequest([photo] * 1000, "4K")
     with pytest.raises(RequestError, match="Cannot write to the output directory"):
         generate(request, tmp_path / "out", name="a" * 246, sidecar=True)
     assert calls == []
     assert list((tmp_path / "out").iterdir()) == []
     generate(
-        ImageRequest(inputs=[photo] * 999, upscale=True, image_size="4K"),
+        UpscaleRequest([photo] * 999, "4K"),
         tmp_path / "out",
         name="a" * 246,
     )
@@ -788,11 +806,11 @@ def test_each_reason_for_no_image_has_its_kind(tmp_path, fake_api, answer, kind)
     assert kind_of(outcome) is kind
 
 
-def _upscale_of(tmp_path: Path, *colours: str) -> tuple[ImageRequest, list[Path]]:
+def _upscale_of(tmp_path: Path, *colours: str) -> tuple[UpscaleRequest, list[Path]]:
     inputs = [tmp_path / f"{colour}.png" for colour in colours]
     for path, colour in zip(inputs, colours, strict=True):
         Image.new("RGB", (4, 4), colour).save(path)
-    return ImageRequest(inputs=inputs, upscale=True, image_size="4K"), inputs
+    return UpscaleRequest(inputs, "4K"), inputs
 
 
 @pytest.mark.parametrize("missing", [0, 1, 2])

@@ -11,6 +11,8 @@ from typing import TextIO
 
 from .inputs import location_of
 from .jobs import Job, Observer, Report
+from .options import OPTIONS
+from .request import UpscaleRequest, is_set
 from .result import GenerationResult, RequestOutcome
 from .settings import Plan, Run
 
@@ -137,7 +139,8 @@ class JsonReporter(Reporter):
 def _summary(job: Job) -> str:
     """Return a description of the job's request, with one option per line."""
     request = job.request
-    if request.upscale:
+    values = dict(vars(request))
+    if isinstance(request, UpscaleRequest):
         lines = [f"Request: upscale {_count(len(request.inputs), 'image')}"]
     else:
         # Show the prompt on one line, even if it has several.
@@ -146,25 +149,12 @@ def _summary(job: Job) -> str:
             f"Request: {_count(job.number, 'image')}",
             f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
         ]
+        values["aspect_ratio"] = request.effective_aspect_ratio
     lines.append(f"  Model: {request.model_id}")
-    if request.effective_aspect_ratio is not None:
-        lines.append(f"  Aspect ratio: {request.effective_aspect_ratio}")
-    if request.temperature is not None:
-        lines.append(f"  Temperature: {request.temperature}")
-    if request.image_size is not None:
-        lines.append(f"  Image size: {request.image_size}")
-    if request.thinking_level is not None:
-        lines.append(f"  Thinking level: {request.thinking_level}")
-    if request.google_search:
-        lines.append("  Google Search grounding: enabled")
-    if request.transparent:
-        lines.append("  Background: transparent")
-    if request.svg:
-        lines.append("  Output: layered SVG with raster preview")
-    if request.mask is not None:
-        lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
-    if request.output_format is not None:
-        lines.append(f"  Format: {request.output_format.upper()}")
+    for option in OPTIONS:
+        value = values.get(option.field)
+        if option.summary is not None and is_set(value):
+            lines.append(f"  {option.summary.format(value)}")
     # List the inputs, because with --like they are not on the command line.
     lines.extend(f"  Input: {location_of(item)}" for item in request.inputs)
     return "\n".join(lines)
@@ -235,10 +225,14 @@ def warnings_printed() -> Iterator[None]:
     """Print the library's warnings to standard error during the block."""
     logger = logging.getLogger(__package__)
     handler = _WarningPrinter(logging.WARNING)
+    propagate = logger.propagate
     logger.addHandler(handler)
+    # Any library can give the root logger a handler, which would print them again.
+    logger.propagate = False
     try:
         yield
     finally:
+        logger.propagate = propagate
         logger.removeHandler(handler)
 
 

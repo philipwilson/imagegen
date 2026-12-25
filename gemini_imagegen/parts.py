@@ -21,7 +21,7 @@ from ._images import (
 from .errors import RequestError
 from .formats import format_holding
 from .inputs import PDF_SUFFIX, VIDEO_MIME_TYPES, ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
-from .request import ImageRequest
+from .request import ImageRequest, Request
 
 __all__ = ["InputPart", "Role", "read_inputs"]
 
@@ -78,7 +78,7 @@ class InputPart:
     role: Role | None = None
 
 
-def read_inputs(requests: Iterable[ImageRequest]) -> list[tuple[InputPart, ...]]:
+def read_inputs(requests: Iterable[Request]) -> list[tuple[InputPart, ...]]:
     """Return the parts of each request, in the order they are sent.
 
     A file is read only once, so every request that uses it sends the same bytes.
@@ -92,9 +92,9 @@ def read_inputs(requests: Iterable[ImageRequest]) -> list[tuple[InputPart, ...]]
     return [tuple(_parts_of(request, files)) for request in requests]
 
 
-def _parts_of(request: ImageRequest, files: "_Files") -> Iterator[InputPart]:
-    inputs = request.inputs
-    if request.mask_edit is not None:
+def _parts_of(request: Request, files: "_Files") -> Iterator[InputPart]:
+    inputs: tuple[Input, ...] = request.inputs
+    if isinstance(request, ImageRequest) and request.mask_edit is not None:
         base, mask = request.mask_edit
         yield from files.mask_edit(base, mask)
         inputs = inputs[1:]

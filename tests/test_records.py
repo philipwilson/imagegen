@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
-from gemini_imagegen import ImageOptions, ImageRequest, RequestError
+from gemini_imagegen import ImageOptions, ImageRequest, RequestError, UpscaleRequest
 from gemini_imagegen.inputs import VideoFile
 from gemini_imagegen.record_files import read_record, sidecar_bytes, sidecar_of
 from gemini_imagegen.records import (
@@ -21,13 +21,16 @@ from gemini_imagegen.records import (
     shareable,
     with_image,
 )
+from gemini_imagegen.request import Request
+from gemini_imagegen.settings import Layer, build_plan
 from tests.helpers import png_recording, png_with_text, save_with_sidecar, text_moved_after_pixels
 
 # Records contain absolute paths.
 HERE = Path.cwd()
 CAT = ImageRequest("A cat")
+TWO_ENLARGED = UpscaleRequest(["a.png", "b.png"], "4K")
 AN_IMAGE = RecordedImage(RecordedFile.of("saved.jpg", b"an image"))
-REQUESTS = [
+REQUESTS: list[Request] = [
     CAT,
     ImageRequest("A cat", aspect_ratio="1:1", output_format="webp"),
     ImageRequest("A cat", model="pro", aspect_ratio="4:3", thinking_level="low", temperature=0.5),
@@ -37,14 +40,16 @@ REQUESTS = [
         "A logo", svg=True, inputs=["https://youtu.be/abc", HERE / "a.pdf", HERE / "b.mp4"]
     ),
     ImageRequest("Add a balloon", inputs=[HERE / "photo.jpg"], mask=HERE / "sky.png"),
-    ImageRequest(inputs=[HERE / "photo.jpg"], upscale=True, image_size="4K"),
+    UpscaleRequest([HERE / "photo.jpg", HERE / "cat.png"], "4K", temperature=0.5),
     # A type that the file's name does not suggest.
     ImageRequest("A poster", inputs=[VideoFile(HERE / "clip.bin", "video/x-matroska")]),
 ]
 
 
-def request_from(options: Any) -> ImageRequest:
-    return ImageRequest(**options)
+def request_from(options: Any) -> Request:
+    """Return the request that --like makes from a record's options."""
+    (run,) = build_plan({}, [Layer(options, "the record")], sweep_name="").runs
+    return run.job.request
 
 
 def in_a_sidecar(record: Any, path: Path) -> Path:
@@ -110,6 +115,7 @@ def test_a_record_has_every_option():
     assert set(record_of(CAT)) == {
         *("format", "version", "model_id", "prompt", "withheld", "image"),
         *ImageOptions.__annotations__,
+        "upscale",
     }
 
 
@@ -222,6 +228,21 @@ def test_a_file_that_only_has_the_sidecars_name_is_passed_over(tmp_path, written
         ({"image": image_entry(position=2)}, "the place that it gives its image does not exist"),
         ({"image": image_entry(position=0)}, "the place that it gives its image does not exist"),
         ({"image": image_entry(source=1)}, "the place that it gives its image does not exist"),
+        # A record names a source only for an upscale, and for every image of one.
+        (
+            {**record_of(TWO_ENLARGED), "image": image_entry(source=2, returned=2)},
+            "the place that it gives its image does not exist",
+        ),
+        (
+            {**record_of(TWO_ENLARGED), "image": image_entry(source=1)},
+            "the place that it gives its image does not exist",
+        ),
+        ({"withheld": ["prompt"]}, "what it says it leaves out does not fit"),
+        ({"withheld": ["mask"], "mask": "/sky.png"}, "what it says it leaves out does not fit"),
+        (
+            {"withheld": ["inputs"], "image": image_entry()},
+            "what it says it leaves out does not fit",
+        ),
         ({"image": image_entry(file={"name": "x"})}, "it lacks 'bytes'"),
         (
             {"image": image_entry(preview={"name": "x", "bytes": 1, "sha256": "x"})},
@@ -408,6 +429,11 @@ def test_text_from_an_earlier_version_is_still_read(tmp_path):
     for record in (read_record(image), read_record(text_moved_after_pixels(image))):
         assert record.entries == {**OLD_TEXT, "temperature": "0.5"}
         assert request_from(record.options) == replace(CAT, aspect_ratio="1:1", temperature=0.5)
+
+
+def test_text_that_no_release_wrote_is_not_read(tmp_path):
+    text = {**OLD_TEXT, "record_version": "2", "inputs": "1"}
+    assert not read_record(png_with_text(tmp_path / "saved.png", **text)).entries
 
 
 def test_the_flags_of_earlier_text_are_read(tmp_path):

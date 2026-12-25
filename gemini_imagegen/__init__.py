@@ -36,6 +36,7 @@ from .request import (
     UPSCALE_IMAGE_SIZES,
     ImageOptions,
     ImageRequest,
+    UpscaleRequest,
 )
 from .result import (
     GenerationResult,
@@ -113,6 +114,7 @@ __all__ = [
     "RequestOutcome",
     "SavedImage",
     "UnsavedImage",
+    "UpscaleRequest",
     "VideoFile",
     "YouTubeVideo",
     "__version__",

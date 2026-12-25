@@ -31,6 +31,7 @@ from gemini_imagegen import (
     RequestError,
     RequestOutcome,
     SavedImage,
+    UpscaleRequest,
     __version__,
     api,
     cli,
@@ -165,8 +166,7 @@ def test_inputs_and_mask(execute, flag):
 
 def test_upscale_needs_no_prompt(execute):
     assert run(["--upscale", "-i", "photo.jpg", "--image-size", "4K"]) == 0
-    assert sent(execute).prompt == ""
-    assert sent(execute).upscale is True
+    assert sent(execute) == UpscaleRequest(["photo.jpg"], "4K")
 
 
 def test_upscale_with_a_prompt_is_a_usage_error(execute, capsys):
@@ -326,7 +326,7 @@ def test_the_summary_names_a_format_that_was_asked_for(capsys):
     assert run(["A cat"]) == 0
     assert "Format" not in capsys.readouterr().out
     assert run(["A cat", "--format", "webp"]) == 0
-    assert "  Format: WEBP\n" in capsys.readouterr().out
+    assert "  Format: webp\n" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -451,13 +451,15 @@ def test_an_unwritable_output_directory_is_a_usage_error(fake_api, tmp_path, cap
 
 
 def test_a_warning_is_printed_once_and_the_librarys_logger_left_as_it_was(
-    fake_api, tmp_path, capsys
+    fake_api, tmp_path, capsys, monkeypatch
 ):
     library = logging.getLogger("gemini_imagegen")
     before = (library.level, library.propagate, list(library.handlers))
+    # As a library does that calls logging.warning().
+    monkeypatch.setattr(logging.getLogger(), "handlers", [logging.StreamHandler()])
     fake_api([response(blob_part(b"junk", "audio/wav"), image_part())])
     assert run(["A cat", "-o", str(tmp_path)]) == 0
-    assert capsys.readouterr().err.count("Warning: Skipped returned image 1") == 1
+    assert capsys.readouterr().err.count("Skipped returned image 1") == 1
     assert (library.level, library.propagate, library.handlers) == before
 
 
@@ -1023,7 +1025,6 @@ def configured(config_home, written):
 @pytest.mark.parametrize(
     ("written", "argv", "kept"),
     [
-        ('aspect = "16:9"\nnumber = 3', ["--upscale", "-i", "a.jpg", "--image-size", "4K"], {}),
         ('format = "jpeg"', ["A cat", "--transparent"], {}),
         ('format = "webp"', ["A cat", "--transparent"], {"output_format": "webp"}),
         ('aspect = "16:9"', ["A cat", "--aspect", "4:3"], {"aspect_ratio": "4:3"}),
@@ -1035,11 +1036,17 @@ def test_a_standing_choice_gives_way_to_what_leaves_it_no_room(
     configured(config_home, written)
     assert run(argv) == 0
     (job,) = jobs_of(execute)
-    assert (job.request.aspect_ratio, job.number, job.request.output_format) == (
+    assert (job.request.aspect_ratio, job.request.output_format) == (
         kept.get("aspect_ratio"),
-        1,
         kept.get("output_format"),
     )
+
+
+def test_an_upscale_drops_what_the_config_file_says_about_new_images(execute, config_home):
+    configured(config_home, 'aspect = "16:9"\nnumber = 3')
+    assert run(["--upscale", "-i", "a.jpg", "--image-size", "4K"]) == 0
+    (job,) = jobs_of(execute)
+    assert (job.request, job.number) == (UpscaleRequest(["a.jpg"], "4K"), 1)
 
 
 def test_an_error_says_which_value_came_from_the_config_file(execute, config_home, capsys):
@@ -1080,7 +1087,7 @@ def test_unset_keeps_the_config_file_from_setting_an_option(execute, config_home
 def test_unset_takes_the_name_of_an_option_that_has_a_value(execute, capsys):
     assert run(["A cat", "--unset", "name"]) == cli.EXIT_USAGE
     err = capsys.readouterr().err
-    assert "--unset takes one of: model, aspect, format, image-size" in err
+    assert "--unset takes one of: input, model, aspect, image-size, thinking" in err
     assert "'name' is not one" in err
     execute.assert_not_called()
 
@@ -1143,6 +1150,13 @@ def test_a_sweep_that_is_not_written_right_is_a_usage_error(execute, capsys, swe
     assert run(argv) == cli.EXIT_USAGE
     assert message in capsys.readouterr().err
     execute.assert_not_called()
+
+
+@pytest.mark.parametrize("printing", [["--json", "--quiet"], ["-q", "--json"], ["--js", "-qx"]])
+def test_a_document_is_printed_whatever_is_wrong_beside_json(capsys, printing):
+    assert run(["A cat", *printing]) == cli.EXIT_USAGE
+    out, err = capsys.readouterr()
+    assert json.loads(out)["error"] in err
 
 
 def errors_in(document):
@@ -2060,7 +2074,7 @@ def test_like_sends_the_input_an_image_was_made_from_wherever_the_run_went_since
     (tmp_path / "x.png").write_bytes(png_bytes("blue"))
     monkeypatch.chdir(tmp_path)
     fake_api([response(image_part("green"), image_part("blue"))])
-    request = ImageRequest(inputs=["other/x.png", "x.png"], upscale=True, image_size="4K")
+    request = UpscaleRequest(["other/x.png", "x.png"], "4K")
     saved = generate(
         request,
         "out",

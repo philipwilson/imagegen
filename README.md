@@ -341,7 +341,7 @@ gemini-imagegen --like output/gemini_20261219_123456_1.jpg --model pro -n 4
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", number=1, name=None, sidecar=False, client=None, on_saved=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `TypeError`, as it is for any function. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
+`generate_image(prompt, *, output_dir="output", number=1, name=None, sidecar=False, client=None, on_saved=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `TypeError`, as it is for any function. `UpscaleRequest(inputs, image_size, *, model="nb3", temperature=None, output_format=None, thinking_level=None)` enlarges images instead, and takes no prompt; `generate()` sends either kind of request. The values they refer to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
 
 The package itself is the interface: import from `gemini_imagegen`, not from the modules inside it, which can change between releases.
 
@@ -408,10 +408,14 @@ import logging
 
 logging.basicConfig(level=logging.INFO)
 
-# Masked edit, upscale, and video/PDF inputs
+# Masked edit, and video/PDF inputs
 result = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
-result = generate_image(inputs=["photo.jpg"], upscale=True, image_size="4K")  # no prompt
 result = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
+
+# Enlarge images without changing their content; there is no prompt
+from gemini_imagegen import UpscaleRequest
+
+result = generate(UpscaleRequest(["photo.jpg"], "4K"))
 
 # Saved as it came, with the request recorded in a .json file beside it
 result = generate_image(prompt="A fox in fresh snow", name="fox", sidecar=True)

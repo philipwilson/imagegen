@@ -2,7 +2,7 @@
 
 Modules that hold rules and do no I/O:
     models.py       the MODEL_SPECS table
-    request.py      ImageRequest and its validation
+    request.py      ImageRequest and UpscaleRequest, and their validation
     jobs.py         what execution.py is asked to do, and what it reports
     inputs.py       input types, classified by name
     formats.py      output formats and their encoders
@@ -26,6 +26,7 @@ Modules that do the work:
 
 The command line:
     cli.py          entry point and exit status
+    options.py      the table of options, from which the next three work
     arguments.py    the parser and its help text
     settings.py     option precedence, config file, --like and --sweep
     reporting.py    printed output and the JSON document
@@ -46,7 +47,7 @@ from .errors import GenerationError, GenerationInterrupted, RequestError
 from .execution import execute
 from .jobs import Job, Observer
 from .naming import DEFAULT_OUTPUT_DIR
-from .request import ImageOptions, ImageRequest
+from .request import ImageOptions, ImageRequest, UpscaleRequest
 from .result import GenerationResult, RequestOutcome
 
 __all__ = ["generate", "generate_image"]
@@ -55,7 +56,7 @@ log = logging.getLogger(__name__)
 
 
 def generate(
-    request: ImageRequest,
+    request: ImageRequest | UpscaleRequest,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     *,
     number: int = 1,
@@ -67,12 +68,12 @@ def generate(
     """Send request and save the returned images in output_dir.
 
     Args:
-        request: What to generate.
+        request: What to generate or to enlarge.
         output_dir: Created if needed. A relative path is resolved when the run
             starts.
         number: How many times to send the request. Each normally yields one
-            image. A request that fails does not stop the others, unless they
-            would fail for the same reason.
+            image, or one for each input of an upscale. A request that fails
+            does not stop the others, unless they would fail for the same reason.
         name: The start of the file names: 'sunset' gives sunset_1.jpg,
             sunset_2.jpg. The default is based on the current time. No file is
             overwritten: if the name is taken, it gets a suffix (sunset-2_1.jpg).
@@ -138,7 +139,7 @@ class _Listener(Observer):
 
 
 def generate_image(
-    prompt: str = "",
+    prompt: str,
     *,
     output_dir: Path | str = DEFAULT_OUTPUT_DIR,
     number: int = 1,

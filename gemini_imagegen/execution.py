@@ -11,13 +11,12 @@ from typing import TYPE_CHECKING
 from ._signals import signals_held
 from .api import Api, ApiError, Reach, connected
 from .errors import RequestError
-from .inputs import ImageFile
 from .jobs import Job, Observer, Report
 from .naming import SVG_SUFFIX, timed_name
 from .output import OutputFiles, longest_expected_end
 from .parts import InputPart, read_inputs
 from .records import record_of
-from .request import ImageRequest
+from .request import ImageRequest, Request, UpscaleRequest
 from .reservation import reserve
 from .result import GenerationResult, RequestOutcome, SavedImage, UnsavedImage
 
@@ -167,7 +166,9 @@ class _Progress:
         return Report(tuple(results), self._failure, interrupted)
 
     def _stopped_by(self, job: Job) -> Exception | None:
-        return self._stopped.get(None) or self._stopped.get(job.request.model)
+        # A failure that stops every request is the last one that is sent, so one that
+        # concerns the model came before it.
+        return self._stopped.get(job.request.model) or self._stopped.get(None)
 
 
 def _send(
@@ -193,10 +194,12 @@ def _send(
     except KeyboardInterrupt:
         progress.record(index, RequestOutcome(api.calls - calls_before, error="Interrupted"))
         raise
-    upscaled = [item.path for item in request.inputs if isinstance(item, ImageFile)]
+    upscaled: list[Path] = []
+    if isinstance(request, UpscaleRequest):
+        upscaled = [item.path for item in request.inputs]
     # Held, so that an interrupt never leaves a file that the report does not have.
     with signals_held():
-        images, unsaved = files.save(answer.images, upscaled if request.upscale else ())
+        images, unsaved = files.save(answer.images, upscaled)
         failure = files.failure
         outcome = RequestOutcome(
             api.calls - calls_before,
@@ -213,15 +216,16 @@ def _send(
     return outcome
 
 
-def _warn_about(request: ImageRequest, place: str, outcome: RequestOutcome) -> None:
+def _warn_about(request: Request, place: str, outcome: RequestOutcome) -> None:
     """Log what is missing from a response."""
     images = outcome.images
     if outcome.no_image is not None:
         log.warning("Response%s held no image: %s.", place, outcome.no_image.reason)
-    if request.svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
+    wanted_svg = isinstance(request, ImageRequest) and request.svg
+    if wanted_svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
         log.warning("Response%s held no SVG, only a raster image.", place)
     returned: list[SavedImage | UnsavedImage] = [*images, *outcome.unsaved]
-    if request.upscale and not all(image.source for image in returned):
+    if isinstance(request, UpscaleRequest) and not all(image.source for image in returned):
         log.warning(
             "Response%s held %d images for %d inputs%s; which is of which is not known.",
             place,

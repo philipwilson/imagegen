@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from .errors import RequestError
 from .naming import check_name
-from .request import ImageRequest
+from .request import Request, UpscaleRequest
 from .result import GenerationResult, RequestOutcome
 
 __all__ = ["Job", "Observer", "Report"]
@@ -20,7 +20,7 @@ class Job:
         name: The start of the file names. None stands for the current time.
     """
 
-    request: ImageRequest
+    request: Request
     number: int = 1
     name: str | None = None
 
@@ -35,7 +35,8 @@ class Job:
     @property
     def expected_images(self) -> int:
         """How many images the job should yield: one for each request, or upscaled input."""
-        return self.number * (len(self.request.inputs) if self.request.upscale else 1)
+        upscales = isinstance(self.request, UpscaleRequest)
+        return self.number * (len(self.request.inputs) if upscales else 1)
 
     def place(self, number: int) -> str:
         """Return ' 2/3' for the second of three requests, and nothing for an only one."""

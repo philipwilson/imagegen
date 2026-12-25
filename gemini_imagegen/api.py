@@ -19,7 +19,7 @@ from google.genai import types
 from .answer import Answer, UnreadableAnswerError, read_answer
 from .client import ApiKey, choose_client
 from .parts import InputPart, Role
-from .request import ImageRequest
+from .request import ImageRequest, Request, UpscaleRequest
 
 __all__ = ["Api", "ApiError", "Reach", "connected"]
 
@@ -100,15 +100,33 @@ class Api:
         self._client = client
         self.calls = 0
 
-    def ask(self, request: ImageRequest, parts: Sequence[InputPart], place: str = "") -> Answer:
+    def ask(self, request: Request, parts: Sequence[InputPart], place: str = "") -> Answer:
         """Send a request, and return the answer. Sends it again if the API is too busy.
 
         parts are the request's inputs, from read_inputs(). place identifies the request
         in the warning before each retry. Raises ApiError.
         """
         config = _config(request, vertexai=bool(self._client.vertexai))
-        contents: list[types.PartUnionDict] = [] if request.upscale else [request.prompt]
+        contents: list[types.PartUnionDict] = []
+        if isinstance(request, ImageRequest):
+            contents.append(request.prompt)
         contents.extend(_part(part) for part in parts)
+        answer = self._answer_to(request, contents, config, place)
+        # The SDK would do this itself if it read the answers (google-genai 3.9, December
+        # 2026). The API has not been seen to split an answer that has an image.
+        while answer.continuation:
+            config.continuation_token = answer.continuation
+            answer = answer.followed_by(self._answer_to(request, contents, config, place))
+        return answer
+
+    def _answer_to(
+        self,
+        request: Request,
+        contents: list[types.PartUnionDict],
+        config: types.GenerateContentConfig,
+        place: str,
+    ) -> Answer:
+        """Send a request until the API is not too busy to answer it. Raises ApiError."""
         waits = iter(_RETRY_WAITS_SECONDS)
         while True:
             self.calls += 1
@@ -129,9 +147,7 @@ class Api:
                 )
                 sleep(wait)
             except _CALL_FAILURES as e:
-                # Without a token, no request can be sent.
-                no_token = isinstance(e, google.auth.exceptions.GoogleAuthError)
-                raise ApiError(_message_of(e), Reach.ALL if no_token else Reach.REQUEST) from e
+                raise ApiError(_message_of(e), _reach_of(e)) from e
         http = response.sdk_http_response
         try:
             return read_answer((http and http.body) or "")
@@ -162,37 +178,35 @@ def connected(
             log.warning("Could not close the connection to the API: %s.", _message_of(e))
 
 
-def _config(request: ImageRequest, *, vertexai: bool) -> types.GenerateContentConfig:
+def _config(request: Request, *, vertexai: bool) -> types.GenerateContentConfig:
     """Return the SDK's generation config for request."""
-    task = None
-    if request.svg:
-        task = types.ImageTask.SVG_LAYERING
-    elif request.upscale:
-        task = types.ImageTask.UPSCALE
+    image = types.ImageConfig(image_size=request.image_size)
     config = types.GenerateContentConfig(
         response_modalities=list(request.spec.response_modalities),
-        image_config=types.ImageConfig(
-            aspect_ratio=request.effective_aspect_ratio,
-            image_size=request.image_size,
-            background=types.Background.TRANSPARENT if request.transparent else None,
-            task=task,
-        ),
         temperature=request.temperature,
         # Leaves reading the answer to answer.py. What the SDK raises for an answer that
         # it cannot read is no different from a bug (google-genai 3.9, December 2026).
         should_return_http_response=True,
     )
-    uses_preview_fields = (
-        request.transparent or request.svg or request.upscale or request.mask is not None
-    )
-    if uses_preview_fields and not vertexai:
-        config.http_options = types.HttpOptions(api_version=_PREVIEW_API_VERSION)
     if request.thinking_level is not None:
         config.thinking_config = types.ThinkingConfig(
             thinking_level=types.ThinkingLevel[request.thinking_level.upper()]
         )
-    if request.google_search:
-        config.tools = [types.Tool(google_search=types.GoogleSearch())]
+    if isinstance(request, UpscaleRequest):
+        image.task = types.ImageTask.UPSCALE
+        uses_preview_fields = True
+    else:
+        image.aspect_ratio = request.effective_aspect_ratio
+        if request.transparent:
+            image.background = types.Background.TRANSPARENT
+        if request.svg:
+            image.task = types.ImageTask.SVG_LAYERING
+        if request.google_search:
+            config.tools = [types.Tool(google_search=types.GoogleSearch())]
+        uses_preview_fields = request.transparent or request.svg or request.mask is not None
+    config.image_config = image
+    if uses_preview_fields and not vertexai:
+        config.http_options = types.HttpOptions(api_version=_PREVIEW_API_VERSION)
     return config
 
 
@@ -206,7 +220,13 @@ def _part(part: InputPart) -> types.Part:
     return types.Part(inline_data=blob, image_metadata=metadata)
 
 
-def _reach_of(error: genai_errors.APIError) -> Reach:
+def _reach_of(error: Exception) -> Reach:
+    if isinstance(error, google.auth.exceptions.GoogleAuthError):
+        # Without a token, no request can be sent. Getting one can also fail for a moment.
+        passing = isinstance(error, google.auth.exceptions.TransportError) or error.retryable
+        return Reach.REQUEST if passing else Reach.ALL
+    if not isinstance(error, genai_errors.APIError):
+        return Reach.REQUEST
     # 401 is about the credentials. The API answers a key that is not valid with 400 and
     # this reason (seen December 2026).
     if error.code == 401 or "API_KEY_INVALID" in str(error.details):

@@ -20,7 +20,7 @@ from typing import Any, cast
 
 from .inputs import ImageFile, Input, PdfFile, VideoFile, YouTubeVideo
 from .models import MODEL_SPECS
-from .request import ImageRequest
+from .request import Request, UpscaleRequest
 
 __all__ = [
     "RECORD_FORMAT",
@@ -43,7 +43,7 @@ _Types = tuple[type, ...]
 _TEXT: _Types = (str,)
 _OPTIONAL_TEXT: _Types = (str, type(None))
 _FLAG: _Types = (bool,)
-# The options that are stored as ImageRequest has them, with the types that they can have.
+# The options that are stored as the request has them, with the types that they can have.
 _PLAIN_OPTIONS: Mapping[str, _Types] = {
     "prompt": _TEXT,
     "aspect_ratio": _OPTIONAL_TEXT,
@@ -56,7 +56,16 @@ _PLAIN_OPTIONS: Mapping[str, _Types] = {
     "svg": _FLAG,
     "upscale": _FLAG,
 }
-# The other entries. The id identifies the model, because an alias can come to mean another.
+# What is stored for the options that an upscale does not have.
+_WITHOUT: Mapping[str, object] = {
+    "prompt": "",
+    "aspect_ratio": None,
+    "google_search": False,
+    "transparent": False,
+    "svg": False,
+    "mask": None,
+}
+# All entries. The id identifies the model, because an alias can come to mean another.
 _ENTRIES: Mapping[str, _Types] = {
     "format": _TEXT,
     "version": (int,),
@@ -126,7 +135,8 @@ class Record:
 
     Attributes:
         entries: The entries as stored, for display. Empty if nothing is recorded.
-        options: The recorded prompt and options, as arguments for ImageRequest.
+        options: The recorded prompt and options, by name. One of them is upscale, which
+            says what kind of request it was.
         withheld: The options that the request had but the record leaves out:
             'inputs' or 'mask'.
         image: The image that a sidecar was written for. None in a PNG's record.
@@ -138,20 +148,22 @@ class Record:
     image: RecordedImage | None = None
 
 
-def record_of(request: ImageRequest) -> dict[str, object]:
+def record_of(request: Request) -> dict[str, object]:
     """Return the record of request, for no particular image yet (see with_image).
 
     Options at their defaults are included, because the defaults can change. Paths
     are absolute, so that the record works from any directory.
     """
+    options = {**_WITHOUT, **vars(request), "upscale": isinstance(request, UpscaleRequest)}
+    mask = options["mask"]
     return {
         "format": RECORD_FORMAT,
         "version": RECORD_VERSION,
-        **{name: getattr(request, name) for name in _PLAIN_OPTIONS},
+        **{name: options[name] for name in _PLAIN_OPTIONS},
         "model": request.model,
         "model_id": request.model_id,
         "inputs": [_input_entry(item) for item in request.inputs],
-        "mask": None if request.mask is None else str(request.mask.absolute()),
+        "mask": None if mask is None else str(mask.absolute()),
         "withheld": [],
         "image": None,
     }
@@ -179,7 +191,7 @@ def with_image(record: Mapping[str, object], image: RecordedImage) -> dict[str, 
 def parse_record(entries: Mapping[str, object]) -> Record:
     """Check entries, a record as it was stored, and return them as a Record.
 
-    ImageRequest checks the values of the options when they are used. Raises ValueError,
+    The values of the options are checked when a request is made from them. Raises ValueError,
     whose message says what is wrong, for entries that record_of() would not write.
     """
     version = entries.get("version")
@@ -190,8 +202,15 @@ def parse_record(entries: Mapping[str, object]) -> Record:
         )
     _check_entries(entries, _ENTRIES)
     inputs = tuple(_input_from(entry) for entry in cast("list[object]", entries["inputs"]))
+    upscaled = len(inputs) if entries["upscale"] else 0
     mask, model_id = entries["mask"], entries["model_id"]
-    withheld = tuple(name for name in _LOCATED if name in cast("list[object]", entries["withheld"]))
+    withheld = tuple(cast("list[Any]", entries["withheld"]))
+    # Only the record in a PNG, which has no image entry, leaves anything out.
+    if withheld and (
+        entries["image"] is not None
+        or any(name not in _LOCATED or entries[name] for name in withheld)
+    ):
+        raise ValueError("what it says it leaves out does not fit the rest of it")
     options = {name: entries[name] for name in _PLAIN_OPTIONS} | {
         "model": alias_of(str(model_id)),
         "inputs": inputs,
@@ -201,7 +220,7 @@ def parse_record(entries: Mapping[str, object]) -> Record:
         entries,
         {name: value for name, value in options.items() if name not in withheld},
         withheld,
-        _image_from(cast("dict[str, Any] | None", entries["image"]), len(inputs)),
+        _image_from(cast("dict[str, Any] | None", entries["image"]), upscaled),
     )
 
 
@@ -236,13 +255,15 @@ def _file_from(entry: Mapping[str, Any]) -> RecordedFile:
     return RecordedFile(entry["name"], entry["bytes"], entry["sha256"])
 
 
-def _image_from(entry: Mapping[str, Any] | None, inputs: int) -> RecordedImage | None:
-    """Read the "image" entry of a record with this many inputs."""
+def _image_from(entry: Mapping[str, Any] | None, upscaled: int) -> RecordedImage | None:
+    """Read the "image" entry of a record. upscaled is how many images were enlarged."""
     if entry is None:
         return None
     _check_entries(entry, _IMAGE_ENTRIES)
     position, returned, source = entry["position"], entry["returned"], entry["source"]
-    if not 1 <= position <= returned or not (source is None or 1 <= source <= inputs):
+    # The source is only known if there was an image for each input, in the same order.
+    has_source = source is not None
+    if not 1 <= position <= returned or (has_source and (source, returned) != (position, upscaled)):
         raise ValueError("the place that it gives its image does not exist")
     return RecordedImage(
         _file_from(entry["file"]),

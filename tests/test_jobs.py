@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from gemini_imagegen import ImageRequest, RequestError
+from gemini_imagegen import ImageRequest, RequestError, UpscaleRequest
 from gemini_imagegen.jobs import Job
 
 
@@ -37,7 +37,7 @@ def test_a_name_with_a_control_character_is_refused_and_shown_escaped(name):
 
 def test_a_job_expects_an_image_of_every_input_it_upscales():
     inputs = ["a.png", "b.png"]
-    upscale = ImageRequest(inputs=inputs, upscale=True, image_size="4K")
+    upscale = UpscaleRequest(inputs, "4K")
     assert Job(upscale, number=3).expected_images == 6
     assert Job(ImageRequest("a cat", inputs=inputs), number=3).expected_images == 3
 

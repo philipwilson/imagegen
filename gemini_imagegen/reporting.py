@@ -1,50 +1,239 @@
-"""What gemini-imagegen prints: progress, request summaries and the JSON document."""
+"""What gemini-imagegen prints: progress, the paths of the files, or a JSON document."""
 
 import json
 import logging
 import os
 import sys
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
 from .inputs import location_of
-from .request import ImageRequest
-from .result import GenerationResult
-from .settings import Run
+from .jobs import Job, Observer, Report
+from .options import OPTIONS
+from .request import UpscaleRequest, is_set
+from .result import GenerationResult, RequestOutcome
+from .settings import Plan, Run
 
 __all__ = [
-    "Console",
-    "RunOutcome",
+    "JsonReporter",
+    "ProgressReporter",
+    "QuietReporter",
+    "Reporter",
     "StandardOutputError",
     "discard",
-    "document",
-    "format_count",
-    "library_log_sent_to",
-    "print_document",
-    "report_failure",
     "require_stdout",
-    "summary",
+    "warnings_printed",
     "write_stderr",
-    "write_stdout",
 ]
 
 
-@dataclass(frozen=True)
-class RunOutcome:
-    """The outcome of a run that finished, failed, was interrupted or was not sent."""
+class Reporter(Observer):
+    """Reports a command. The methods are called in the order in which they are defined.
 
-    run: Run
-    result: GenerationResult
-    error: str | None = None  # why it stopped early or was not sent
-    given_up: bool = False  # never started, because the command stopped first
+    This class prints what goes wrong, which every mode does, to standard error. Its
+    subclasses print the rest to standard output.
+    """
 
-    @property
-    def sent(self) -> bool:
-        """Whether the API was called at least once."""
-        return self.result.requests > 0
+    def __init__(self) -> None:
+        self.runs: Sequence[Run] = ()
+
+    def failed(self, error: str, usage: str = "") -> None:
+        """The command cannot be carried out. Nothing else is called after this."""
+        write_stderr(f"{usage}Error: {error}")
+
+    def planned(self, plan: Plan) -> None:
+        """The command is about to be carried out."""
+        self.runs = plan.runs
+        for notice in plan.notices:
+            write_stderr(notice)
+
+    def finished(self, job: int, number: int, outcome: RequestOutcome) -> None:  # noqa: ARG002
+        run = self.runs[job]
+        if outcome.error is not None:
+            where = f" ({run.sweep})" if run.swept else ""
+            write_stderr(f"Error generating image{where}: {outcome.error}")
+
+    def ended(self, report: Report) -> None:
+        """The command was carried out, as far as report says."""
+        if report.interrupted:
+            write_stderr("\nInterrupted.")
+            return
+        outcomes = [outcome for result in report.results for outcome in result.outcomes]
+        unsent = sum(outcome.attempts == 0 for outcome in outcomes)
+        failed = sum(outcome.error is not None for outcome in outcomes) - unsent
+        if failed and len(outcomes) > 1:
+            write_stderr(
+                f"{failed} of {_count(len(outcomes), 'request')} failed"
+                f"{f', and {unsent} not sent' if unsent else ''}."
+            )
+        elif not failed and not any(result.files for result in report.results):
+            write_stderr("No image was saved.")
+
+
+class ProgressReporter(Reporter):
+    """Prints each request before it is sent, and what came of it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._described: int | None = None  # the job that was described last
+
+    def planned(self, plan: Plan) -> None:
+        super().planned(plan)
+        if len(plan.runs) > 1:
+            requests = sum(run.job.number for run in plan.runs)
+            write_stdout(f"Sweep: {len(plan.runs)} runs, {_count(requests, 'request')}")
+
+    def sending(self, job: int, number: int) -> None:
+        run = self.runs[job]
+        if job != self._described:
+            self._described = job
+            if run.swept:
+                write_stdout(f"Sweep {job + 1}/{len(self.runs)}: {run.sweep}")
+            write_stdout(_summary(run.job))
+        write_stdout(f"Sending request{run.job.place(number)}...")
+
+    def finished(self, job: int, number: int, outcome: RequestOutcome) -> None:
+        for text in outcome.text:
+            write_stdout(f"Model response: {text}")
+        for image in outcome.images:
+            write_stdout(f"Saved: {image.path}")
+            if image.sidecar is not None:
+                write_stdout(f"Recorded: {image.sidecar}")
+            if image.preview is not None:
+                write_stdout(f"Saved: {image.preview} (SVG preview)")
+        super().finished(job, number, outcome)
+
+    def ended(self, report: Report) -> None:
+        super().ended(report)
+        saved = sum(len(result.files) for result in report.results)
+        if saved and not report.interrupted:
+            write_stdout(f"\nSaved {_count(saved, 'file')}")
+
+
+class QuietReporter(Reporter):
+    """Prints the path of each file that is saved, except for sidecars."""
+
+    def finished(self, job: int, number: int, outcome: RequestOutcome) -> None:
+        for path in outcome.files:
+            write_stdout(path)
+        super().finished(job, number, outcome)
+
+
+class JsonReporter(Reporter):
+    """Prints one JSON document when the command ends, however it ends."""
+
+    def failed(self, error: str, usage: str = "") -> None:
+        _print_document([], [], error)
+        super().failed(error, usage)
+
+    def ended(self, report: Report) -> None:
+        error = "Interrupted" if report.interrupted else None
+        if report.failure is not None:
+            error = str(report.failure)
+        _print_document(self.runs, report.results, error)
+        super().ended(report)
+
+
+def _summary(job: Job) -> str:
+    """Return a description of the job's request, with one option per line."""
+    request = job.request
+    values = dict(vars(request))
+    if isinstance(request, UpscaleRequest):
+        lines = [f"Request: upscale {_count(len(request.inputs), 'image')}"]
+    else:
+        # Show the prompt on one line, even if it has several.
+        prompt = " ".join(request.prompt.split())
+        lines = [
+            f"Request: {_count(job.number, 'image')}",
+            f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
+        ]
+        values["aspect_ratio"] = request.effective_aspect_ratio
+    lines.append(f"  Model: {request.model_id}")
+    for option in OPTIONS:
+        value = values.get(option.field)
+        if option.summary is not None and is_set(value):
+            lines.append(f"  {option.summary.format(value)}")
+    # List the inputs, because with --like they are not on the command line.
+    lines.extend(f"  Input: {location_of(item)}" for item in request.inputs)
+    return "\n".join(lines)
+
+
+def _count(count: int, noun: str) -> str:
+    """Return the count and its noun: '1 image', '3 images'."""
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def _print_document(
+    runs: Sequence[Run], results: Sequence[GenerationResult], error: str | None
+) -> None:
+    document = {
+        "files": [str(path) for result in results for path in result.files],
+        "runs": [
+            {
+                "sweep": dict(run.swept),
+                "files": [str(path) for path in result.files],
+                "requests": [_as_json(outcome) for outcome in result.outcomes],
+            }
+            # There are no results if the command was interrupted while it was planned.
+            for run, result in zip(runs, results, strict=False)
+        ],
+        "error": error,
+    }
+    # ASCII, so that it can be printed in any encoding.
+    write_stdout(json.dumps(document, indent=2, ensure_ascii=True))
+
+
+def _as_json(outcome: RequestOutcome) -> dict[str, object]:
+    def shown(path: Path | None) -> str | None:
+        return None if path is None else str(path)
+
+    return {
+        "attempts": outcome.attempts,
+        "images": [
+            {
+                "path": str(image.path),
+                "preview": shown(image.preview),
+                "no_preview_reason": image.no_preview_reason,
+                "sidecar": shown(image.sidecar),
+                "position": image.position,
+                "source": shown(image.source),
+                "converted": image.converted,
+            }
+            for image in outcome.images
+        ],
+        "unsaved": [
+            {"position": image.position, "reason": image.reason, "source": shown(image.source)}
+            for image in outcome.unsaved
+        ],
+        "text": list(outcome.text),
+        "no_image": None
+        if outcome.no_image is None
+        else {"kind": outcome.no_image.kind.value, "reason": outcome.no_image.reason},
+        "error": outcome.error,
+    }
+
+
+class _WarningPrinter(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        write_stderr(f"Warning: {record.getMessage()}")
+
+
+@contextmanager
+def warnings_printed() -> Iterator[None]:
+    """Print the library's warnings to standard error during the block."""
+    logger = logging.getLogger(__package__)
+    handler = _WarningPrinter(logging.WARNING)
+    propagate = logger.propagate
+    logger.addHandler(handler)
+    # Any library can give the root logger a handler, which would print them again.
+    logger.propagate = False
+    try:
+        yield
+    finally:
+        logger.propagate = propagate
+        logger.removeHandler(handler)
 
 
 class StandardOutputError(Exception):
@@ -103,155 +292,3 @@ def discard(stream: TextIO) -> None:
             os.dup2(nowhere, stream.fileno())
         finally:
             os.close(nowhere)
-
-
-class Console(logging.Handler):
-    """Prints log records: warnings to stderr and, if wanted, progress to stdout."""
-
-    def __init__(self, *, progress: bool) -> None:
-        super().__init__()
-        self._progress = progress
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if record.levelno >= logging.WARNING:
-            write_stderr(f"Warning: {record.getMessage()}")
-        elif self._progress:
-            write_stdout(record.getMessage())
-
-
-@contextmanager
-def library_log_sent_to(handler: logging.Handler) -> Iterator[None]:
-    """Send the library's log records to handler, and nowhere else, during the block."""
-    logger = logging.getLogger(__package__)
-    level, propagate = logger.level, logger.propagate
-    logger.setLevel(logging.INFO)
-    logger.propagate = False  # or handlers of parent loggers would print them again
-    logger.addHandler(handler)
-    try:
-        yield
-    finally:
-        logger.removeHandler(handler)
-        # Use setLevel(), because assigning logger.level would not clear the levels that
-        # child loggers have cached.
-        logger.setLevel(level)
-        logger.propagate = propagate
-
-
-def format_count(count: int, noun: str) -> str:
-    """Return the count and its noun: '1 image', '3 images'."""
-    return f"{count} {noun}{'' if count == 1 else 's'}"
-
-
-def summary(request: ImageRequest) -> str:
-    """Return a description of the request, with one option per line."""
-    if request.upscale:
-        lines = [f"Request: upscale {format_count(len(request.inputs), 'image')}"]
-    else:
-        # Show the prompt on one line, even if it has several.
-        prompt = " ".join(request.prompt.split())
-        lines = [
-            f"Request: {format_count(request.number, 'image')}",
-            f"  Prompt: {prompt[:80]}{'...' if len(prompt) > 80 else ''}",
-        ]
-    lines.append(f"  Model: {request.model_id}")
-    if request.effective_aspect_ratio is not None:
-        lines.append(f"  Aspect ratio: {request.effective_aspect_ratio}")
-    if request.temperature is not None:
-        lines.append(f"  Temperature: {request.temperature}")
-    if request.image_size is not None:
-        lines.append(f"  Image size: {request.image_size}")
-    if request.thinking_level is not None:
-        lines.append(f"  Thinking level: {request.thinking_level}")
-    if request.google_search:
-        lines.append("  Google Search grounding: enabled")
-    if request.transparent:
-        lines.append("  Background: transparent")
-    if request.svg:
-        lines.append("  Output: layered SVG with raster preview")
-    if request.mask is not None:
-        lines.append(f"  Mask: {request.mask} (edits limited to its white area)")
-    if request.output_format is not None:
-        lines.append(f"  Format: {request.output_format.upper()}")
-    # List the inputs, because with --like they are not on the command line.
-    lines.extend(f"  Input: {location_of(item)}" for item in request.inputs)
-    return "\n".join(lines)
-
-
-def document(outcomes: Sequence[RunOutcome], stopped: str | None) -> dict[str, object]:
-    """Return the document that --json prints.
-
-    stopped is the error that ended the command, if any. The document's own error
-    is that of the first failed run, or else stopped.
-    """
-
-    def paths(files: Iterable[Path]) -> list[str]:
-        return [str(path) for path in files]
-
-    def shown(path: Path | None) -> str | None:
-        return None if path is None else str(path)
-
-    # Leave out runs that were given up, because something else stopped the command.
-    errors = [
-        outcome.error for outcome in outcomes if outcome.error is not None and not outcome.given_up
-    ]
-    return {
-        "files": paths(path for outcome in outcomes for path in outcome.result.files),
-        "runs": [
-            {
-                "sweep": dict(outcome.run.swept),
-                "sent": outcome.sent,
-                "requests": outcome.result.requests,
-                "files": paths(outcome.result.files),
-                "sidecars": paths(outcome.result.sidecars),
-                "responses": [
-                    {
-                        "images": [
-                            {
-                                "path": str(image.path),
-                                "preview": shown(image.preview),
-                                "no_preview_reason": image.no_preview_reason,
-                                "sidecar": shown(image.sidecar),
-                                "position": image.position,
-                                "source": shown(image.source),
-                                "converted": image.converted,
-                            }
-                            for image in response.images
-                        ],
-                        "unsaved": [
-                            {
-                                "position": image.position,
-                                "reason": image.reason,
-                                "source": shown(image.source),
-                            }
-                            for image in response.unsaved
-                        ],
-                        "text": list(response.text),
-                        "no_image_reason": response.no_image_reason,
-                        "no_image_kind": (
-                            None if response.no_image_kind is None else response.no_image_kind.value
-                        ),
-                    }
-                    for response in outcome.result.responses
-                ],
-                "error": outcome.error,
-            }
-            for outcome in outcomes
-        ],
-        "error": next(iter(errors), stopped),
-    }
-
-
-def print_document(outcomes: Sequence[RunOutcome], stopped: str | None) -> None:
-    # ASCII, so that it can be printed in any encoding.
-    write_stdout(json.dumps(document(outcomes, stopped), indent=2, ensure_ascii=True))
-
-
-def report_failure(outcome: RunOutcome, progress: bool) -> None:
-    """Print to standard error that a run failed, and which files it saved."""
-    where = f" ({outcome.run.sweep})" if outcome.run.swept else ""
-    write_stderr(f"Error generating image{where}: {outcome.error}")
-    files = outcome.result.files
-    if progress and files:
-        write_stderr(f"The run stopped early, after saving {format_count(len(files), 'file')}:")
-        for saved_file in files:
-            write_stderr(f"  {saved_file}")

@@ -1,180 +1,113 @@
-"""Prepares requests, sends them, and cleans up afterwards."""
+"""Carries out jobs: reads their inputs, sends their requests and saves the images."""
 
-import json
+from __future__ import annotations
+
 import logging
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
-from functools import cache, partial
+from contextlib import ExitStack
 from pathlib import Path
-from time import sleep
-
-from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types
-from pydantic import ValidationError
+from typing import TYPE_CHECKING
 
 from ._signals import signals_held
-from .client import CLIENT_ERRORS, ApiKey, choose_client, closed_afterwards, message_of
-from .errors import (
-    GenerationError,
-    GenerationInterrupted,
-    OutputError,
-    RequestError,
-    UnreadableResponseError,
-)
-from .inputs import ImageFile
-from .naming import DEFAULT_OUTPUT_DIR, check_name, timed_name
-from .output import (
-    SVG_SUFFIX,
-    OutputFiles,
-    ResponseImages,
-    WriteError,
-    group_images,
-    longest_expected_suffix,
-)
-from .parts import input_part, mask_edit_parts, reading_once
+from .answer import Answer
+from .api import Api, ApiError, Reach, connected
+from .errors import RequestError
+from .jobs import Job, Observer, Report
+from .naming import SVG_SUFFIX, timed_name
+from .output import OutputFiles, WriteError, longest_expected_end
+from .parts import InputPart, read_inputs
 from .records import record_of
-from .request import ImageRequest
+from .request import ImageRequest, Request, UpscaleRequest
 from .reservation import reserve
-from .result import GenerationResult, ResponseOutcome
-from .translation import ModelResponse, build_config, build_contents, read_response
+from .result import GenerationResult, RequestOutcome, SavedImage, UnsavedImage
 
-__all__ = ["PreparedRun", "prepared"]
+if TYPE_CHECKING:
+    from google import genai
+
+    from .client import ApiKey
+
+__all__ = ["execute"]
 
 log = logging.getLogger(__name__)
 
-# Failures with causes outside this program: the API, the network and the disk.
-_EXPECTED_FAILURES: tuple[type[Exception], ...] = (
-    *CLIENT_ERRORS,
-    UnreadableResponseError,
-    OSError,
-)
 
-# Statuses to retry: 429 (sending too fast) and 503 (model overloaded). The codes
-# were checked against a local server (December 2026), because the live API cannot
-# be made to return them on demand. Two waits make three attempts.
-_RETRIED_STATUSES = (429, 503)
-_RETRY_WAITS_SECONDS = (2, 8)
-
-# Raised by the SDK for JSON of the wrong shape, such as a number in place of a list.
-_WRONG_SHAPE: tuple[type[Exception], ...] = (TypeError, AttributeError, KeyError, IndexError)
-# The prefix of the SDK functions that parse an answer (google-genai 3.9, December
-# 2026).
-_SDK_RESPONSE_READER = "_GenerateContentResponse_from_"
-
-
-@dataclass(frozen=True)
-class PreparedRun:
-    """A request whose inputs are read and whose output name is claimed.
-
-    send() sends it, and returns or raises as generate() does. It can be called
-    once, inside the prepared() block. Otherwise it raises RuntimeError.
-    """
-
-    request: ImageRequest
-    send: Callable[[], GenerationResult]
-
-
-@contextmanager
-def prepared(
-    requests: Sequence[tuple[ImageRequest, str | None]],
-    output_dir: Path | str = DEFAULT_OUTPUT_DIR,
+def execute(
+    jobs: Sequence[Job],
+    output_dir: Path | str,
     *,
     sidecar: bool = False,
     client: genai.Client | None = None,
     find_key: Callable[[], ApiKey | None] | None = None,
-    on_saved: Callable[[Path], None] | None = None,
-) -> Iterator[tuple[PreparedRun, ...]]:
-    """Prepare requests for sending. Each is paired with the name for its files.
+    observer: Observer | None = None,
+) -> Report:
+    """Send the requests of every job, one after the other, and save the images.
 
-    Everything that can fail without sending is done before the block starts, in
-    this order: each input file is read, the client is created if none is given,
-    and each name is claimed in output_dir. Requests that share a file send the
-    same bytes, because it is read only once. Leaving the block releases the
-    names and closes a client created here. find_key is passed to choose_client().
+    Everything that can fail without sending is done first, in this order: each input
+    file is read, the client is created if none is given, and a name for the files of
+    each job is claimed in output_dir. client and find_key are passed to connected().
 
-    The other arguments are those of generate(), except that an exception raised
-    by on_saved ends the run. Raises RequestError and CredentialsError as
-    generate() does.
+    A request that fails does not stop those after it, unless they would fail for the
+    same reason: a file cannot be written, the key is not valid, or the model's quota is
+    used up. An interrupt stops them all.
+
+    Returns a report of every request, however the execution ended. Raises RequestError
+    or CredentialsError if nothing could be sent, and whatever observer raises.
     """
-    if not isinstance(output_dir, (str, Path)):
-        raise RequestError(f"output_dir must be a path, not {type(output_dir).__name__}")
+    directory = _checked_directory(output_dir)
     # Accept only a bool. The string 'false' is truthy, and a sidecar stores the prompt.
     if not isinstance(sidecar, bool):
         raise RequestError(f"sidecar must be True or False, not {type(sidecar).__name__}")
-    if on_saved is not None and not callable(on_saved):
-        raise RequestError(f"on_saved must be a function, not {type(on_saved).__name__}")
-    directory = Path(output_dir)
-    if "\0" in str(directory):
+    observer = observer or Observer()
+    progress = _Progress(jobs)
+    files: list[OutputFiles] = []
+    try:
+        parts = read_inputs(job.request for job in jobs)
+        with ExitStack() as stack:
+            api = stack.enter_context(connected(client, find_key))
+            files = _output_files(stack, jobs, directory, sidecar=sidecar)
+            for index, number in progress.requests_to_send():
+                observer.sending(index, number)
+                outcome = _send(api, index, number, parts[index], files[index], progress)
+                observer.finished(index, number, outcome)
+        return progress.report()
+    except KeyboardInterrupt:
+        return progress.report(interrupted=True)
+    except Exception as e:
+        # Such as a bug. Add the files already saved to the traceback.
+        if written := [str(path) for job_files in files for path in job_files.written]:
+            e.add_note(f"Saved before this error: {', '.join(written)}")
+        raise
+
+
+def _checked_directory(output_dir: object) -> Path:
+    if not isinstance(output_dir, (str, Path)):
+        raise RequestError(f"output_dir must be a path, not {type(output_dir).__name__}")
+    if "\0" in str(output_dir):
         raise RequestError("The output directory's name cannot hold a null character")
-    for _, name in requests:
-        check_name(name)
-    # Cache the files' contents, and the parts built from them.
-    read = reading_once()
-    read_input = cache(partial(input_part, read=read))
-    read_mask_edit = cache(partial(mask_edit_parts, read=read))
-    contents = [build_contents(request, read_input, read_mask_edit) for request, _ in requests]
-    with ExitStack() as stack:
-        if client is None:
-            client = stack.enter_context(closed_afterwards(choose_client(find_key)))
-        names = stack.enter_context(ExitStack())
-        ended = False
-        sent: set[OutputFiles] = set()
-
-        def send(
-            request: ImageRequest, content: list[types.PartUnionDict], files: OutputFiles
-        ) -> GenerationResult:
-            if ended:
-                raise RuntimeError("This run's prepared() block has ended; nothing was sent")
-            if files in sent:
-                raise RuntimeError("This run was sent already; nothing was sent again")
-            sent.add(files)
-            return _send(request, content, client, files)
-
-        runs = []
-        try:
-            for (request, name), content in zip(requests, contents, strict=True):
-                files = _output_files(names, request, directory, name, sidecar, on_saved)
-                runs.append(PreparedRun(request, partial(send, request, content, files)))
-            yield tuple(runs)
-        finally:
-            ended = True
-            # An interrupt before this is held still leaves the names to stack.
-            with signals_held():
-                names.close()
+    return Path(output_dir)
 
 
 def _output_files(
-    names: ExitStack,
-    request: ImageRequest,
-    directory: Path,
-    name: str | None,
-    sidecar: bool,
-    on_saved: Callable[[Path], None] | None,
-) -> OutputFiles:
-    """Claim a name for the run's files until names unwinds, and return their writer.
+    stack: ExitStack, jobs: Sequence[Job], directory: Path, *, sidecar: bool
+) -> list[OutputFiles]:
+    """Claim a name for the files of each job until stack unwinds, and return their writers.
 
-    Raises RequestError if the directory cannot be written to, the name is too long,
-    or the sidecar could not be written. Checking this before sending avoids paying
-    for images that cannot be saved.
+    Raises RequestError if the directory cannot be written to, a name is too long, or a
+    sidecar could not be written. Checking this before sending avoids paying for images
+    that cannot be saved.
     """
-    # An upscale is one request that returns an image for each input.
-    expected = len(request.inputs) if request.upscale else request.number
+    default_name = timed_name()
+    wanted = [
+        (default_name if job.name is None else job.name, longest_expected_end(job.expected_images))
+        for job in jobs
+    ]
     try:
-        reservation = reserve(
-            names,
-            directory,
-            timed_name() if name is None else name,
-            longest_expected_suffix(expected),
-        )
-        return OutputFiles(
-            reservation,
-            request.output_format,
-            request.metadata(),
-            record=record_of(request) if sidecar else None,
-            on_saved=on_saved,
-        )
+        return [
+            OutputFiles(
+                reservation, job.request.output_format, record_of(job.request), sidecar=sidecar
+            )
+            for job, reservation in zip(jobs, reserve(stack, directory, wanted), strict=True)
+        ]
     except OSError as e:
         raise RequestError(
             f"Cannot write to the output directory {directory}: {e.strerror or e}"
@@ -184,199 +117,120 @@ def _output_files(
         raise RequestError(f"The request cannot be recorded in a sidecar: {e}") from e
 
 
+class _Progress:
+    """What has come of each job's requests, and which of the others are not to be sent."""
+
+    def __init__(self, jobs: Sequence[Job]) -> None:
+        self.jobs = jobs
+        self._outcomes: list[list[RequestOutcome]] = [[] for _ in jobs]
+        self._failure: Exception | None = None
+        # The failure that keeps the requests to a model from being sent. None stands
+        # for every model.
+        self._stopped: dict[str | None, Exception] = {}
+
+    def requests_to_send(self) -> Iterator[tuple[int, int]]:
+        """Yield a job's index and the number of its request, as long as there is one to send."""
+        for index, job in enumerate(self.jobs):
+            for number in range(1, job.number + 1):
+                if self._stopped_by(job) is not None:
+                    break
+                yield index, number
+
+    def record(
+        self, index: int, outcome: RequestOutcome, failures: Sequence[ApiError | WriteError]
+    ) -> None:
+        """Add the outcome of the next request of the job at index, and what failed, in order."""
+        self._outcomes[index].append(outcome)
+        for failure in failures:
+            self._failure = self._failure or failure
+            # The later files would go to the same directory as one that cannot be written.
+            reach = failure.reach if isinstance(failure, ApiError) else Reach.ALL
+            if reach is not Reach.REQUEST:
+                model = self.jobs[index].request.model if reach is Reach.MODEL else None
+                self._stopped.setdefault(model, failure)
+
+    def report(self, *, interrupted: bool = False) -> Report:
+        """Return the report, in which a request that was not sent has the reason why."""
+        results = []
+        for job, outcomes in zip(self.jobs, self._outcomes, strict=True):
+            stopped_by = self._stopped_by(job)
+            reason = "the run was interrupted"
+            if stopped_by is not None:
+                reason = f"an earlier request failed: {stopped_by}"
+            rest = [RequestOutcome(error=f"Not sent, because {reason}")]
+            results.append(GenerationResult((*outcomes, *rest * (job.number - len(outcomes)))))
+        return Report(tuple(results), self._failure, interrupted)
+
+    def _stopped_by(self, job: Job) -> Exception | None:
+        # A failure that stops every request is the last one that is sent, so one that
+        # concerns the model came before it.
+        return self._stopped.get(job.request.model) or self._stopped.get(None)
+
+
 def _send(
-    request: ImageRequest,
-    contents: list[types.PartUnionDict],
-    client: genai.Client,
+    api: Api,
+    index: int,
+    number: int,
+    parts: Sequence[InputPart],
     files: OutputFiles,
-) -> GenerationResult:
-    """Send the request request.number times, saving the images of each response.
+    progress: _Progress,
+) -> RequestOutcome:
+    """Send a request of the job at index, save its images, and record the outcome.
 
-    Logs each request, the model's text, and a warning for a response without an
-    image.
+    If the request fails or is interrupted after a part of its answer, the images in that
+    part are saved too. Logs a warning for an answer without the images that were asked for.
     """
-    config = build_config(request, vertexai=bool(client.vertexai))
-    request_count = 0
-
-    def ask() -> types.GenerateContentResponse:
-        nonlocal request_count
-        request_count += 1
-        return client.models.generate_content(
-            model=request.model_id, contents=contents, config=config
-        )
-
-    # One entry for each response received. The last may still be in progress.
-    history: list[ResponseOutcome | _InProgress] = []
-
-    def result() -> GenerationResult:
-        return GenerationResult(
-            tuple(_finalise_outcome(request, entry) for entry in history), request_count
-        )
-
+    job = progress.jobs[index]
+    request, place = job.request, job.place(number)
+    calls_before = api.calls
+    answer = Answer()
+    refusal: ApiError | None = None
+    interrupt: KeyboardInterrupt | None = None
     try:
-        for i in range(request.number):
-            label = f" {i + 1}/{request.number}" if request.number > 1 else ""
-            log.info("Sending request%s...", label)
-            answer = read_response(_response(ask, label))
-            history.append(received := _InProgress(answer, ResponseImages(len(answer.images))))
-            groups = group_images(answer.images)
-            received.images.returned = len(groups)
-            for text in answer.text:
-                log.info("Model response: %s", text)
-            files.save_groups(
-                groups,
-                received.images,
-                images_match_inputs=_images_match_inputs(request, answer, len(groups)),
-            )
-            # A single assignment, so that an interrupt at any point finds the
-            # response in the history exactly once.
-            history[-1] = outcome = _outcome(request, received, finished=True)
-            matched = _images_match_inputs(request, answer, len(groups))
-            del answer, groups, received  # frees the image data
-            saved = outcome.images
-            if request.svg and saved and all(image.path.suffix != SVG_SUFFIX for image in saved):
-                log.warning("Response%s held no SVG, only a raster image.", label)
-            returned = len(saved) + len(outcome.unsaved)
-            if request.upscale and not matched:
-                log.warning(
-                    "Response%s held %d images for %d inputs%s; which is of which is not known.",
-                    label,
-                    returned,
-                    len(request.inputs),
-                    ", in more than one candidate" if returned == len(request.inputs) else "",
-                )
-            if outcome.no_image_reason is not None:
-                log.warning("Response%s held no image: %s.", label, outcome.no_image_reason)
-        # Here, so that an interrupt from now on is raised with the result too.
-        return result()
+        for response in api.ask(request, parts, place):
+            answer = answer.followed_by(response)
+    except ApiError as e:
+        refusal = e
     except KeyboardInterrupt as e:
-        raise GenerationInterrupted(result()) from e
-    except _EXPECTED_FAILURES as e:
-        try:
-            failure = OutputError if isinstance(e, WriteError) else GenerationError
-            raise failure(message_of(e), result()) from e
-        except KeyboardInterrupt as interrupt:
-            raise GenerationInterrupted(result()) from interrupt
-    except Exception as e:
-        # A bug, here or in the SDK. Add the files already saved to the traceback.
-        # Read them from the history directly, because _outcome() may have failed.
-        on_disk = [str(path) for entry in history for path in _files_saved_in(entry)]
-        if on_disk:
-            e.add_note(f"Saved before this error: {', '.join(on_disk)}")
-        raise
+        interrupt = e
+    upscaled: list[Path] = []
+    if isinstance(request, UpscaleRequest):
+        upscaled = [item.path for item in request.inputs]
+    # Held, so that an interrupt never leaves a file that the report does not have.
+    with signals_held():
+        images, unsaved = files.save(answer.images, upscaled)
+        failures = [failure for failure in (refusal, files.failure) if failure is not None]
+        errors = [*(["Interrupted"] if interrupt else []), *map(str, failures)]
+        outcome = RequestOutcome(
+            api.calls - calls_before,
+            images,
+            unsaved,
+            answer.text,
+            # Images that could not be written were usable.
+            None if images or errors else answer.no_image,
+            "; ".join(errors) or None,
+        )
+        progress.record(index, outcome, failures)
+    if interrupt is not None:
+        raise interrupt
+    _warn_about(request, place, outcome)
+    return outcome
 
 
-@dataclass(frozen=True)
-class _InProgress:
-    """A response whose images are still being saved."""
-
-    answer: ModelResponse
-    images: ResponseImages
-
-
-def _files_saved_in(entry: "ResponseOutcome | _InProgress") -> list[Path]:
-    """Return every image file saved from a response, including previews."""
-    saved = entry.images if isinstance(entry, ResponseOutcome) else entry.images.saved
-    return [path for image in saved for path in image.files]
-
-
-def _finalise_outcome(
-    request: ImageRequest, entry: "ResponseOutcome | _InProgress"
-) -> ResponseOutcome:
-    """Return entry as an outcome, whether or not all its images were saved."""
-    if isinstance(entry, ResponseOutcome):
-        return entry
-    return _outcome(request, entry, finished=False)
-
-
-def _images_match_inputs(
-    request: ImageRequest, answer: ModelResponse, returned: int | None
-) -> bool:
-    """Return whether the images of an upscale can be matched to its inputs by position.
-
-    The API returns one image for each input, in order (seen December 2026).
-    Images cannot be matched if there are more or fewer of them than inputs, or if
-    they come from more than one candidate.
-    """
-    if not request.upscale or returned != len(request.inputs):
-        return False
-    return len({image.candidate for image in answer.images}) == 1
-
-
-def _outcome(request: ImageRequest, received: _InProgress, *, finished: bool) -> ResponseOutcome:
-    """Build the outcome of a response from its images' progress.
-
-    finished is False if the run stopped before all images were saved. The
-    outcome then has no reason for a missing image, unless the response held no
-    image data at all.
-    """
-    answer, images = received.answer, received.images
-    saved, unsaved = tuple(images.saved), images.all_unsaved()
-    # images.returned is None until the parts are grouped. The number of parts is no
-    # substitute, because an SVG and its preview are two parts of one image.
-    if _images_match_inputs(request, answer, images.returned):
-        sources = [item.path for item in request.inputs if isinstance(item, ImageFile)]
-        saved = tuple(replace(image, source=sources[image.position - 1]) for image in saved)
-        unsaved = tuple(replace(image, source=sources[image.position - 1]) for image in unsaved)
-    explained = finished or not any(image.data for image in answer.images)
-    kind, reason = answer.no_image if explained and not saved else (None, None)
-    return ResponseOutcome(saved, answer.text, reason, kind, unsaved)
-
-
-def _response(
-    ask: Callable[[], types.GenerateContentResponse], label: str
-) -> types.GenerateContentResponse:
-    """Return the API's response to one request, retrying while the API is too busy.
-
-    label identifies the request in the warning before each retry. Raises
-    UnreadableResponseError, or any client error, including the last refusal.
-    """
-    waits = iter(_RETRY_WAITS_SECONDS)
-    while True:
-        try:
-            return ask()
-        except json.JSONDecodeError as e:
-            # The SDK does not wrap this error when an HTTP 200 answer is not JSON,
-            # such as a proxy's error page (seen against a local transport, December
-            # 2026).
-            raise UnreadableResponseError(f"The API's answer was not JSON: {e}") from e
-        except ValidationError as e:
-            # The SDK does not wrap this error either, when the JSON does not fit the
-            # response model, such as image data that is not base64 (seen the same way,
-            # December 2026). A ValidationError of any other model is a bug.
-            if e.title != types.GenerateContentResponse.__name__:
-                raise
-            first = e.errors()[0]
-            where = ".".join(str(step) for step in first["loc"])
-            raise UnreadableResponseError(
-                f"The API's answer could not be read: {first['msg']} (at {where})"
-            ) from e
-        except genai_errors.APIError as e:
-            wait = next(waits, None)
-            if wait is None or e.code not in _RETRIED_STATUSES:
-                raise
-            log.warning(
-                "Request%s was refused (HTTP %d); sending it again in %d seconds.",
-                label,
-                e.code,
-                wait,
-            )
-            sleep(wait)
-        except _WRONG_SHAPE as e:
-            # A bug can raise these too, so check where the error came from.
-            if not _raised_reading_the_answer(e):
-                raise
-            raise UnreadableResponseError(
-                f"The API's answer could not be read: it is not shaped as a response is "
-                f"({type(e).__name__}: {e})"
-            ) from e
-
-
-def _raised_reading_the_answer(error: Exception) -> bool:
-    """Return whether error was raised while the SDK was parsing an answer."""
-    traceback = error.__traceback__
-    while traceback is not None:
-        if traceback.tb_frame.f_code.co_name.startswith(_SDK_RESPONSE_READER):
-            return True
-        traceback = traceback.tb_next
-    return False
+def _warn_about(request: Request, place: str, outcome: RequestOutcome) -> None:
+    """Log what is missing from a response."""
+    images = outcome.images
+    if outcome.no_image is not None:
+        log.warning("Response%s held no image: %s.", place, outcome.no_image.reason)
+    wanted_svg = isinstance(request, ImageRequest) and request.svg
+    if wanted_svg and images and all(image.path.suffix != SVG_SUFFIX for image in images):
+        log.warning("Response%s held no SVG, only a raster image.", place)
+    returned: list[SavedImage | UnsavedImage] = [*images, *outcome.unsaved]
+    if isinstance(request, UpscaleRequest) and not all(image.source for image in returned):
+        log.warning(
+            "Response%s held %d images for %d inputs%s; which is of which is not known.",
+            place,
+            len(returned),
+            len(request.inputs),
+            ", in more than one candidate" if len(returned) == len(request.inputs) else "",
+        )

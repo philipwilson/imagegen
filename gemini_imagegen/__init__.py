@@ -13,7 +13,6 @@ from .errors import (
     GenerationError,
     GenerationInterrupted,
     ImagegenError,
-    OutputError,
     RequestError,
 )
 from .formats import OUTPUT_FORMATS
@@ -34,12 +33,19 @@ from .request import (
     CUSTOM_DIMENSION_MAX,
     CUSTOM_DIMENSION_MIN,
     DEFAULT_ASPECT_RATIO,
-    METADATA_KEYS,
     UPSCALE_IMAGE_SIZES,
     ImageOptions,
     ImageRequest,
+    UpscaleRequest,
 )
-from .result import GenerationResult, NoImageKind, ResponseOutcome, SavedImage, UnsavedImage
+from .result import (
+    GenerationResult,
+    NoImage,
+    NoImageKind,
+    RequestOutcome,
+    SavedImage,
+    UnsavedImage,
+)
 
 if TYPE_CHECKING:
     from .client import API_KEY_VARIABLES, REQUEST_TIMEOUT_SECONDS, create_client
@@ -83,7 +89,6 @@ __all__ = [
     "DEFAULT_MODEL",
     "DEFAULT_OUTPUT_DIR",
     "IMAGE_SIZES",
-    "METADATA_KEYS",
     "MODEL_SPECS",
     "OUTPUT_FORMATS",
     "PANORAMIC_ASPECT_RATIOS",
@@ -102,13 +107,14 @@ __all__ = [
     "ImagegenError",
     "Input",
     "ModelSpec",
+    "NoImage",
     "NoImageKind",
-    "OutputError",
     "PdfFile",
     "RequestError",
-    "ResponseOutcome",
+    "RequestOutcome",
     "SavedImage",
     "UnsavedImage",
+    "UpscaleRequest",
     "VideoFile",
     "YouTubeVideo",
     "__version__",

@@ -4,12 +4,9 @@ The order of precedence is decided here. The CLI only supplies a function that r
 .env file, which this module does not know.
 """
 
-import importlib
-import logging
 import os
 import re
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import google.auth
@@ -17,23 +14,17 @@ import google.auth.credentials
 import google.auth.exceptions
 from google import genai
 from google.auth.credentials import with_scopes_if_required
-from google.genai import errors as genai_errors
 from google.genai import types
 
 from .errors import CredentialsError
 
 __all__ = [
     "API_KEY_VARIABLES",
-    "CLIENT_ERRORS",
     "REQUEST_TIMEOUT_SECONDS",
     "ApiKey",
     "choose_client",
-    "closed_afterwards",
     "create_client",
-    "message_of",
 ]
-
-log = logging.getLogger(__name__)
 
 # Environment variables that can hold an API key, in order of precedence. The
 # first is this package's own. The SDK reads the other two, in the same order.
@@ -47,7 +38,6 @@ _YES = ("true", "1")
 _ADC_FILE_VARIABLE = "GOOGLE_APPLICATION_CREDENTIALS"
 _QUOTA_PROJECT_VARIABLE = "GOOGLE_CLOUD_QUOTA_PROJECT"
 _LOCATION = re.compile(r"[A-Za-z0-9-]+")
-_LONGEST_API_MESSAGE = 1000
 # The scope that the SDK asks for when it loads the credentials itself. Without it, a
 # service account's token request names no scope (seen against a local server,
 # December 2026).
@@ -57,31 +47,6 @@ _VERTEX_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 # API accepted at this length (verified December 2026). A 4K image took under a
 # minute.
 REQUEST_TIMEOUT_SECONDS = 600
-
-
-def _transport_errors() -> tuple[type[Exception], ...]:
-    """Return the base error of each installed HTTP library that the SDK can use.
-
-    The SDK does not wrap connection failures and timeouts in its own errors.
-    """
-    found = []
-    for name in ("httpx2", "httpx"):
-        try:
-            found.append(importlib.import_module(name).HTTPError)
-        except ImportError:
-            continue
-    return tuple(found)
-
-
-# What a call through the client can raise for reasons outside this program. The
-# second and third are SDK errors that do not derive from APIError.
-CLIENT_ERRORS: tuple[type[Exception], ...] = (
-    genai_errors.APIError,
-    genai_errors.UnknownApiResponseError,
-    genai_errors.ContinuationInterruptedError,
-    google.auth.exceptions.GoogleAuthError,
-    *_transport_errors(),
-)
 
 
 # What loading Application Default Credentials can raise for a bad file. An OSError
@@ -154,7 +119,7 @@ def choose_client(find_key: Callable[[], ApiKey | None] | None) -> genai.Client:
         )
 
     # The project becomes part of the URL, where the HTTP library raises an error that is
-    # not in CLIENT_ERRORS (seen with httpx2 2.18, December 2026).
+    # not in api.py's list (seen with httpx2 2.18, December 2026).
     if not _is_printable_ascii(str(project)):
         raise CredentialsError(
             "Cannot use the Google Cloud project: it has a character that is not printable ASCII"
@@ -325,58 +290,3 @@ def _adc_message(error: Exception | None, vertex_variables: Sequence[str]) -> st
     if path:
         return f"{start}, and the file that {_ADC_FILE_VARIABLE} names {state}"
     return f"{start}, and the file that `{_ADC_LOGIN}` wrote {state}. Run it again to replace it."
-
-
-def message_of(error: BaseException) -> str:
-    """Return an error's message for display, or its type's name if it has none.
-
-    The text of an API error holds the whole answer as a Python dict, and that of a
-    google-auth error can be a tuple (google-genai 3.9 and google-auth 2.63, December
-    2026). Only the message in them is returned, on one line.
-    """
-    if isinstance(error, genai_errors.APIError):
-        answered = _one_line(f"The API answered HTTP {error.code} {error.status or ''}")
-        message = _one_line(str(error.message or ""))
-        if not message and not _is_googles(error.details):
-            # Such as a proxy's answer, which has nothing else to show.
-            message = _one_line(str(error.details or ""))
-        if len(message) > _LONGEST_API_MESSAGE:  # a proxy's whole error page, for one
-            message = f"{message[:_LONGEST_API_MESSAGE]}..."
-        return f"{answered}: {message}" if message else answered
-    if isinstance(error, google.auth.exceptions.GoogleAuthError) and error.args:
-        return _one_line(str(error.args[0])) or type(error).__name__
-    return str(error) or type(error).__name__
-
-
-def _is_googles(answer: object) -> bool:
-    """Return whether an error's answer has the layout of Google's APIs."""
-    return isinstance(answer, dict) and isinstance(answer.get("error"), dict)
-
-
-def _one_line(text: str) -> str:
-    """Return text from an answer on one line, with its control characters escaped.
-
-    They could change what a terminal shows.
-    """
-    return "".join(
-        letter if letter.isprintable() else letter.encode("unicode_escape").decode()
-        for letter in " ".join(text.split())
-    )
-
-
-_CLOSE_FAILURES: tuple[type[Exception], ...] = (*CLIENT_ERRORS, OSError)
-
-
-@contextmanager
-def closed_afterwards(client: genai.Client) -> Iterator[genai.Client]:
-    """Yield client and close it afterwards.
-
-    A failure to close is only logged, so that it cannot hide the block's outcome.
-    """
-    try:
-        yield client
-    finally:
-        try:
-            client.close()
-        except _CLOSE_FAILURES as e:
-            log.warning("Could not close the connection to the API: %s.", message_of(e))

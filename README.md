@@ -107,7 +107,7 @@ gemini-imagegen --image-size 1280x720 "Video thumbnail of a rocket launch"
 # Masked edit (nb3 only): change only the white area of a PNG mask
 gemini-imagegen -i photo.jpg --mask sky.png "Add a hot air balloon"
 
-# Upscale images unchanged (nb3 only); no prompt
+# Upscale an image (nb3 only); no prompt
 gemini-imagegen --upscale -i photo.jpg --image-size 4K
 
 # Video input: a local file or a YouTube URL (not pro)
@@ -152,7 +152,7 @@ A model that Google deprecates is removed from this table once its replacement i
 | `--aspect` | `-a` | Aspect ratio (see below; allowed values depend on the model). Default `1:1`. Cannot be combined with a custom `WIDTHxHEIGHT` `--image-size`. Also spelt `--aspect-ratio`, as in Python |
 | `--prompt-file` | `-f` | Read the prompt from a UTF-8 text file. `--file` is an older name for the same option. A prompt of `-` reads it from standard input instead |
 | `--input` | `-i` | Input(s), one per `-i`: reference images for editing, PDF files, and video files or YouTube URLs (see Inputs below). `--image` is an older name for the same option |
-| `--number` | `-n` | Number of images to generate |
+| `--number` | `-n` | How many times to send the request (default 1). Each time normally yields one image |
 | `--temperature` | `-t` | Creativity 0.0-2.0 |
 | `--format` | | Save each image as `png`, `webp` or `jpeg` (saved as `.jpg`), converting it unless it came in that format. Without it an image is saved as the model returned it (see Output files below). An image with a side over 16383 px (8K panoramas) is saved as PNG, since WebP cannot hold it. `jpeg` cannot be combined with `--transparent`. Only PNG files record the prompt and options |
 | `--output-dir` | `-o` | Directory to save the files in (default: `output/`). It is created, and checked for being writable, once credentials are found and before anything is sent. `--output` is an older name for the same option |
@@ -169,19 +169,63 @@ A model that Google deprecates is removed from this table once its replacement i
 | `--search` | | Enable Google Search grounding for real-world/current facts (not `flash-lite`). Also spelt `--google-search` |
 | `--transparent` | | Generate on a transparent background, saved with an alpha channel (`nb3` only). |
 | `--mask` | | Binary PNG mask for the first `--input`: only its white area is edited (`nb3` only). See Inputs below. |
-| `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` without changing their content (`nb3` only). Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent`, `--mask` or `-n`. |
+| `--upscale` | | Enlarge the `--input` image(s) to `--image-size` `2K`, `4K` or `8K` (`nb3` only). The picture is kept, but fine detail is redrawn and can change. Takes no prompt; cannot be combined with `--aspect`, `--search`, `--svg`, `--transparent` or `--mask`. |
 | `--svg` | | Generate a layered SVG with editable text (`nb3` only). Each image is saved as `.svg` plus a flattened raster preview with the same number. Cannot be combined with `--search` or `--image-size 8K`; `4K` is accepted, but the preview still comes back 2048 px wide. |
 
 The command exits with status 0 if every request was answered and at least one file was saved, 1 if a request failed or nothing was saved (it then says `No image was saved.`), 2 if the command could not be run as written (a mistake on the command line or in the config file, an unusable input file or an output directory that cannot be written to) and 130 if interrupted. A command that is told to end, by `SIGTERM` or by its terminal closing (`SIGHUP`), stops as an interrupted one does: it reports what it saved, gives up the name it held, and exits with status 143 or 129. A prompt that was blocked and a model that returned no image are answers, reported with their reason; an answer with nothing in it, neither a response nor a reason, is a failed request, whatever its HTTP status. `python -m gemini_imagegen` runs the same command.
 
-Without `--quiet` or `--json`, the command first prints what the request asks for, then a line for each request as it is sent and each file as it is saved. When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request the API refuses because it is overloaded (HTTP 503) or because requests are coming too fast (429) is sent again after 2 seconds and, if need be, once more after another 8, each wait announced by a warning; any other refusal ends the run. A request that takes more than ten minutes fails.
+Without `--quiet` or `--json`, the command first prints what the request asks for, then a line for each request as it is sent and each file as it is saved. When a response yields no image, a warning says why as far as the API does: the reason a prompt was blocked, the reason the model stopped, or that it answered in words alone. A request the API refuses because it is overloaded (HTTP 503) or because requests are coming too fast (429) is sent again after 2 seconds and, if need be, once more after another 8, each wait announced by a warning. A request that takes more than ten minutes fails.
+
+A request that fails does not stop those after it, unless they would fail for the same reason. A key that is not valid stops them all, and so does a file that cannot be written, on a full disk for one. A model that does not exist, that the key may not use or whose quota is used up stops the other requests to that model.
 
 ### Scripting
 
 Standard output carries the progress of the run; warnings and errors always go to standard error. Two options make the output something a program can read:
 
-- `--quiet` prints only the path of each file, as soon as it and its sidecar are saved, one to a line: `gemini-imagegen -q "A tin robot" | xargs open`. If a path cannot be printed (the disk behind a redirection is full, or the stream's encoding cannot spell the name), the command stops there with status 1 and sends nothing more. With `--sidecar` a path is printed once its sidecar is there, so a run that is interrupted between the two has saved an image it did not print; `--json` accounts for everything a run saved, however it ended.
-- `--json` prints one JSON document when the command ends. Its `files` are the paths saved; `runs` has one entry for the request (one for each combination of a sweep), with that run's `files`, the `sidecars` that were written beside them, the values its `sweep` gave it, whether it was `sent` (the API was asked at least once) and how many `requests` it made of it, its `responses`, each with its `images` (the `path` of each, with its `preview` and its `sidecar`, or `null`, the `no_preview_reason` if a preview came with it and was not saved, its `position` among the images the response returned, the `source` input it is the enlarged copy of when upscaling, and whether it was `converted`), the returned images that were `unsaved` (each with its `position`, the `reason` and its `source`), the `text` the model said, and the `no_image_reason` if it held no image with its `no_image_kind` (`blocked`, `stopped`, `text_only`, `unreadable` or `unexplained`), which is the one for a program to test, and its `error`, the message if it failed and `null` if not; the document's own `error` is the first error there was, or `null`. It is printed for a command that failed or was interrupted too, with what was saved and said before that, and for a command line that could not be understood, with no runs.
+- `--quiet` prints only the path of each image file, one to a line, as soon as all files of its response are saved: `gemini-imagegen -q "A tin robot" | xargs open`. If a path cannot be printed (the disk behind a redirection is full, or the stream's encoding cannot spell the name), the command stops there with status 1 and sends nothing more.
+- `--json` prints one JSON document when the command ends, also if it failed or was interrupted, or if the command line could not be understood. This is what `gemini-imagegen --json --name boat "A paper boat"` prints:
+
+```json
+{
+  "files": ["output/boat_1.jpg"],
+  "runs": [
+    {
+      "sweep": {},
+      "files": ["output/boat_1.jpg"],
+      "requests": [
+        {
+          "attempts": 1,
+          "images": [
+            {
+              "path": "output/boat_1.jpg",
+              "preview": null,
+              "no_preview_reason": null,
+              "sidecar": null,
+              "position": 1,
+              "source": null,
+              "converted": false
+            }
+          ],
+          "unsaved": [],
+          "text": [],
+          "no_image": null,
+          "error": null
+        }
+      ]
+    }
+  ],
+  "error": null
+}
+```
+
+- `files` lists the image files saved, by the whole command and by each run.
+- `runs` has one entry, or one for each combination of a sweep, whose values are in `sweep`. It is empty if the command could not be run as written.
+- `requests` has an entry for each of the `--number` requests, sent or not. `attempts` is how often it was sent: 0 if it was not, and more than 1 if the API was too busy at first or split its answer. `error` says why it failed or was not sent. A request that failed after a part of its answer has the images of that part.
+- `images` are those saved. `position` is an image's place among those the response returned, `source` the input that an upscaled image is of, and `converted` whether the file was re-encoded. An SVG has the path of its `preview`, or the reason in `no_preview_reason` if one came and was not saved.
+- `unsaved` are the returned images that were not saved, each with its `position`, the `reason` and its `source`.
+- `text` is what the model said.
+- `no_image` says why an answer held no image. It has a `reason` to read, and a `kind` for a program to test: `blocked`, `stopped`, `text_only`, `unreadable` or `unexplained`.
+- The document's own `error` is the first error there was.
 
 ### Sweeps
 
@@ -192,7 +236,7 @@ gemini-imagegen --sweep model=pro,nb3 --sweep temperature=0.5,1.5 --name boat "A
 # boat_pro_0.5_1.jpg  boat_pro_1.5_1.jpg  boat_nb3_0.5_1.jpg  boat_nb3_1.5_1.jpg
 ```
 
-`OPTION` is `model`, `aspect`, `format`, `image-size`, `thinking` or `temperature`. Each run's files are named for its values, after `--name` or after one `gemini_<date>_<time>` for the whole sweep. Every combination is checked before any request is sent, so one the model cannot do costs nothing; so is a value listed twice, and an option that is both swept and given. The sweep then says how much it is about to ask for (`Sweep: 4 runs, 4 requests`) before it sends the first. Each input file is read once, before the first request, so every run sends the same bytes. Every run's file name is claimed then too, and the directory is asked whether it has room for the name of the last image the run asks for; a response that holds more images than were asked for can still run past that. A run that fails does not stop the ones after it: each failure is reported, and the command exits with status 1. The exception is a run that fails because a file cannot be written, on a full disk for one: the runs after it would write to the same place, so they are not sent, and `--json` lists each with `"sent": false`, as it does the runs a Ctrl-C came before.
+`OPTION` is `model`, `aspect`, `format`, `image-size`, `thinking` or `temperature`. Each run's files are named for its values, after `--name` or after one `gemini_<date>_<time>` for the whole sweep. Every combination is checked before any request is sent, so one the model cannot do costs nothing; so is a value listed twice, and an option that is both swept and given. The sweep then says how much it is about to ask for (`Sweep: 4 runs, 4 requests`) before it sends the first. Each input file is read once, before the first request, so every run sends the same bytes. Every run's file name is claimed then too, and the directory is asked whether it has room for the name of the last image the run asks for; a response that holds more images than were asked for can still run past that. A request that fails stops only the requests that would fail for the same reason, as described above: when the quota of one model is used up, a sweep goes on with the others.
 
 ### Config file
 
@@ -228,7 +272,7 @@ At the default `1K` size a panoramic image is short on its narrow side (an `8:1`
 
 **Masked editing** (`--mask`, `nb3` only) restricts an edit to part of an image. The first `-i` is the base image; the mask is a PNG with exactly the same pixel dimensions, white where the model may paint and black where the image must stay as it is. Pixels along the mask boundary can still shift slightly for blending. Further `-i` images act as ordinary references. The output keeps the base image's shape unless you pass `--aspect`. The base image must be opaque, and `--mask` cannot be combined with `--svg`; it does work with `--transparent`.
 
-**Upscaling** (`--upscale`, `nb3` only) returns one enlarged image per `-i` input, in order. `8K` needs an input of at least 2K. If one of them comes back empty or unreadable, the files are still numbered without a gap, so go by `--json` and not by the numbers: each image there names the input it is of (`source`), and the one that is missing is among `unsaved`. If the response holds more or fewer images than there were inputs, which is of which is not known: a warning says so, and `source` is `null`. The same goes for images that come as more than one candidate answer.
+**Upscaling** (`--upscale`, `nb3` only) returns one enlarged image per `-i` input, in order. The model keeps the picture but redraws its fine detail, and where the input is blurred it can make some up: in one 4K upscale, small blurred plants became a little castle (December 2026). `8K` needs an input of at least 2K. If one of them comes back empty or unreadable, the files are still numbered without a gap, so go by `--json` and not by the numbers: each image there names the input it is of (`source`), and the one that is missing is among `unsaved`. If the response holds more or fewer images than there were inputs, which is of which is not known: a warning says so, and `source` is `null`. The same goes for images that come as more than one candidate answer.
 
 With an API key, `--mask` and `--upscale` are sent to the `v1alpha` API version, like `--transparent` and `--svg` below.
 
@@ -268,11 +312,18 @@ A returned image that cannot be converted is saved as it came, with a warning.
 
 ## Records
 
-An image saved as the model returned it holds no trace of the prompt that made it. `--sidecar` writes one beside it: `gemini_<date>_<time>_1.json` next to `gemini_<date>_<time>_1.jpg`, holding the prompt and every option, in use or not, under its Python name (`aspect_ratio`, `google_search`), each of the `inputs` with its kind and its full path or URL, the `mask` by its full path, the model's alias and its `model_id`, and the `format` and `version` that say what the file is. Under `image` it says which file it was written for: its name (`file`), its size (`bytes`) and its `sha256`, its `position` among the images its response `returned`, the input an upscaled image is the enlarged copy of (`source`, or `null` where that is not known), whether it was `converted` here, and the same name, size and digest for the `preview` of an SVG. An SVG and its preview share one, which is written before the preview is: if the preview then cannot be written, the sidecar names a file that is not there. The image itself is untouched, so it keeps its Content Credentials.
+An image that is saved as the model returned it holds no trace of the prompt that made it. A record keeps the prompt and every option. There are two places for one:
 
-`--like IMAGE` asks again for what made an image. It reads the image's sidecar or, if it has none, what a PNG saved with `--format png` holds, and uses that prompt and those options unless the command line gives others. The image has to be there: a sidecar whose image has gone is not used in its place, though `--like` takes the sidecar itself (`--like output/sunset_1.json`). A sidecar knows its image by size and digest, so one left beside a different image of the same name is refused, as is one whose image has been edited since, and one that names no image (`"image": null`); an image and its sidecar can be renamed together. To use a sidecar whatever is beside it, name the sidecar. A sidecar written before version 2 says nothing of its file, and is read as the record of whatever image has its name.
+- **`--sidecar`** writes it to a `.json` file beside each image: `sunset_1.json` for `sunset_1.jpg`. The image is untouched, so it keeps its Content Credentials. The sidecar also holds the full path or URL of each input, and the name, size and SHA-256 of the image it was written for. An SVG and its preview share one.
+- **`--format png`** stores it as text in the PNG itself. This record leaves out the paths of the inputs, because the image may be passed on, and says only that there were some. No other format holds a record, and neither does an image that was saved as PNG for another reason.
 
-An image that was one of several an upscale enlarged is asked for again from its own input alone, which the command says before sending it; give the inputs with `-i` to send others. Where the sidecar does not say which input the image came from, all the recorded inputs are sent:
+`gemini-imageinfo` shows what is recorded about an image:
+
+```bash
+gemini-imageinfo output/gemini_20261219_123456_1.jpg
+```
+
+`--like IMAGE` asks again for what made an image. Anything else on the command line replaces what is recorded, and `--unset` leaves something out:
 
 ```bash
 # The same request again
@@ -282,42 +333,15 @@ gemini-imagegen --like output/gemini_20261219_123456_1.jpg
 gemini-imagegen --like output/gemini_20261219_123456_1.jpg --model pro -n 4
 ```
 
-A sidecar names the inputs and the mask by their full paths, so `--like` finds them from any directory. Those files are read and sent again, so the command says which they are before it sends anything: use `--like` on a record you trust, as you would run a script. A PNG says only how many inputs there were, and whether there was a mask, so a request that had some needs them given again with `-i` and `--mask`, or left out with `--unset input` and `--unset mask`; it does not record `--format`, and its aspect ratio is the one that was sent, asked for or not. What a PNG leaves unsaid of the temperature, the image size and the thinking level was left to the model, and is again, whatever the config file sets. A PNG saved by an earlier version cannot say so: there the config file's value is used, and the command says which values it took from it before sending anything; `--unset temperature` leaves one out. A PNG is taken to hold nothing if its text has neither a `record_version` nor the name of a Gemini or Imagen model, as when ComfyUI made it. One that names such a model beside a prompt is read, whichever program made it, because earlier versions of this one wrote nothing more to tell them by. Neither records `--number`. `--unset` leaves out something recorded: `--like IMAGE --unset search` asks again without Google Search. A `.json` file that has a sidecar's name but does not say it is one is passed over; one that says so but cannot be read as this version writes them is an error.
-
-## PNG Metadata
-
-Files saved with `--format png` record the options that produced them, as text entries. No other file does.
-
-| Key | Present |
-|-----|---------|
-| `record_version` | always: `2`. What the text can say and does not was left at its default. A PNG saved before this has no version |
-| `prompt` | always, except for an upscale |
-| `model` | always (the model ID) |
-| `aspect_ratio` | unless the size was a custom `WIDTHxHEIGHT`, or a mask edit or upscale kept the input's shape |
-| `temperature`, `image_size`, `thinking_level` | when set |
-| `google_search`, `upscale`, `mask_edit`, `svg_preview` | `true` when used |
-| `background` | `transparent` with `--transparent` |
-| `inputs` | how many inputs there were, when there were any |
-
-View them with:
-
-```bash
-gemini-imageinfo output/gemini_20261219_123456_1.png
-```
-
-For a PNG it shows only the entries listed above, whatever else the file holds, and says that it found none for a file saved without `--format png` or made by another program. A character that the terminal cannot show is printed as an escape (`\xe9`). For an image with a sidecar it shows what the sidecar holds, whatever the image's format.
-
-Or via Python:
-```python
-from PIL import Image
-
-with Image.open("output/gemini_20261219_123456_1.png") as img:
-    print(img.info)  # {'prompt': '...', 'model': '...', ...}
-```
+- **Which record is used:** an image's sidecar if it has one, or else the text of the PNG. An option that was at its default is recorded as such, so the config file does not change it. The number of images is not recorded.
+- **Input files:** those that a sidecar names are read and sent again, and the command says which before it sends anything. Use `--like` on a sidecar you trust, as you would run a script. If the image is a PNG with no sidecar, give the inputs again with `-i` and `--mask`, or leave them out with `--unset input` and `--unset mask`.
+- **An image from an upscale of several:** only the input that this image came from is sent again, where that is known.
+- **Sidecars and their images:** both can be renamed together. A sidecar is refused for an image that it was not written for, and for one that has been edited since. To use it anyway, name the sidecar itself: `--like output/sunset_1.json`.
+- **Older images:** the text that versions 0.1 and 0.2 stored in a PNG is still read.
 
 ## Python API
 
-`generate_image(prompt, *, output_dir="output", name=None, sidecar=False, client=None, on_saved=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `TypeError`, as it is for any function. The values it refers to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
+`generate_image(prompt, *, output_dir="output", number=1, name=None, sidecar=False, client=None, on_saved=None, **options)` takes the options below as keyword arguments, and so does `ImageRequest(prompt, **options)`. They are the fields of `ImageRequest`, whose docstring describes each one, and are typed (`ImageOptions`), so a type checker catches a misspelt one; at run time a keyword that is not a field is a `TypeError`, as it is for any function. `UpscaleRequest(inputs, image_size, *, model="nb3", temperature=None, output_format=None, thinking_level=None)` enlarges images instead, and takes no prompt; `generate()` sends either kind of request. The values they refer to (`MODEL_SPECS`, `DEFAULT_MODEL`, `ASPECT_RATIOS`, `IMAGE_SIZES`, `THINKING_LEVELS`, `OUTPUT_FORMATS`, `TEMPERATURE_RANGE`, `UPSCALE_IMAGE_SIZES`, `CUSTOM_DIMENSION_MIN`, `CUSTOM_DIMENSION_MAX`) can be imported from `gemini_imagegen`, as can everything else named in this section.
 
 The package itself is the interface: import from `gemini_imagegen`, not from the modules inside it, which can change between releases.
 
@@ -333,17 +357,17 @@ result = generate_image(
 )
 result.files  # every image file saved, in order; empty if no response held an image
 
-# One outcome for each request sent (number of them): its images, what the
-# model said, and why it held no image if it held none
-for outcome in result.responses:
+# One outcome for each request (number of them): its images, what the model
+# said, and why it held no image if it held none
+for outcome in result.outcomes:
     for image in outcome.images:  # each a SavedImage
         print(image.path, image.preview, image.sidecar)  # the last two are None if there is none
-    if not outcome.images:
-        print(outcome.no_image_reason)  # e.g. "the prompt was blocked (PROHIBITED_CONTENT)"
-        print(outcome.no_image_kind)  # NoImageKind.BLOCKED: the same, for a program to test
+    if outcome.no_image is not None:
+        print(outcome.no_image.reason)  # e.g. "the prompt was blocked (PROHIBITED_CONTENT)"
+        print(outcome.no_image.kind)  # NoImageKind.BLOCKED: the same, for a program to test
 
-# Be told of each file as it is saved, rather than when the run ends, by its
-# absolute path. An exception on_saved raises is logged as a warning, and
+# Be told of the files of each response once they are saved, rather than when all
+# requests are done. An exception that on_saved raises is logged as a warning, and
 # the run goes on.
 result = generate_image(prompt="A tin robot", number=4, on_saved=print)
 
@@ -355,7 +379,7 @@ result = generate_image(prompt="A flat logo with the text HELLO", svg=True)  # .
 from gemini_imagegen import ImageRequest, generate
 
 request = ImageRequest(prompt="A lighthouse at dusk", model="nb21", aspect_ratio="16:9")
-result = generate(request, "output")
+result = generate(request, "output", number=2)
 
 # Pass a client to reuse it across requests; otherwise each call creates one and
 # closes it. create_client() makes the same client: it reads the environment as
@@ -384,10 +408,14 @@ import logging
 
 logging.basicConfig(level=logging.INFO)
 
-# Masked edit, upscale, and video/PDF inputs
+# Masked edit, and video/PDF inputs
 result = generate_image(prompt="Add a hot air balloon", inputs=["photo.jpg"], mask="sky.png")
-result = generate_image(inputs=["photo.jpg"], upscale=True, image_size="4K")  # no prompt
 result = generate_image(prompt="Poster summarising this video", inputs=["talk.mp4"])
+
+# Enlarge images; there is no prompt
+from gemini_imagegen import UpscaleRequest
+
+result = generate(UpscaleRequest(["photo.jpg"], "4K"))
 
 # Saved as it came, with the request recorded in a .json file beside it
 result = generate_image(prompt="A fox in fresh snow", name="fox", sidecar=True)
@@ -414,10 +442,9 @@ Everything the package raises on purpose derives from `ImagegenError`:
 
 | Error | Meaning |
 |-------|---------|
-| `RequestError` | An option, an input file or the output directory cannot be used. Also a `ValueError`. Nothing was sent. `options` names the fields of `ImageRequest` at fault, if it was options |
+| `RequestError` | An option, an input file or the output directory cannot be used. Also a `ValueError`. Nothing was sent. `options` names the fields of `ImageRequest` at fault, or `number`, if it was options |
 | `CredentialsError` | No usable credentials were found. Nothing was sent |
-| `GenerationError` | The run stopped: the API refused or failed a request, the network failed, or a file could not be written. `result` is what the run came to before the failure, as `generate()` would have returned it (its `files` are any images saved, and a response that was cut short is there with what it had), and `__cause__` is the underlying error |
-| `OutputError` | The `GenerationError` for a file that could not be written. A later run into the same directory is no likelier to go well |
+| `GenerationError` | A request failed or a file could not be written. `result` is what `generate()` would have returned: an outcome for every request, whose `error` says why it failed or was not sent. `__cause__` is the first failure, and its own `__cause__` the error of the SDK or the disk |
 
 A run that is interrupted (Ctrl-C) raises `GenerationInterrupted`, which is a `KeyboardInterrupt` and not an `ImagegenError`, so that code which does not catch it stops as it would have; it has the same `result`.
 

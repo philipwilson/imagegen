@@ -25,7 +25,6 @@ classifiers = [
 dependencies = [
     "google-genai>=3.9.0,<4",   # preview fields are used; a major release may move them
     "google-auth>=2.56.0",      # what google-genai 3.9 itself requires
-    "pydantic>=2.12.5,<3",      # likewise; its ValidationError is caught by name
     "Pillow>=10.3.0",           # older releases fail the tests
     "python-dotenv>=1.0.0",
 ]

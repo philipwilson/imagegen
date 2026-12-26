@@ -1,4 +1,4 @@
-"""Tests of ImageRequest and its validation."""
+"""Tests of the requests and their validation."""
 
 import dataclasses
 import inspect
@@ -6,11 +6,10 @@ from pathlib import Path
 from typing import Any, get_type_hints
 
 import pytest
-from PIL import Image
 
-from gemini_imagegen import RequestError, models
+from gemini_imagegen import ImageOptions, ImageRequest, RequestError, UpscaleRequest, models
 from gemini_imagegen.inputs import ImageFile, PdfFile, VideoFile, YouTubeVideo
-from gemini_imagegen.request import METADATA_KEYS, ImageOptions, ImageRequest
+from gemini_imagegen.request import CONFLICTS
 from tests.helpers import mask_files
 
 
@@ -59,20 +58,13 @@ def test_request_is_immutable():
 def test_model_properties():
     request = ImageRequest(prompt="a cat", model="pro")
     assert request.model_id == "gemini-3-pro-image"
-    assert request.label == "'pro' (gemini-3-pro-image)"
     assert request.spec.thinking_levels == ("low", "high")
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"prompt": ""}, {"prompt": "   "}])
-def test_prompt_required_unless_upscaling(kwargs):
+@pytest.mark.parametrize("prompt", ["", "   "])
+def test_a_prompt_is_required(prompt):
     with pytest.raises(RequestError, match="A prompt is required"):
-        ImageRequest(**kwargs)
-
-
-def test_upscale_request_names_no_prompt():
-    request = ImageRequest(inputs=["photo.jpg"], upscale=True, image_size="4K")
-    assert request.prompt == ""
-    assert "prompt" not in request.metadata()
+        ImageRequest(prompt)
 
 
 def test_choices_are_listed_in_plain_words():
@@ -90,11 +82,6 @@ def test_unknown_model_raises():
 def test_invalid_output_format_raises():
     with pytest.raises(RequestError, match="Unknown output format 'gif'"):
         ImageRequest("a cat", output_format="gif")
-
-
-def test_non_positive_number_raises():
-    with pytest.raises(RequestError, match="at least 1"):
-        ImageRequest("a cat", number=0)
 
 
 @pytest.mark.parametrize("model", ["flash-lite", "pro", "nb21"])
@@ -159,8 +146,8 @@ def test_an_option_that_is_not_a_field_is_refused_as_python_refuses_a_keyword():
 
 def test_a_request_can_be_copied_with_one_option_changed():
     request = ImageRequest("a cat", inputs=["a.png"], mask="m.png", image_size="4k")
-    assert dataclasses.replace(request, number=3) == ImageRequest(
-        "a cat", inputs=["a.png"], mask="m.png", image_size="4K", number=3
+    assert dataclasses.replace(request, temperature=0.5) == ImageRequest(
+        "a cat", inputs=["a.png"], mask="m.png", image_size="4K", temperature=0.5
     )
 
 
@@ -263,7 +250,7 @@ def test_svg_rejects_search_and_8k():
 
 def test_jpeg_rejected_with_transparent():
     with pytest.raises(
-        RequestError, match="JPEG output cannot be combined with a transparent background"
+        RequestError, match="'jpeg' cannot be combined with a transparent background"
     ):
         ImageRequest("a sticker", model="nb3", output_format="jpeg", transparent=True)
 
@@ -296,8 +283,6 @@ def test_mask_requirements(tmp_path):
         ImageRequest("x", model="nb3", mask=mask)
     with pytest.raises(RequestError, match="Mask editing needs an image"):
         ImageRequest("x", model="nb3", inputs=["https://youtu.be/abc123", base], mask=mask)
-    with pytest.raises(RequestError, match="Mask editing cannot be combined with upscaling"):
-        ImageRequest("", model="nb3", inputs=[base], mask=mask, upscale=True)
     with pytest.raises(RequestError, match="Mask editing cannot be combined with SVG output"):
         ImageRequest("x", model="nb3", inputs=[base], mask=mask, svg=True)
 
@@ -308,32 +293,77 @@ def test_mask_and_upscale_rejected_for_unsupported_models(tmp_path, model):
     with pytest.raises(RequestError, match="Mask editing is not supported"):
         ImageRequest("x", model=model, inputs=[base], mask=mask)
     with pytest.raises(RequestError, match="Upscaling is not supported"):
-        ImageRequest("", model=model, inputs=[base], upscale=True)
+        UpscaleRequest([base], "4K", model=model)
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "message"),
+    ("options", "message"),
     [
-        ({"prompt": "sharpen it"}, "takes no prompt"),
         ({"inputs": []}, "needs one or more image inputs"),
         ({"inputs": ["https://youtu.be/abc123"]}, "needs one or more image inputs"),
-        ({"image_size": None}, "needs an image size"),
+        ({"inputs": ["a.png", "b.pdf"]}, "needs one or more image inputs"),
+        ({"inputs": "a.png"}, "inputs must be a list"),
+        ({"image_size": None}, "needs an image size. Choose from: 2K, 4K, 8K"),
         ({"image_size": "1K"}, "'1K' is not supported for upscaling. Choose from: 2K, 4K, 8K"),
         ({"image_size": "1024x1024"}, "'1024x1024' is not supported for upscaling"),
-        ({"aspect_ratio": "16:9"}, "cannot be combined with an aspect ratio"),
-        ({"google_search": True}, "cannot be combined with Google Search"),
-        ({"svg": True}, "cannot be combined with SVG output"),
-        ({"transparent": True}, "cannot be combined with a transparent background"),
-        ({"number": 2}, "number must be 1"),
+        ({"temperature": 9}, "Temperature must be between"),
+        ({"thinking_level": "low"}, "Thinking level 'low' is not supported"),
+        ({"output_format": "gif"}, "Unknown output format"),
     ],
 )
-def test_upscale_invalid_combinations_rejected(tmp_path, kwargs, message):
-    ref = tmp_path / "a.png"
-    Image.new("RGB", (4, 4), "green").save(ref)
-    valid: dict[str, Any] = {"model": "nb3", "inputs": [ref], "upscale": True, "image_size": "2K"}
-    ImageRequest(**valid)
-    with pytest.raises(RequestError, match=message):
-        ImageRequest(**{**valid, **kwargs})
+def test_an_unusable_upscale_is_an_error(options, message):
+    with pytest.raises(RequestError, match=message) as raised:
+        UpscaleRequest(**{"inputs": ["a.png"], "image_size": "2K", **options})
+    assert set(options) <= set(raised.value.options)
+
+
+def test_an_upscale_is_stored_in_one_form_however_it_was_given():
+    request = UpscaleRequest(iter(["a.png"]), "4k", model="NB3", output_format="PNG")
+    assert request == UpscaleRequest([ImageFile(Path("a.png"))], "4K", output_format="png")
+    assert dataclasses.replace(request, image_size="8K").image_size == "8K"
+
+
+@pytest.mark.parametrize("field", dataclasses.fields(UpscaleRequest), ids=lambda field: field.name)
+def test_every_field_of_an_upscale_is_checked_for_its_type(field):
+    options: dict[str, Any] = {"inputs": ["a.png"], "image_size": "4K", field.name: object()}
+    with pytest.raises(RequestError):
+        UpscaleRequest(**options)
+
+
+# --- options that cannot be combined ---
+
+# For each option of a conflict, a value that conflicts and is valid otherwise.
+CONFLICTING: dict[tuple[str, str], dict[str, Any]] = {
+    ("image_size", "aspect_ratio"): {"image_size": "1024x768", "aspect_ratio": "4:3"},
+    ("output_format", "transparent"): {"output_format": "jpeg", "transparent": True},
+    ("svg", "google_search"): {"svg": True, "google_search": True},
+    ("image_size", "svg"): {"image_size": "8K", "svg": True},
+    ("mask", "svg"): {"mask": "m.png", "svg": True},
+}
+
+
+@pytest.mark.parametrize("conflict", CONFLICTS, ids=lambda conflict: "-".join(conflict.options))
+def test_each_conflict_is_between_two_options_that_work_alone(conflict):
+    values: dict[str, Any] = CONFLICTING[conflict.options]
+    for name in conflict.options:
+        ImageRequest("a cat", inputs=["a.png"], **{name: values[name]})
+        # An option that is not set has no conflict, however that is written.
+        assert not conflict.applies({**values, name: None})
+    with pytest.raises(RequestError, match="with") as raised:
+        ImageRequest("a cat", inputs=["a.png"], **values)
+    assert raised.value.options == conflict.options
+    assert set(conflict.gives_way) <= set(conflict.options)
+    assert set(conflict.only) <= set(conflict.options)
+
+
+def test_a_conflict_is_found_between_values_as_they_were_typed():
+    # settings.py looks for conflicts before the values are checked and normalised.
+    def found(**values: object) -> list[tuple[str, str]]:
+        return [conflict.options for conflict in CONFLICTS if conflict.applies(values)]
+
+    assert found(image_size="01024X768", aspect_ratio=43) == [("image_size", "aspect_ratio")]
+    assert found(output_format="JPEG", transparent=True) == [("output_format", "transparent")]
+    assert found(image_size=["8K"], svg=True) == []
 
 
 def test_video_rejected_for_pro(tmp_path):
@@ -411,7 +441,7 @@ def test_every_field_is_checked_for_its_type(field):
 
 
 def test_custom_dimensions_are_ascii_digits():
-    assert ImageRequest("a cat", image_size="1024x768").custom_dimensions == (1024, 768)
+    assert ImageRequest("a cat", image_size="1024x768").image_size == "1024x768"
     with pytest.raises(RequestError, match="is not supported"):
         # Arabic-Indic digits, which int() would read as 1024 and 768.
         ImageRequest("a cat", image_size="\u0661\u0660\u0662\u0664x\u0667\u0666\u0668")
@@ -445,13 +475,9 @@ def test_request_errors_are_value_errors():
         ({"inputs": None}, "inputs must be a list"),
         ({"inputs": [3]}, "An input must be a path or a URL, not int"),
         ({"mask": 3}, "mask must be a path, not int"),
-        ({"number": 1.5}, "number must be a whole number"),
-        ({"number": "2"}, "number must be a whole number"),
-        ({"number": True}, "number must be a whole number"),
         ({"temperature": "hot"}, "temperature must be a number"),
         ({"temperature": True}, "temperature must be a number"),
         ({"svg": "no"}, "svg must be True or False, not str"),
-        ({"upscale": "false"}, "upscale must be True or False, not str"),
         ({"google_search": 1}, "google_search must be True or False, not int"),
         ({"transparent": None}, "transparent must be True or False, not NoneType"),
         ({"thinking_level": 3}, "thinking_level must be a string, not int"),
@@ -469,38 +495,7 @@ def test_wrongly_typed_option_is_a_request_error(kwargs, message):
 
 @pytest.mark.parametrize("size", ["512x512", "2048x2048"])
 def test_custom_dimensions_range_is_inclusive(size):
-    assert ImageRequest("a cat", image_size=size).custom_dimensions is not None
-
-
-def test_metadata_lists_only_the_options_in_use(tmp_path):
-    assert ImageRequest("a cat").metadata() == {
-        "record_version": "2",
-        "prompt": "a cat",
-        "model": "gemini-nano-banana-3",
-        "aspect_ratio": "1:1",
-    }
-    base, mask = mask_files(tmp_path)
-    request = ImageRequest("add a balloon", inputs=[base], mask=mask, transparent=True)
-    assert request.metadata() == {
-        "record_version": "2",
-        "prompt": "add a balloon",
-        "model": "gemini-nano-banana-3",
-        "background": "transparent",
-        "mask_edit": "true",
-        "inputs": "1",
-    }
-
-
-def test_metadata_is_written_under_the_listed_keys(tmp_path):
-    base, mask = mask_files(tmp_path)
-    requests = [
-        ImageRequest("a cat", temperature=1.0, thinking_level="high", google_search=True),
-        ImageRequest("a cat", transparent=True, inputs=[base], mask=mask, aspect_ratio="1:1"),
-        ImageRequest("a cat", svg=True),
-        ImageRequest(inputs=[base], upscale=True, image_size="4K"),
-    ]
-    written = [key for request in requests for key in request.metadata()]
-    assert set(written) == set(METADATA_KEYS)
+    assert ImageRequest("a cat", image_size=size).image_size == size
 
 
 # --- the options that an error names ---
@@ -513,10 +508,6 @@ def test_metadata_is_written_under_the_listed_keys(tmp_path):
         ({"aspect_ratio": "7:3"}, ("aspect_ratio", "model")),
         ({"image_size": "1280x720", "aspect_ratio": "16:9"}, ("image_size", "aspect_ratio")),
         ({"transparent": True, "output_format": "jpeg"}, ("output_format", "transparent")),
-        (
-            {"inputs": ["a.png"], "upscale": True, "aspect_ratio": "16:9"},
-            ("upscale", "prompt"),
-        ),
         ({"inputs": [""]}, ("inputs",)),
         ({"temperature": 9.0}, ("temperature",)),
         ({"google_search": "yes"}, ("google_search",)),

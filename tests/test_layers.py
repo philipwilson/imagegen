@@ -14,12 +14,16 @@ PACKAGE = Path(gemini_imagegen.__file__).parent
 RULES: dict[str, tuple[set[str], set[str]]] = {
     "errors": ({"result"}, set()),
     "result": (set(), set()),
+    "answer": ({"result"}, set()),
+    "jobs": ({"errors", "naming", "request", "result"}, set()),
     "models": (set(), set()),
     "naming": ({"errors"}, set()),
     "inputs": ({"errors"}, set()),
     "_images": (set(), {"PIL"}),
     "formats": ({"_images"}, {"PIL"}),
     "request": ({"errors", "formats", "inputs", "models"}, set()),
+    "records": ({"inputs", "models", "request"}, set()),
+    "old_records": ({"records"}, set()),
 }
 # Standard library modules for I/O and logging, which these modules may not import.
 OFF_LIMITS = {"logging", "os", "shutil", "tempfile", "socket", "urllib", "http", "subprocess"}

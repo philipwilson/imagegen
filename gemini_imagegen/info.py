@@ -7,10 +7,13 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 from . import __version__
 from .errors import RequestError
-from .records import RecordedImage, read_record
+from .inputs import Input, location_of
+from .record_files import read_record
+from .records import RecordedImage
 from .reporting import write_stderr
 
 __all__ = ["main"]
@@ -48,16 +51,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             _print_line(f"{key}: {_format_value(value)}")
     if record.image is not None:
-        _print_image(record.image)
+        _print_image(record.image, cast("tuple[Input, ...]", record.options["inputs"]))
     return 0
 
 
-def _print_image(image: RecordedImage) -> None:
+def _print_image(image: RecordedImage, inputs: tuple[Input, ...]) -> None:
     shown: dict[str, object] = {
         "file": image.file.name,
         "preview": None if image.preview is None else image.preview.name,
         "position": f"{image.position} of {image.returned}",
-        "source": image.source,
+        "source": None if image.source is None else location_of(inputs[image.source - 1]),
         "converted": image.converted,
     }
     for key, value in shown.items():

@@ -423,8 +423,10 @@ def test_a_request_that_was_not_sent_has_the_first_reason_for_that(tmp_path, fak
     assert ["HTTP 401" in error for error in errors] == [False, True, True]
 
 
-def _refusal(code: int, reason: str = "") -> errors.APIError:
-    return errors.APIError(code, {"error": {"message": "no", "details": [{"reason": reason}]}})
+def _refusal(code: int, reason: str = "", message: str = "no") -> errors.APIError:
+    # The API puts the reason first, and a message for display after it (December 2026).
+    details = [{"reason": reason}, {"locale": "en-US", "message": message}]
+    return errors.APIError(code, {"error": {"message": message, "details": details}})
 
 
 @pytest.mark.parametrize(
@@ -440,6 +442,8 @@ def _refusal(code: int, reason: str = "") -> errors.APIError:
         (_refusal(429), 3, ["dog"]),
         # Nothing is known of the others.
         (_refusal(400), 1, ["cat", "cat", "dog"]),
+        (_refusal(400, message="API_KEY_INVALID?"), 1, ["cat", "cat", "dog"]),
+        (errors.APIError(400, {"error": {"details": "none"}}), 1, ["cat", "cat", "dog"]),
         (_refusal(503), 3, ["cat", "cat", "dog"]),
         (OSError("connection reset"), 1, ["cat", "cat", "dog"]),
         # The next request may well get a token.

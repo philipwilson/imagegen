@@ -1,7 +1,7 @@
 """Sends requests to the Gemini API.
 
 This module and client.py are the only ones that use the SDK. The rest of the package
-hands over a request with its input parts, and gets an Answer or an ApiError.
+hands over a request with its input parts, and gets Answers or an ApiError.
 """
 
 import importlib
@@ -10,13 +10,14 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from enum import Enum, auto
 from time import sleep
+from typing import TypeGuard
 
 import google.auth.exceptions
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 
-from .answer import Answer, UnreadableAnswerError, read_answer
+from .answer import Answer, UnreadableAnswerError, one_line, read_answer
 from .client import ApiKey, choose_client
 from .parts import InputPart, Role
 from .request import ImageRequest, Request, UpscaleRequest
@@ -100,8 +101,13 @@ class Api:
         self._client = client
         self.calls = 0
 
-    def ask(self, request: Request, parts: Sequence[InputPart], place: str = "") -> Answer:
-        """Send a request, and return the answer. Sends it again if the API is too busy.
+    def ask(
+        self, request: Request, parts: Sequence[InputPart], place: str = ""
+    ) -> Iterator[Answer]:
+        """Send a request, and yield the answer. Sends it again if the API is too busy.
+
+        The API can split an answer over several responses. Each one is yielded when it
+        arrives, so that those before a failure are not lost.
 
         parts are the request's inputs, from read_inputs(). place identifies the request
         in the warning before each retry. Raises ApiError.
@@ -111,13 +117,18 @@ class Api:
         if isinstance(request, ImageRequest):
             contents.append(request.prompt)
         contents.extend(_part(part) for part in parts)
-        answer = self._answer_to(request, contents, config, place)
-        # The SDK would do this itself if it read the answers (google-genai 3.9, December
-        # 2026). The API has not been seen to split an answer that has an image.
-        while answer.continuation:
+        # The SDK would follow the tokens itself if it read the answers (google-genai 3.9,
+        # December 2026). The API has not been seen to split an answer that has an image.
+        followed = set()
+        while True:
+            answer = self._answer_to(request, contents, config, place)
+            yield answer
+            if not answer.continuation:
+                return
+            if answer.continuation in followed:
+                raise ApiError("The API's answer has no end: it goes on where it already went on")
+            followed.add(answer.continuation)
             config.continuation_token = answer.continuation
-            answer = answer.followed_by(self._answer_to(request, contents, config, place))
-        return answer
 
     def _answer_to(
         self,
@@ -229,7 +240,7 @@ def _reach_of(error: Exception) -> Reach:
         return Reach.REQUEST
     # 401 is about the credentials. The API answers a key that is not valid with 400 and
     # this reason (seen December 2026).
-    if error.code == 401 or "API_KEY_INVALID" in str(error.details):
+    if error.code == 401 or "API_KEY_INVALID" in _reasons_in(error.details):
         return Reach.ALL
     return Reach.MODEL if error.code in _MODEL_STATUSES else Reach.REQUEST
 
@@ -242,30 +253,27 @@ def _message_of(error: Exception) -> str:
     2026). Only the message in them is returned, on one line.
     """
     if isinstance(error, genai_errors.APIError):
-        answered = _one_line(f"The API answered HTTP {error.code} {error.status or ''}")
-        message = _one_line(str(error.message or ""))
+        answered = one_line(f"The API answered HTTP {error.code} {error.status or ''}")
+        message = one_line(str(error.message or ""))
         if not message and not _is_googles(error.details):
             # Such as a proxy's answer, which has nothing else to show.
-            message = _one_line(str(error.details or ""))
+            message = one_line(str(error.details or ""))
         if len(message) > _LONGEST_API_MESSAGE:  # a proxy's whole error page, for one
             message = f"{message[:_LONGEST_API_MESSAGE]}..."
         return f"{answered}: {message}" if message else answered
     if isinstance(error, google.auth.exceptions.GoogleAuthError) and error.args:
-        return _one_line(str(error.args[0])) or type(error).__name__
+        return one_line(str(error.args[0])) or type(error).__name__
     return str(error) or type(error).__name__
 
 
-def _is_googles(answer: object) -> bool:
+def _reasons_in(answer: object) -> list[object]:
+    """Return the reasons that an error's answer gives for programs to test."""
+    details = answer["error"].get("details") if _is_googles(answer) else None
+    if not isinstance(details, list):
+        return []
+    return [detail.get("reason") for detail in details if isinstance(detail, dict)]
+
+
+def _is_googles(answer: object) -> TypeGuard[dict[str, dict[str, object]]]:
     """Return whether an error's answer has the layout of Google's APIs."""
     return isinstance(answer, dict) and isinstance(answer.get("error"), dict)
-
-
-def _one_line(text: str) -> str:
-    """Return text from an answer on one line, with its control characters escaped.
-
-    They could change what a terminal shows.
-    """
-    return "".join(
-        letter if letter.isprintable() else letter.encode("unicode_escape").decode()
-        for letter in " ".join(text.split())
-    )

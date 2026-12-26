@@ -11,6 +11,7 @@ import pytest
 from google.genai import types
 from PIL import Image, ImageCms
 from PIL.JpegImagePlugin import JpegImageFile
+from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import UnsavedImage, formats, reservation
 from gemini_imagegen.record_files import read_record
@@ -25,6 +26,7 @@ from tests.helpers import (
     refuse_to_create,
     returned_images,
     svg_part,
+    text_moved_after_pixels,
 )
 
 # The time at which every run in the naming tests starts.
@@ -664,6 +666,22 @@ def test_webp_keeps_a_colour_marked_transparent_as_transparent(
     with Image.open(saved(files)[0]) as img:
         assert img.format == "WEBP"
         assert img.convert("RGBA").getchannel("A").getpixel((0, 0)) == 0
+
+
+@pytest.mark.parametrize("output_format", ["png", "jpeg", "webp"])
+@pytest.mark.parametrize("mode", ["1", "L", "P", "RGB", "RGBA", "I;16"])
+def test_an_image_with_a_text_entry_called_transparency_can_be_converted(
+    tmp_path, mode, output_format
+):
+    text = PngInfo()
+    text.add_text("transparency", "false")
+    image = tmp_path / "returned.png"
+    Image.new(mode, (4, 4)).save(image, pnginfo=text)
+    returned = blob_part(text_moved_after_pixels(image).read_bytes())
+    files = RunFiles(tmp_path / "out", output_format)
+    files.save_images(returned_images([returned]))
+    with Image.open(saved(files)[0]) as img:
+        assert img.format == output_format.upper()
 
 
 def on_its_side_jpeg() -> bytes:

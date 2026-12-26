@@ -31,6 +31,7 @@
 - **Python: `number` is an argument of `generate()`**, not a field of `ImageRequest`, because it says how often to send a request and not what to ask for. `generate_image(number=4)` works as before.
 - **A request that fails no longer stops those after it.** With `-n 4`, a second request that was refused used to end the run after one image. Only the requests that would fail for the same reason are not sent: all of them if the key is not valid or a file cannot be written, and those to the same model if the model is not available or its quota is used up. The command still exits with status 1, and `generate()` still raises a `GenerationError`, once every request has been sent or given up.
 - **Python: an upscale is an `UpscaleRequest(inputs, image_size)`**, passed to `generate()`, in place of `ImageRequest(upscale=True)`. It has only the options that an upscale takes. `generate_image()` always needs a prompt.
+- **Python: `METADATA_KEYS` and `ImageRequest.metadata()` are gone**, because a record is no longer one text entry for each option. It is a JSON object: a sidecar holds nothing else, and in a PNG it is the text entry `gemini-imagegen-record`, which `json.loads(Image.open(path).text["gemini-imagegen-record"])` reads with Pillow. `gemini-imageinfo` shows either.
 - `--upscale` can be combined with `-n`, which sends the same upscale several times.
 - `--help` and the README no longer say that an upscale leaves the content of an image unchanged. The model redraws fine detail, and can make some up where the input is blurred.
 - A `.env` file sets only an API key. It used to set every variable in it, among them the ones that say where requests are sent and which credentials file to load; set `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` in the environment itself. A `.env` that cannot be read is reported as a mistake.
@@ -94,7 +95,9 @@
 - A 16-bit grey base image for a mask edit is refused if it has pixels of the colour that it marks as transparent, as the API does, and only then. One with such pixels could pass the check, and one without could fail it.
 - An API error is shown as its status and message (`The API answered HTTP 400 INVALID_ARGUMENT: API key not valid.`), without the raw answer around them. In Python, the SDK's error with the whole answer is the `__cause__` of the `GenerationError`'s own `__cause__`.
 - A byte order mark at the start of a prompt file, which some editors for Windows write, is no longer sent as part of the prompt.
-- A PNG with a text entry called `transparency` can be the base image of a mask edit; it gave a traceback.
+- A PNG with a text entry called `transparency` can be the base image or the mask of a mask edit; it gave a traceback.
+- If the API splits an answer over several responses and a later one fails or is interrupted, what came before is kept: the images are saved, and are reported beside the error. An answer that goes round in a circle is an error, where it was asked for without end.
+- A response that holds something other than text and images says so, and names it, where the reason was "the model gave no reason".
 
 ## 0.2.0 (2026-12-20)
 

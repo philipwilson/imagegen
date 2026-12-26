@@ -1,6 +1,8 @@
 """Tests of the input files: how each is sent, and which are rejected."""
 
 import io
+import struct
+import zlib
 from unittest.mock import Mock
 
 import pytest
@@ -8,7 +10,7 @@ from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from gemini_imagegen import ImageRequest, RequestError, formats, generate, parts
-from tests.helpers import fake_client, mask_files, png_bytes
+from tests.helpers import fake_client, mask_files, png_bytes, text_moved_after_pixels
 
 
 def sent(tmp_path, *args, **kwargs):
@@ -259,14 +261,48 @@ def test_a_mask_in_16_bits_is_checked_for_white_too(tmp_path, brightest, accepte
             sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 
-@pytest.mark.parametrize("mode", ["1", "L", "P", "RGB", "RGBA", "I;16"])
-def test_a_text_entry_called_transparency_is_not_taken_for_a_colour(tmp_path, mode):
-    base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
+def text_called_transparency() -> PngInfo:
     text = PngInfo()
     text.add_text("transparency", "false")
-    white = Image.new("RGBA", (8, 8), "white").convert(mode) if mode != "I;16" else None
-    (white or Image.new(mode, (8, 8), 65535)).save(base, pnginfo=text)
+    return text
+
+
+@pytest.mark.parametrize("is_after_pixels", [False, True])
+@pytest.mark.parametrize("mode", ["1", "L", "P", "RGB", "RGBA", "I;16"])
+def test_a_text_entry_called_transparency_is_not_taken_for_a_colour(
+    tmp_path, mode, is_after_pixels
+):
+    white = Image.new("RGB", (8, 8), "white").convert(mode) if mode != "I;16" else None
+    image = tmp_path / "white.png"
+    (white or Image.new(mode, (8, 8), 65535)).save(image, pnginfo=text_called_transparency())
+    if is_after_pixels:
+        text_moved_after_pixels(image)
+    # As the base image and as the mask.
+    sent(tmp_path, "add a balloon", inputs=[image], mask=image)
+
+
+@pytest.mark.parametrize("kind", [b"tEXt", b"zTXt"])
+def test_a_text_entry_called_transparency_can_lack_a_value(tmp_path, kind):
+    base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
+    entry = kind + b"transparency"
+    chunk = struct.pack(">I", 12) + entry + struct.pack(">I", zlib.crc32(entry))
+    png = png_bytes(size=(8, 8))
+    end_of_header = 33
+    base.write_bytes(png[:end_of_header] + chunk + png[end_of_header:])
+    with Image.open(base) as image:
+        assert image.info["transparency"] == ""  # so Pillow does accept it
     sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
+
+
+@pytest.mark.parametrize("is_after_pixels", [False, True])
+def test_a_text_entry_called_transparency_does_not_hide_the_colour(tmp_path, is_after_pixels):
+    base, mask = tmp_path / "base.png", mask_files(tmp_path)[1]
+    text = text_called_transparency()
+    Image.new("RGB", (8, 8), "red").save(base, pnginfo=text, transparency=(255, 0, 0))
+    if is_after_pixels:
+        text_moved_after_pixels(base)
+    with pytest.raises(RequestError, match="transparent pixels"):
+        sent(tmp_path, "add a balloon", inputs=[base], mask=mask)
 
 
 def test_a_check_on_a_mask_is_not_reported_as_a_file_that_cannot_be_read(tmp_path):

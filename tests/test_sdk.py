@@ -7,6 +7,7 @@ fake client instead.
 import base64
 import importlib
 import json
+import sys
 from typing import Any
 
 import pytest
@@ -15,10 +16,19 @@ from google.genai import types
 # Imported from its own module, because conftest.py blocks genai.Client.
 from google.genai.client import Client
 
-from gemini_imagegen import GenerationError, ImageRequest, NoImage, NoImageKind, cli, generate
+from gemini_imagegen import (
+    GenerationError,
+    GenerationInterrupted,
+    ImageRequest,
+    NoImage,
+    NoImageKind,
+    UpscaleRequest,
+    cli,
+    generate,
+)
 from gemini_imagegen import api as api_module
 from gemini_imagegen.answer import read_answer
-from tests.helpers import kind_of, mask_files, png_bytes
+from tests.helpers import kind_of, mask_files, png_bytes, refuse_to_create
 
 
 def _http_library() -> Any:
@@ -60,7 +70,7 @@ def api(monkeypatch):
     """Return (connect, requests seen). connect(*answers) returns a client.
 
     Each answer is a status and a JSON body (or bytes, for a body that is not JSON), or
-    an exception to raise.
+    an exception or an interrupt to raise.
     """
     seen: list[tuple[str, dict[str, Any]]] = []
     clients: list[Client] = []
@@ -73,7 +83,7 @@ def api(monkeypatch):
         def handler(request: Any) -> Any:
             seen.append((str(request.url), _spelt_one_way(json.loads(request.content))))
             reply = next(waiting)
-            if isinstance(reply, Exception):
+            if isinstance(reply, BaseException):
                 raise reply
             if isinstance(reply, bytes):
                 return httpx.Response(200, content=reply, headers={"content-type": "text/html"})
@@ -139,6 +149,105 @@ def test_an_answer_in_several_responses_is_asked_for_until_it_is_complete(api, t
     assert bodies[0] == bodies[1] == bodies[2]
 
 
+def to_be_continued(*parts: dict[str, Any], token: str = "b25l", **rest: Any) -> dict[str, Any]:
+    """Return the JSON of a response that ends with a token to ask for the next one with."""
+    content = {"content": {"role": "model", "parts": list(parts)}} if parts else {}
+    return {"candidates": [{**content, "continuationToken": token, **rest}]}
+
+
+@pytest.mark.parametrize("parts", [[{"text": "One."}], []])
+@pytest.mark.parametrize("reason", [{}, {"finishReason": None}, {"finishReason": "CONTINUATION"}])
+def test_a_token_is_followed_whenever_the_sdk_would_follow_it(api, tmp_path, parts, reason):
+    connect, seen = api
+    answers = [(200, to_be_continued(*parts, **reason)), (200, answer(IMAGE))]
+    connect(*answers).models.generate_content(model="m", contents="A cat")
+    (outcome,) = generate(ImageRequest("A cat"), tmp_path, client=connect(*answers)).outcomes
+    assert [body.get("continuationToken") for _, body in seen] == [None, "b25l"] * 2
+    assert (len(outcome.images), len(outcome.text)) == (1, len(parts))
+
+
+@pytest.mark.filterwarnings("ignore:.*is not a valid FinishReason")
+@pytest.mark.parametrize("reason", ["STOP", ""])
+def test_a_token_is_not_followed_when_the_sdk_would_not_follow_it(api, tmp_path, reason):
+    connect, seen = api
+    finished = (200, to_be_continued(IMAGE, finishReason=reason))
+    connect(finished).models.generate_content(model="m", contents="A cat")
+    result = generate(ImageRequest("A cat"), tmp_path, client=connect(finished))
+    assert (len(seen), len(result.images)) == (2, 1)
+
+
+def test_an_answer_that_goes_round_in_a_circle_is_a_failure(api, tmp_path):
+    connect, seen = api
+    circle = [to_be_continued(IMAGE, token=token) for token in ("b25l", "dHdv", "b25l")]
+    client = connect(*[(200, body) for body in circle], (200, answer(IMAGE)))
+    with pytest.raises(GenerationError, match="has no end") as exc:
+        generate(ImageRequest("A cat"), tmp_path, client=client)
+    (outcome,) = exc.value.result.outcomes
+    assert (len(seen), outcome.attempts, len(outcome.images)) == (3, 3, 3)
+
+
+@pytest.mark.parametrize("ending", [refusal(500, "failure"), KeyboardInterrupt()])
+def test_what_came_before_the_rest_of_an_answer_failed_is_kept(api, tmp_path, ending):
+    connect, _ = api
+    client = connect((200, to_be_continued({"text": "One."}, IMAGE)), ending)
+    with pytest.raises((GenerationError, GenerationInterrupted)) as exc:
+        generate(ImageRequest("A cat"), tmp_path, name="cat", client=client)
+    assert isinstance(exc.value, (GenerationError, GenerationInterrupted))
+    (outcome,) = exc.value.result.outcomes
+    assert (outcome.attempts, outcome.text) == (2, ("One.",))
+    assert outcome.files == (tmp_path / "cat_1.png",)
+    assert outcome.files[0].read_bytes() == png_bytes()
+    interrupted = isinstance(ending, KeyboardInterrupt)
+    assert outcome.error == (
+        "Interrupted" if interrupted else "The API answered HTTP 500 REFUSED: failure"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ending", "error"),
+    [
+        (refusal(500, "failure"), "The API answered HTTP 500 REFUSED: failure"),
+        (KeyboardInterrupt(), "Interrupted"),
+    ],
+)
+def test_a_failed_rest_does_not_hide_a_file_that_cannot_be_written(
+    api, tmp_path, monkeypatch, ending, error
+):
+    connect, seen = api
+    refuse_to_create(monkeypatch, "_1.png", OSError(28, "No space left on device"))
+    client = connect((200, to_be_continued(IMAGE)), ending)
+    with pytest.raises((GenerationError, GenerationInterrupted)) as exc:
+        generate(ImageRequest("A cat"), tmp_path, number=2, name="cat", client=client)
+    assert isinstance(exc.value, (GenerationError, GenerationInterrupted))
+    first, second = exc.value.result.outcomes
+    unwritten = f"Cannot write {tmp_path / 'cat_1.png'}: No space left on device"
+    assert first.error == f"{error}; {unwritten}"
+    assert second.error == f"Not sent, because an earlier request failed: {unwritten}"
+    assert len(seen) == 2
+
+
+def test_an_upscale_whose_rest_failed_says_that_its_images_are_not_matched(api, tmp_path, caplog):
+    connect, _ = api
+    inputs = [tmp_path / "a.png", tmp_path / "b.png"]
+    for path in inputs:
+        path.write_bytes(png_bytes())
+    client = connect((200, to_be_continued(IMAGE)), refusal(500, "failure"))
+    with pytest.raises(GenerationError) as exc:
+        generate(UpscaleRequest(inputs, "2K"), tmp_path / "out", client=client)
+    assert [image.source for image in exc.value.result.images] == [None]
+    assert "held 1 images for 2 inputs; which is of which is not known" in caplog.text
+
+
+def test_a_failed_rest_without_an_image_has_an_error_and_no_other_reason(api, tmp_path, caplog):
+    connect, _ = api
+    client = connect((200, to_be_continued({"text": "One."})), refusal(500, "failure"))
+    with pytest.raises(GenerationError) as exc:
+        generate(ImageRequest("A cat"), tmp_path, client=client)
+    (outcome,) = exc.value.result.outcomes
+    assert (outcome.text, outcome.no_image) == (("One.",), None)
+    assert "held no image" not in caplog.text
+
+
 def test_why_a_continued_answer_has_no_image_is_judged_from_all_of_it(api, tmp_path):
     connect, _ = api
     first = answer({"text": "No picture today."})
@@ -174,11 +283,34 @@ def test_a_refusal_is_a_generation_error_with_the_apis_words(api, tmp_path):
 
 def test_an_answer_that_is_not_json_is_a_generation_error(api, tmp_path):
     connect, _ = api
-    with pytest.raises(GenerationError, match="The API's answer was not JSON") as exc:
+    with pytest.raises(GenerationError, match="could not be read as JSON") as exc:
         generate(ImageRequest("A cat"), tmp_path, client=connect(b"<html>Bad gateway</html>"))
     cause = exc.value.__cause__
     assert cause is not None
-    assert str(cause).startswith("The API's answer was not JSON")
+    assert str(cause).startswith("The API's answer could not be read as JSON")
+
+
+@pytest.fixture
+def digit_limit():
+    """Set Python's limit for the digits of a number, which the environment can change."""
+    before = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(1000)
+    yield 1000
+    sys.set_int_max_str_digits(before)
+
+
+@pytest.mark.parametrize("is_long_number", [True, False])
+def test_json_that_python_refuses_fails_its_own_request_alone(
+    api, tmp_path, digit_limit, is_long_number
+):
+    connect, seen = api
+    body = b'{"n": ' + b"9" * (digit_limit + 1) + b"}" if is_long_number else b"[" * 200_000
+    client = connect((200, answer(IMAGE)), body, (200, answer(IMAGE)))
+    with pytest.raises(GenerationError, match="could not be read as JSON") as exc:
+        generate(ImageRequest("A cat"), tmp_path, number=3, client=client)
+    outcomes = exc.value.result.outcomes
+    assert (len(seen), [len(outcome.images) for outcome in outcomes]) == (3, [1, 0, 1])
+    assert [outcome.error is None for outcome in outcomes] == [True, False, True]
 
 
 @pytest.mark.parametrize("padded", [True, False])
@@ -313,6 +445,16 @@ def test_an_empty_candidate_fails_its_own_request_alone(api, tmp_path, monkeypat
             "the model gave no reason",
         ),
         (
+            {"candidates": [{"content": {"parts": [{"a\n\x1b[2J": 1}]}}]},
+            NoImageKind.UNREADABLE,
+            "the model returned something of an unknown kind (a \\x1b[2J)",
+        ),
+        (
+            {"candidates": [{"finishReason": "OTHER", "finishMessage": "Not\n\x1b[2Jthat."}]},
+            NoImageKind.STOPPED,
+            "the model stopped (OTHER): Not \\x1b[2Jthat",
+        ),
+        (
             {"candidates": [{"content": {"parts": [{"inlineData": {}}]}}]},
             NoImageKind.UNREADABLE,
             "what the model returned could not be read as an image",
@@ -321,6 +463,20 @@ def test_an_empty_candidate_fails_its_own_request_alone(api, tmp_path, monkeypat
             {"candidates": [{"finishReason": "", "content": {"parts": [{"text": "No."}]}}]},
             NoImageKind.TEXT_ONLY,
             "the model answered in words alone",
+        ),
+        (
+            {"candidates": [{"content": {"parts": [{"text": "No."}, {"thoughtSignature": "YQ"}]}}]},
+            NoImageKind.TEXT_ONLY,
+            "the model answered in words alone",
+        ),
+        (
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "Here."}, *[{"inline_data": {}}] * 2]}}
+                ]
+            },
+            NoImageKind.UNREADABLE,
+            "the model returned something of an unknown kind (inline_data)",
         ),
     ],
 )

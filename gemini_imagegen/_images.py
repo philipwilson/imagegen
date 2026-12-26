@@ -18,6 +18,10 @@ __all__ = [
 # longer writes mode I to a PNG.
 _PNG_MODES = frozenset({"1", "L", "LA", "I;16", "P", "RGB", "RGBA"})
 
+# How a PNG starts, and the kinds of chunk that hold a text entry.
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_TEXT = (b"tEXt", b"zTXt", b"iTXt")
+
 # EXIF tag for the display orientation; 1 means as stored.
 EXIF_ORIENTATION = 0x0112
 
@@ -39,15 +43,30 @@ UNREADABLE_IMAGE = (
 
 
 def open_image(data: bytes) -> Image.Image:
-    """Open data as an image. Raises one of UNREADABLE_IMAGE if Pillow cannot.
+    """Open data as an image. Raises one of UNREADABLE_IMAGE if Pillow cannot."""
+    return Image.open(io.BytesIO(_without_transparency_text(data)))
 
-    Pillow keeps a PNG's text entries among its properties. One that is called
-    transparency would be taken for a colour, so it is dropped.
+
+def _without_transparency_text(data: bytes) -> bytes:
+    """Return a PNG without its text entries called transparency, and other data as it is.
+
+    Pillow keeps text entries among an image's properties, where it would take this one for
+    the colour that is transparent. It reads those after the pixels only once it decodes
+    them, so they cannot be dropped from the opened image (Pillow 12, December 2026).
     """
-    image = Image.open(io.BytesIO(data))
-    if isinstance(image.info.get("transparency"), str):
-        del image.info["transparency"]
-    return image
+    if not data.startswith(_PNG_SIGNATURE) or b"transparency" not in data:
+        return data
+    start = len(_PNG_SIGNATURE)
+    kept = [data[:start]]
+    while start + 8 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, start)
+        end = start + 12 + length  # with the length, the kind and the checksum
+        # Pillow accepts an entry that is a name alone, without the null after it.
+        name = data[start + 8 : end - 4].split(b"\0", 1)[0] if kind in _PNG_TEXT else b""
+        if name != b"transparency":
+            kept.append(data[start:end])
+        start = end
+    return b"".join([*kept, data[start:]])
 
 
 def upright(image: Image.Image) -> Image.Image:

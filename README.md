@@ -220,7 +220,7 @@ Standard output carries the progress of the run; warnings and errors always go t
 
 - `files` lists the image files saved, by the whole command and by each run.
 - `runs` has one entry, or one for each combination of a sweep, whose values are in `sweep`. It is empty if the command could not be run as written.
-- `requests` has an entry for each of the `--number` requests, sent or not. `attempts` is how often it was sent: 0 if it was not, and more than 1 if the API was too busy at first. `error` says why it failed or was not sent.
+- `requests` has an entry for each of the `--number` requests, sent or not. `attempts` is how often it was sent: 0 if it was not, and more than 1 if the API was too busy at first or split its answer. `error` says why it failed or was not sent. A request that failed after a part of its answer has the images of that part.
 - `images` are those saved. `position` is an image's place among those the response returned, `source` the input that an upscaled image is of, and `converted` whether the file was re-encoded. An SVG has the path of its `preview`, or the reason in `no_preview_reason` if one came and was not saved.
 - `unsaved` are the returned images that were not saved, each with its `position`, the `reason` and its `source`.
 - `text` is what the model said.

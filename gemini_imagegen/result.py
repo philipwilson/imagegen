@@ -89,11 +89,12 @@ class RequestOutcome:
     Attributes:
         attempts: How often it was sent, including retries. The API may have
             received fewer. 0 if the run stopped before this request.
-        images: The images that were saved, in order.
+        images: The images that were saved, in order. A request can have some and still
+            have failed: the API can split an answer, and fail after a part of it.
         unsaved: The images that were returned but not saved, in order.
         text: The text the model returned, without its thoughts.
         no_image: Why an answered request returned no usable image. None if it
-            did, or if there was no answer.
+            did, or if there is an error.
         error: Why the request failed, was interrupted or was not sent, or which
             file could not be written, for display. None if nothing went wrong. A
             prompt that was blocked is an answer, not an error.

@@ -44,14 +44,14 @@ def _transport_failures() -> list[Exception]:
 def test_what_fails_outside_the_program_is_an_api_error(error):
     api = failing(error)
     with pytest.raises(ApiError) as exc:
-        api.ask(ImageRequest("a cat"), [])
+        list(api.ask(ImageRequest("a cat"), []))
     assert exc.value.__cause__ is error
     assert api.calls == 1
 
 
 def test_a_bug_is_not_an_api_error():
     with pytest.raises(RuntimeError, match="a bug"):
-        failing(RuntimeError("a bug")).ask(ImageRequest("a cat"), [])
+        list(failing(RuntimeError("a bug")).ask(ImageRequest("a cat"), []))
 
 
 def test_a_client_that_was_passed_in_is_left_open():

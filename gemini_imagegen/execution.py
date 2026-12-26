@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ._signals import signals_held
+from .answer import Answer
 from .api import Api, ApiError, Reach, connected
 from .errors import RequestError
 from .jobs import Job, Observer, Report
 from .naming import SVG_SUFFIX, timed_name
-from .output import OutputFiles, longest_expected_end
+from .output import OutputFiles, WriteError, longest_expected_end
 from .parts import InputPart, read_inputs
 from .records import record_of
 from .request import ImageRequest, Request, UpscaleRequest
@@ -136,22 +137,17 @@ class _Progress:
                 yield index, number
 
     def record(
-        self,
-        index: int,
-        outcome: RequestOutcome,
-        failure: Exception | None = None,
-        reach: Reach = Reach.REQUEST,
-    ) -> RequestOutcome:
-        """Add the outcome of the next request of the job at index, and return it.
-
-        reach says which of the requests after it the failure stops.
-        """
+        self, index: int, outcome: RequestOutcome, failures: Sequence[ApiError | WriteError]
+    ) -> None:
+        """Add the outcome of the next request of the job at index, and what failed, in order."""
         self._outcomes[index].append(outcome)
-        self._failure = self._failure or failure
-        if failure is not None and reach is not Reach.REQUEST:
-            model = self.jobs[index].request.model if reach is Reach.MODEL else None
-            self._stopped.setdefault(model, failure)
-        return outcome
+        for failure in failures:
+            self._failure = self._failure or failure
+            # The later files would go to the same directory as one that cannot be written.
+            reach = failure.reach if isinstance(failure, ApiError) else Reach.ALL
+            if reach is not Reach.REQUEST:
+                model = self.jobs[index].request.model if reach is Reach.MODEL else None
+                self._stopped.setdefault(model, failure)
 
     def report(self, *, interrupted: bool = False) -> Report:
         """Return the report, in which a request that was not sent has the reason why."""
@@ -181,37 +177,42 @@ def _send(
 ) -> RequestOutcome:
     """Send a request of the job at index, save its images, and record the outcome.
 
-    Logs a warning for a response without the images that were asked for.
+    If the request fails or is interrupted after a part of its answer, the images in that
+    part are saved too. Logs a warning for an answer without the images that were asked for.
     """
     job = progress.jobs[index]
     request, place = job.request, job.place(number)
     calls_before = api.calls
+    answer = Answer()
+    refusal: ApiError | None = None
+    interrupt: KeyboardInterrupt | None = None
     try:
-        answer = api.ask(request, parts, place)
+        for response in api.ask(request, parts, place):
+            answer = answer.followed_by(response)
     except ApiError as e:
-        attempts = api.calls - calls_before
-        return progress.record(index, RequestOutcome(attempts, error=str(e)), e, e.reach)
-    except KeyboardInterrupt:
-        progress.record(index, RequestOutcome(api.calls - calls_before, error="Interrupted"))
-        raise
+        refusal = e
+    except KeyboardInterrupt as e:
+        interrupt = e
     upscaled: list[Path] = []
     if isinstance(request, UpscaleRequest):
         upscaled = [item.path for item in request.inputs]
     # Held, so that an interrupt never leaves a file that the report does not have.
     with signals_held():
         images, unsaved = files.save(answer.images, upscaled)
-        failure = files.failure
+        failures = [failure for failure in (refusal, files.failure) if failure is not None]
+        errors = [*(["Interrupted"] if interrupt else []), *map(str, failures)]
         outcome = RequestOutcome(
             api.calls - calls_before,
             images,
             unsaved,
             answer.text,
             # Images that could not be written were usable.
-            None if images or failure else answer.no_image,
-            None if failure is None else str(failure),
+            None if images or errors else answer.no_image,
+            "; ".join(errors) or None,
         )
-        # The later files would go to the same directory.
-        progress.record(index, outcome, failure, Reach.ALL)
+        progress.record(index, outcome, failures)
+    if interrupt is not None:
+        raise interrupt
     _warn_about(request, place, outcome)
     return outcome
 

@@ -1,17 +1,29 @@
 """Pillow helpers shared by the modules that read and write images."""
 
+import io
 import struct
 
 from PIL import Image, ImageMath, ImageOps
 
-__all__ = ["UNREADABLE_IMAGE", "in_eight_bits", "in_png_mode", "upright"]
+__all__ = [
+    "EXIF_ORIENTATION",
+    "UNREADABLE_IMAGE",
+    "in_eight_bits",
+    "in_png_mode",
+    "open_image",
+    "upright",
+]
 
 # Modes a PNG can hold. Images in any other mode are converted first. Pillow 13 no
 # longer writes mode I to a PNG.
 _PNG_MODES = frozenset({"1", "L", "LA", "I;16", "P", "RGB", "RGBA"})
 
+# How a PNG starts, and the kinds of chunk that hold a text entry.
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_TEXT = (b"tEXt", b"zTXt", b"iTXt")
+
 # EXIF tag for the display orientation; 1 means as stored.
-_EXIF_ORIENTATION = 0x0112
+EXIF_ORIENTATION = 0x0112
 
 # What Pillow raises for data it cannot open or decode. Its decoders do not
 # limit themselves to OSError: a broken PNG chunk raises SyntaxError, and a bad
@@ -30,9 +42,36 @@ UNREADABLE_IMAGE = (
 )
 
 
+def open_image(data: bytes) -> Image.Image:
+    """Open data as an image. Raises one of UNREADABLE_IMAGE if Pillow cannot."""
+    return Image.open(io.BytesIO(_without_transparency_text(data)))
+
+
+def _without_transparency_text(data: bytes) -> bytes:
+    """Return a PNG without its text entries called transparency, and other data as it is.
+
+    Pillow keeps text entries among an image's properties, where it would take this one for
+    the colour that is transparent. It reads those after the pixels only once it decodes
+    them, so they cannot be dropped from the opened image (Pillow 12, December 2026).
+    """
+    if not data.startswith(_PNG_SIGNATURE) or b"transparency" not in data:
+        return data
+    start = len(_PNG_SIGNATURE)
+    kept = [data[:start]]
+    while start + 8 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, start)
+        end = start + 12 + length  # with the length, the kind and the checksum
+        # Pillow accepts an entry that is a name alone, without the null after it.
+        name = data[start + 8 : end - 4].split(b"\0", 1)[0] if kind in _PNG_TEXT else b""
+        if name != b"transparency":
+            kept.append(data[start:end])
+        start = end
+    return b"".join([*kept, data[start:]])
+
+
 def upright(image: Image.Image) -> Image.Image:
     """Return image rotated as its EXIF orientation says, or image itself if upright."""
-    if image.getexif().get(_EXIF_ORIENTATION, 1) == 1:
+    if image.getexif().get(EXIF_ORIENTATION, 1) == 1:
         return image
     return ImageOps.exif_transpose(image) or image  # older Pillow versions' type hints allow None
 
@@ -76,7 +115,7 @@ def in_eight_bits(image: Image.Image) -> Image.Image:
     # Adding a half rounds to the nearest value.
     grey = deep.point(lambda value: value * (1 / 257) + 0.5).convert("L")
     marked = grey.info.pop("transparency", None)
-    if isinstance(marked, int):  # it is text if the PNG has a text entry of that name
+    if isinstance(marked, int):
         opaque = ImageMath.lambda_eval(
             lambda images: images["convert"]((images["deep"] != marked) * 255, "L"), deep=deep
         )

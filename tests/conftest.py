@@ -9,7 +9,7 @@ from google import genai
 
 # core uses genai.Client in annotations, so import it before a fixture replaces that.
 import gemini_imagegen.core  # noqa: F401
-from gemini_imagegen import API_KEY_VARIABLES, cli, execution, settings
+from gemini_imagegen import API_KEY_VARIABLES, api, cli, settings
 from tests.helpers import fake_client
 
 # Every variable that create_client() reads.
@@ -75,7 +75,7 @@ def _capture_progress(caplog):
 def waits(monkeypatch):
     """Make the waits before a retry instant. Returns the list of seconds waited."""
     asked: list[float] = []
-    monkeypatch.setattr(execution, "sleep", asked.append)
+    monkeypatch.setattr(api, "sleep", asked.append)
     return asked
 
 
@@ -89,36 +89,7 @@ def fake_api(monkeypatch):
 
     def install(responses=None, vertexai=False):
         fake, calls = fake_client(responses, vertexai)
-        monkeypatch.setattr(execution, "choose_client", lambda _find_key: fake)
+        monkeypatch.setattr(api, "choose_client", lambda _find_key: fake)
         return calls
 
     return install
-
-
-class _InterruptedAt(logging.Filter):
-    """Raises stop when a log message starts with the given words."""
-
-    def __init__(self, words: str, stop: BaseException) -> None:
-        super().__init__()
-        self._words = words
-        self._stop = stop
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.getMessage().startswith(self._words):
-            raise self._stop
-        return True
-
-
-@pytest.fixture
-def interrupted_at():
-    """Return a function that interrupts the run at a log message of execution.py."""
-    logger = logging.getLogger("gemini_imagegen.execution")
-    added = []
-
-    def interrupt_at(words, stop=None):
-        added.append(_InterruptedAt(words, stop or KeyboardInterrupt()))
-        logger.addFilter(added[-1])
-
-    yield interrupt_at
-    for log_filter in added:
-        logger.removeFilter(log_filter)

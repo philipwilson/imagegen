@@ -5,33 +5,32 @@ from typing import Any
 
 import pytest
 
-from gemini_imagegen import ImageRequest, RequestError, arguments
+from gemini_imagegen import ImageRequest, RequestError, UpscaleRequest
+from gemini_imagegen.jobs import Job
+from gemini_imagegen.request import Request
 from gemini_imagegen.settings import Layer, Plan, build_plan
 
-OPTIONS = arguments.parser_and_options()[1]
 CONFIG = "the config file"
 RECORD = "the record"
 
 
 def load_plan(given: dict[str, Any], config: dict[str, Any], recorded: dict[str, Any]) -> Plan:
     given = {"prompt": "A cat", **given}
-    return build_plan(
-        given, [Layer(config, CONFIG), Layer(recorded, RECORD)], OPTIONS, sweep_name="s"
-    )
+    return build_plan(given, [Layer(config, CONFIG), Layer(recorded, RECORD)], sweep_name="s")
 
 
 def request_of(
     given: dict[str, Any],
     config: dict[str, Any] | None = None,
     recorded: dict[str, Any] | None = None,
-) -> ImageRequest:
+) -> Request:
     (run,) = load_plan(given, config or {}, recorded or {}).runs
-    return run.request
+    return run.job.request
 
 
 def test_with_nothing_given_the_request_is_the_librarys_default():
     made = load_plan({}, {}, {})
-    assert [run.request for run in made.runs] == [ImageRequest("A cat")]
+    assert [run.job for run in made.runs] == [Job(ImageRequest("A cat"))]
     assert (made.output_dir, made.sidecar, made.notices) == (Path("output"), False, ())
 
 
@@ -39,7 +38,8 @@ def test_each_layer_is_over_the_ones_before_it():
     config = {"model": "pro", "temperature": 0.2, "number": 2, "sidecar": True}
     recorded = {"prompt": "A dog", "temperature": 0.4, "number": 3}
     made = load_plan({"number": 4}, config, recorded)
-    assert made.runs[0].request == ImageRequest("A cat", model="pro", temperature=0.4, number=4)
+    request = ImageRequest("A cat", model="pro", temperature=0.4)
+    assert [run.job for run in made.runs] == [Job(request, number=4)]
     assert made.sidecar is True
 
 
@@ -58,13 +58,6 @@ def test_each_layer_is_over_the_ones_before_it():
             {},
             {"image_size": "4K", "aspect_ratio": "16:9"},
         ),
-        # An upscale takes neither an aspect ratio nor a number.
-        (
-            {"upscale": True, "inputs": ["a.png"], "prompt": "", "image_size": "4K"},
-            {"aspect_ratio": "16:9", "number": 3},
-            {},
-            {"upscale": True, "inputs": ["a.png"], "prompt": "", "image_size": "4K"},
-        ),
         # A transparent image needs a format with alpha.
         ({"transparent": True}, {"output_format": "jpeg"}, {}, {"transparent": True}),
         (
@@ -73,6 +66,9 @@ def test_each_layer_is_over_the_ones_before_it():
             {},
             {"transparent": True, "output_format": "webp"},
         ),
+        # A value gives way whatever else is wrong with it.
+        ({"image_size": "1280x720"}, {"aspect_ratio": 16}, {}, {"image_size": "1280x720"}),
+        ({"image_size": "1280x720"}, {"aspect_ratio": 0}, {}, {"image_size": "1280x720"}),
     ],
 )
 def test_an_inherited_value_gives_way_to_one_it_cannot_be_combined_with(
@@ -86,12 +82,64 @@ def test_an_inherited_value_gives_way_to_one_it_cannot_be_combined_with(
     [
         {"image_size": "1280x720", "aspect_ratio": "16:9"},
         {"transparent": True, "output_format": "jpeg"},
-        {"upscale": True, "inputs": ["a.png"], "prompt": "", "aspect_ratio": "16:9"},
     ],
 )
 def test_two_explicit_values_that_cannot_be_combined_are_an_error(given):
     with pytest.raises(RequestError):
         request_of(given)
+
+
+@pytest.mark.parametrize(
+    ("given", "inherited", "flag"),
+    [
+        ({"svg": True}, {"image_size": "8K"}, "--image-size"),
+        ({"mask": "m.png", "inputs": ["a.png"]}, {"svg": True}, "--svg"),
+        ({"output_format": "jpeg"}, {"transparent": True}, "--transparent"),
+    ],
+)
+def test_an_inherited_value_that_does_not_give_way_is_named_in_the_error(given, inherited, flag):
+    with pytest.raises(RequestError, match=rf"\n  {flag} comes from the record$"):
+        request_of(given, {}, inherited)
+
+
+UPSCALE = {"upscale": True, "prompt": "", "inputs": ["a.png"], "image_size": "4K"}
+
+
+def test_an_upscale_drops_an_inherited_aspect_ratio_and_number():
+    (run,) = load_plan(UPSCALE, {"aspect_ratio": "16:9", "number": 3, "temperature": 0.5}, {}).runs
+    assert run.job == Job(UpscaleRequest(["a.png"], "4K", temperature=0.5))
+    # A number that is given is meant.
+    (run,) = load_plan({**UPSCALE, "number": 2}, {}, {}).runs
+    assert run.job.number == 2
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ({"prompt": "Make it sharper"}, "Upscaling takes no prompt"),
+        ({"aspect_ratio": "16:9"}, "--upscale cannot be combined with --aspect"),
+        ({"google_search": True}, "--upscale cannot be combined with --search"),
+        ({"transparent": True}, "--upscale cannot be combined with --transparent"),
+        ({"svg": True}, "--upscale cannot be combined with --svg"),
+        ({"mask": Path("m.png")}, "--upscale cannot be combined with --mask"),
+    ],
+)
+def test_an_upscale_takes_no_option_for_a_new_image(option, message):
+    with pytest.raises(RequestError, match=message) as raised:
+        request_of({**UPSCALE, **option})
+    assert raised.value.options == ("upscale", *option)
+
+
+def test_a_recorded_option_for_a_new_image_is_not_dropped_by_an_upscale():
+    # The user may have wanted the record's request, or only its files.
+    with pytest.raises(RequestError, match=r"with --svg\n  --svg comes from the record$"):
+        request_of(UPSCALE, {}, {"svg": True})
+
+
+def test_an_error_about_an_upscale_says_where_the_upscale_came_from():
+    with pytest.raises(RequestError, match=r"\n  --upscale comes from the record$") as raised:
+        request_of({"prompt": "", "model": "pro"}, {}, UPSCALE)
+    assert raised.value.options == ("model",)
 
 
 def test_what_is_swept_is_as_explicit_as_what_is_given():
@@ -104,21 +152,21 @@ def test_what_is_swept_is_as_explicit_as_what_is_given():
 
 def test_a_swept_value_makes_an_inherited_one_give_way_in_its_own_run_only():
     made = load_plan({"sweep": ["image-size=1280x720,4K"]}, {"aspect_ratio": "16:9"}, {})
-    assert [(run.request.image_size, run.request.aspect_ratio) for run in made.runs] == [
-        ("1280x720", None),
-        ("4K", "16:9"),
+    assert [run.job.request for run in made.runs] == [
+        ImageRequest("A cat", image_size="1280x720"),
+        ImageRequest("A cat", image_size="4K", aspect_ratio="16:9"),
     ]
 
 
 def test_a_sweep_makes_every_combination_and_names_each():
     made = load_plan({"sweep": ["model=pro,nb3", "aspect=16:9,1:1"], "name": "cat"}, {}, {})
-    assert [(run.name, run.sweep) for run in made.runs] == [
+    assert [(run.job.name, run.sweep) for run in made.runs] == [
         ("cat_pro_16-9", "model=pro, aspect=16:9"),
         ("cat_pro_1-1", "model=pro, aspect=1:1"),
         ("cat_nb3_16-9", "model=nb3, aspect=16:9"),
         ("cat_nb3_1-1", "model=nb3, aspect=1:1"),
     ]
-    assert load_plan({"sweep": ["temperature=0.5,1"]}, {}, {}).runs[0].name == "s_0.5"
+    assert load_plan({"sweep": ["temperature=0.5,1"]}, {}, {}).runs[0].job.name == "s_0.5"
 
 
 def test_a_sweep_that_asks_twice_for_one_request_is_an_error():

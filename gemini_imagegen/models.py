@@ -43,7 +43,7 @@ class ModelSpec:
     supports_svg: bool = False  # layered SVG output
     supports_custom_dimensions: bool = False  # WIDTHxHEIGHT as the image size
     supports_mask: bool = False  # binary mask editing
-    supports_upscale: bool = False  # enlarging inputs unchanged
+    supports_upscale: bool = False  # enlarging inputs
     supports_video: bool = False  # video inputs (file or YouTube URL)
 
     @property

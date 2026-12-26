@@ -13,7 +13,7 @@ __all__ = [
     "FALLBACK_FORMAT",
     "OUTPUT_FORMATS",
     "Format",
-    "carries_metadata",
+    "carries_record",
     "format_holding",
     "format_named",
     "media_type",
@@ -37,9 +37,9 @@ def _saved(image: Image.Image, image_format: str, **options: object) -> bytes:
 
 # Every encoder keeps the colour profile. Pillow's PNG writer does so by itself,
 # but its WebP and JPEG writers need it as an argument.
-def _encode_png(image: Image.Image, metadata: Mapping[str, str]) -> bytes:
+def _encode_png(image: Image.Image, text: Mapping[str, str]) -> bytes:
     pnginfo = PngInfo()
-    for key, value in metadata.items():
+    for key, value in text.items():
         pnginfo.add_text(key, value)
     return _saved(image, "PNG", pnginfo=pnginfo)
 
@@ -54,7 +54,7 @@ def _marks_a_colour_transparent(image: Image.Image) -> bool:
     return "transparency" in image.info
 
 
-def _encode_webp(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
+def _encode_webp(image: Image.Image, _text: Mapping[str, str]) -> bytes:
     icc_profile = image.info.get("icc_profile")
     image = in_eight_bits(image)
     if _marks_a_colour_transparent(image):
@@ -62,7 +62,7 @@ def _encode_webp(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
     return _saved(image, "WEBP", icc_profile=icc_profile, quality=_WEBP_QUALITY)
 
 
-def _encode_jpeg(image: Image.Image, _metadata: Mapping[str, str]) -> bytes:
+def _encode_jpeg(image: Image.Image, _text: Mapping[str, str]) -> bytes:
     icc_profile = image.info.get("icc_profile")
     image = in_eight_bits(image)
     if image.mode not in ("RGB", "L") or _marks_a_colour_transparent(image):
@@ -94,7 +94,7 @@ class Format(NamedTuple):
     input_mime_type: str | None = None
     has_alpha: bool = True  # can store transparency
     max_side: int | None = None  # in pixels; None if unlimited
-    embeds_metadata: bool = False  # the encoder stores the request's options
+    stores_text: bool = False  # the encoder stores text, and so a record of the request
 
 
 # The only place that lists the output formats.
@@ -116,7 +116,7 @@ _FORMATS = {
             _encode_png,
             _starts(b"\x89PNG\r\n\x1a\n"),
             "image/png",
-            embeds_metadata=True,
+            stores_text=True,
         ),
         Format("webp", "webp", _encode_webp, _is_webp, "image/webp", max_side=_WEBP_MAX_SIDE),
         Format(
@@ -141,9 +141,9 @@ def stores_alpha(output_format: str) -> bool:
     return _FORMATS[output_format].has_alpha
 
 
-def carries_metadata(output_format: str) -> bool:
-    """Return whether files in output_format record the request's options."""
-    return _FORMATS[output_format].embeds_metadata
+def carries_record(output_format: str) -> bool:
+    """Return whether files in output_format hold a record of their request."""
+    return _FORMATS[output_format].stores_text
 
 
 def format_named(output_format: str) -> Format:

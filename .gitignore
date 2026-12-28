@@ -15,6 +15,7 @@ output/
 
 # Working/scratch files
 archive/
+/CODE_REVIEW*.md
 
 # IDE
 .idea/
